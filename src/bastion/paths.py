@@ -48,6 +48,15 @@ def config_dir() -> Path:
     return d
 
 
+def token_path() -> Path:
+    """Return the path to the auth token file (ADR-006).
+
+    The token is written at mode 0600 by ``bastion init`` and read by the
+    bearer-auth dependency. It lives in the config dir so it persists across runs.
+    """
+    return config_dir() / "token"
+
+
 def audit_log_path() -> str:
     """Return the path to the audit log file.
 

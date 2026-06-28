@@ -8,13 +8,45 @@ streaming responses aren't buffered, no fragile path-exclusion lists.
 from __future__ import annotations
 
 import logging
+import os
+import secrets
+from pathlib import Path
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from bastion.models import A2AConfig, AuthConfig
+from bastion.paths import token_path
 
 logger = logging.getLogger(__name__)
+
+TOKEN_PREFIX = "bst_"
+
+
+def generate_token() -> str:
+    """Return a fresh auth token: ``bst_`` + 256-bit URL-safe base64 (no padding)."""
+    return f"{TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+
+
+def issue_token(*, rotate: bool = False) -> tuple[Path, bool]:
+    """Write an auth token to :func:`bastion.paths.token_path` at mode 0600.
+
+    Idempotent: if a token already exists it is returned untouched unless
+    ``rotate`` is set. Returns ``(path, created)`` — ``created`` is True only
+    when a new token was written.
+    """
+    path = token_path()
+    if path.exists() and not rotate:
+        return path, False
+    # Create at 0600 from the start to avoid a world-readable window.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, generate_token().encode("ascii"))
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600)  # enforce even if the file pre-existed with a looser mode
+    return path, True
+
 
 # Security scheme definitions with unique scheme_names for OpenAPI
 _admin_api_key_header = APIKeyHeader(

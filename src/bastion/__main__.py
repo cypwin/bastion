@@ -147,7 +147,30 @@ def _generate_config() -> None:
     print("Run `bastion --detect-models` to discover installed Ollama models.")
 
 
+def _init_token(*, rotate: bool) -> None:
+    """Issue the first-run auth token (ADR-006) and exit.
+
+    Writes a 256-bit bearer token to ``token_path()`` at mode 0600. No-op when
+    the token already exists unless ``--rotate`` is passed.
+    """
+    from bastion.auth import issue_token
+
+    path, created = issue_token(rotate=rotate)
+    if created:
+        print(f"Auth token written to {path} (mode 0600).")
+        print("Present it to admin endpoints as: Authorization: Bearer <token>")
+    else:
+        print(f"Auth token already exists: {path}")
+        print("Pass `--rotate` to replace it.")
+
+
 def main() -> None:
+    # ADR-006: `bastion init [--rotate]` issues the first-run auth token, then exits.
+    # Handled before argparse (options-only) so the existing flag CLI is untouched.
+    if len(sys.argv) > 1 and sys.argv[1] == "init":
+        _init_token(rotate="--rotate" in sys.argv[2:])
+        return
+
     parser = argparse.ArgumentParser(
         prog="bastion",
         description="BASTION — Batch Affinity Scheduler for Throttled Inference on Ollama Networks",
