@@ -313,7 +313,8 @@ def test_default_path_cli_host_and_port_override_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`--host` and `--port` win over config values."""
-    cfg = _make_config(host="127.0.0.1", port=11434)
+    # ADR-006 §3: a non-loopback bind (10.0.0.1 below) requires enforced auth, else main() refuses.
+    cfg = _make_config(host="127.0.0.1", port=11434, auth_enabled=True, api_keys=["k"])
     monkeypatch.setitem(
         __import__("sys").modules,
         "bastion.config",

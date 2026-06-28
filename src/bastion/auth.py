@@ -11,6 +11,7 @@ import hmac
 import logging
 import os
 import secrets
+import time
 from pathlib import Path
 
 from fastapi import Depends, HTTPException, Request
@@ -81,6 +82,37 @@ def _token_accepted(presented: str, valid_keys: frozenset[str], disk_token: str 
     return accepted
 
 
+def _monotonic() -> float:
+    """Indirection over time.monotonic so tests can control the lockout clock."""
+    return time.monotonic()
+
+
+def is_public_bind(host: str) -> bool:
+    """True when ``host`` is a non-loopback bind address."""
+    return host in ("0.0.0.0", "::") or (
+        bool(host) and not host.startswith("127.") and host != "localhost"
+    )
+
+
+def public_bind_auth_error(auth: AuthConfig, host: str) -> str | None:
+    """Return a fatal startup message if a non-loopback bind lacks enforced auth (ADR-006 §3).
+
+    A bind is "enforced" only when ``auth.enabled`` is set AND a credential exists
+    (configured ``api_keys`` or an on-disk ``bastion init`` token). Loopback binds
+    are always allowed (they get the loopback exemption at request time).
+    """
+    if not is_public_bind(host):
+        return None
+    has_credential = bool(auth.api_keys) or token_path().exists()
+    if auth.enabled and has_credential:
+        return None
+    return (
+        f"Refusing to start: binding to non-loopback address '{host}' without enforced "
+        "authentication. Set auth.enabled: true in broker.yaml and run `bastion init` to "
+        "create the token, then re-launch — or bind to 127.0.0.1 for localhost-only."
+    )
+
+
 # Security scheme definitions with unique scheme_names for OpenAPI
 _admin_api_key_header = APIKeyHeader(
     name="Authorization",
@@ -102,6 +134,8 @@ def make_admin_key_dependency(config: AuthConfig):
     When auth is disabled or no keys configured, passes through.
     """
     valid_keys = frozenset(config.api_keys)
+    lockout = config.lockout
+    fail_state: dict[str, list[float]] = {}  # ip -> [consecutive_failures, locked_until]
 
     async def verify_admin_key(
         request: Request,
@@ -122,6 +156,17 @@ def make_admin_key_dependency(config: AuthConfig):
         if not valid_keys and disk_token is None:
             return None
 
+        ip = request.client.host if request.client else "unknown"
+
+        # Lockout gate (ADR-006 §6): a locked-out IP is refused before any token check.
+        if lockout.enabled:
+            rec = fail_state.get(ip)
+            if rec is not None and rec[1] > _monotonic():
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many failed authentication attempts; try again later.",
+                )
+
         if not api_key:
             raise HTTPException(status_code=401, detail="Missing Authorization header")
 
@@ -135,9 +180,18 @@ def make_admin_key_dependency(config: AuthConfig):
 
         token = parts[1]
         if not _token_accepted(token, valid_keys, disk_token):
+            if lockout.enabled:
+                rec = fail_state.get(ip) or [0.0, 0.0]
+                rec[0] += 1
+                if rec[0] >= lockout.threshold:
+                    rec[1] = _monotonic() + lockout.window_seconds
+                    rec[0] = 0.0  # reset count; the lock now holds for the window
+                fail_state[ip] = rec
             logger.warning("Rejected invalid admin token for %s", request.url.path)
             raise HTTPException(status_code=401, detail="Invalid API key")
 
+        # Success: clear any failure record for this IP.
+        fail_state.pop(ip, None)
         # Store validated identity for downstream use
         request.state.admin_authenticated = True
         request.state.admin_token = token

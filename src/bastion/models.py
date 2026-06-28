@@ -134,11 +134,19 @@ class AuditConfig(BaseModel):
     content_hashing: bool = True
 
 
+class LockoutConfig(BaseModel):
+    """Per-IP auth lockout after consecutive failures (ADR-006)."""
+    enabled: bool = True
+    threshold: int = 5  # consecutive failures before lockout
+    window_seconds: float = 30.0  # lockout duration once the threshold is hit
+
+
 class AuthConfig(BaseModel):
     """Authentication configuration."""
     enabled: bool = False
     api_keys: list[str] = Field(default_factory=list)
     require_auth_loopback: bool = False  # ADR-006: require auth even from 127.0.0.1/::1
+    lockout: LockoutConfig = Field(default_factory=LockoutConfig)
 
 
 class RateLimitConfig(BaseModel):

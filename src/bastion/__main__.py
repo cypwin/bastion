@@ -325,6 +325,14 @@ def main() -> None:
     if args.ollama_port:
         config.ollama.port = args.ollama_port
 
+    # ADR-006 §3: refuse to start on a non-loopback bind without enforced auth.
+    from bastion.auth import public_bind_auth_error
+
+    fatal = public_bind_auth_error(config.auth, host)
+    if fatal:
+        logger.error(fatal)
+        sys.exit(1)
+
     bastion_logger = logging.getLogger("bastion")
 
     for line in _security_banner_lines(config):
