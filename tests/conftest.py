@@ -328,6 +328,18 @@ def _isolate_audit_logger():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_bastion_config_dir(tmp_path, monkeypatch):
+    """Point the BASTION config dir at a per-test tmp dir.
+
+    Keeps on-disk auth-token reads (ADR-006) hermetic — tests never see the
+    developer's real ``~/.config/bastion/token``. Tests that exercise token
+    behaviour call ``issue_token()`` to populate this isolated dir.
+    """
+    monkeypatch.setenv("BASTION_CONFIG_DIR", str(tmp_path / "bastion-cfg"))
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_telemetry():
     """Reset telemetry module state between tests."""
     import bastion.telemetry as telem

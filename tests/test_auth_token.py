@@ -14,6 +14,7 @@ from bastion.paths import token_path
 
 
 def test_token_path_under_xdg_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("BASTION_CONFIG_DIR", raising=False)  # test the XDG fallback
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     assert token_path() == tmp_path / "bastion" / "token"
 

@@ -138,6 +138,7 @@ class AuthConfig(BaseModel):
     """Authentication configuration."""
     enabled: bool = False
     api_keys: list[str] = Field(default_factory=list)
+    require_auth_loopback: bool = False  # ADR-006: require auth even from 127.0.0.1/::1
 
 
 class RateLimitConfig(BaseModel):

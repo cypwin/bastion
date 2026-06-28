@@ -7,6 +7,7 @@ streaming responses aren't buffered, no fragile path-exclusion lists.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import secrets
@@ -38,6 +39,7 @@ def issue_token(*, rotate: bool = False) -> tuple[Path, bool]:
     path = token_path()
     if path.exists() and not rotate:
         return path, False
+    path.parent.mkdir(parents=True, exist_ok=True)  # token_path() no longer creates the dir
     # Create at 0600 from the start to avoid a world-readable window.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -46,6 +48,37 @@ def issue_token(*, rotate: bool = False) -> tuple[Path, bool]:
         os.close(fd)
     os.chmod(path, 0o600)  # enforce even if the file pre-existed with a looser mode
     return path, True
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _is_loopback(request: Request) -> bool:
+    """True when the request originates from the local host."""
+    client = request.client
+    return bool(client and client.host in _LOOPBACK_HOSTS)
+
+
+def _read_token() -> str | None:
+    """Return the on-disk auth token (``bastion init``), or None. Side-effect-free."""
+    path = token_path()
+    try:
+        if path.exists():
+            return path.read_text(encoding="ascii").strip() or None
+    except OSError:
+        return None
+    return None
+
+
+def _token_accepted(presented: str, valid_keys: frozenset[str], disk_token: str | None) -> bool:
+    """Constant-time check of a presented token against api_keys + the on-disk token."""
+    accepted = False
+    for candidate in valid_keys:
+        if hmac.compare_digest(presented, candidate):
+            accepted = True
+    if disk_token is not None and hmac.compare_digest(presented, disk_token):
+        accepted = True
+    return accepted
 
 
 # Security scheme definitions with unique scheme_names for OpenAPI
@@ -74,8 +107,19 @@ def make_admin_key_dependency(config: AuthConfig):
         request: Request,
         api_key: str | None = Depends(_admin_api_key_header),
     ) -> str | None:
-        # Skip auth when disabled or no keys configured
-        if not config.enabled or not valid_keys:
+        # Auth off entirely → pass through.
+        if not config.enabled:
+            return None
+
+        # ADR-006: loopback is trusted unless the operator opts into auth on loopback.
+        if not config.require_auth_loopback and _is_loopback(request):
+            return None
+
+        disk_token = _read_token()
+
+        # Enabled but nothing to check against (no api_keys, no on-disk token) →
+        # preserve pass-through; non-loopback startup refusal is the misconfig guard (ADR-006 §3).
+        if not valid_keys and disk_token is None:
             return None
 
         if not api_key:
@@ -90,8 +134,8 @@ def make_admin_key_dependency(config: AuthConfig):
             )
 
         token = parts[1]
-        if token not in valid_keys:
-            logger.warning("Rejected invalid API key for %s", request.url.path)
+        if not _token_accepted(token, valid_keys, disk_token):
+            logger.warning("Rejected invalid admin token for %s", request.url.path)
             raise HTTPException(status_code=401, detail="Invalid API key")
 
         # Store validated identity for downstream use
