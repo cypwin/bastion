@@ -91,7 +91,15 @@ request_overrides:
 
 # auth:
 #   enabled: true
-#   api_keys: ["sk-your-secret-key"]
+#   api_keys: ["sk-your-secret-key"]    # extra static keys; the `bastion init` token is also accepted
+#   require_auth_loopback: false        # ADR-006: require a token even from 127.0.0.1/::1
+#   lockout:                            # ADR-006: per-IP lockout after repeated auth failures
+#     enabled: true
+#     threshold: 5                      # consecutive failures before lockout
+#     window_seconds: 30.0              # lockout duration once the threshold is hit
+# Run `bastion init` to create the on-disk token (~/.config/bastion/token, 0600); it is
+# accepted alongside api_keys. A non-loopback bind (--bind 0.0.0.0) refuses to start unless
+# auth is enabled AND a credential exists.
 
 # a2a:
 #   enabled: true
