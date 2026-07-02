@@ -22,6 +22,11 @@ server:
                            # to start.
   port: 11434              # Standard Ollama port — clients connect here
   # admin_port: 9999       # Uncomment for two-port mode (admin on separate port)
+  # trusted_hosts: []      # DNS-rebinding guard: extra Host-header names to accept
+                           # (loopback names, the bind host, and public_url are always
+                           # accepted). On loopback binds any other Host is rejected —
+                           # kernel loopback routing is NOT a security boundary against
+                           # in-browser attackers (cf. Ollama CVE-2024-28224).
 
 # ── GPU safety thresholds ───────────────────────────────────────────
 # Set total_vram_gb to 0 (default) to auto-detect from nvidia-smi.

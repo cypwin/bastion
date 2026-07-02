@@ -87,6 +87,7 @@ from bastion.models import (
 from bastion.proxy import OllamaProxy
 from bastion.queue import AffinityQueue
 from bastion.ratelimit import RateLimitMiddleware
+from bastion.rebindguard import RebindGuardMiddleware
 from bastion.scheduler import Scheduler
 from bastion.thrashing import ThrashingDetector, ThrashingVerdict
 from bastion.vram import VRAMManager, VRAMTracker
@@ -1799,11 +1800,13 @@ def create_app(config: BrokerConfig) -> FastAPI:
     )
     app.state.config = config
 
-    # Add middleware (order matters: outermost first)
+    # Add middleware (last added = outermost)
     # Rate limiting per client IP
     app.add_middleware(RateLimitMiddleware, config=config.rate_limit)
     # Metrics recording
     app.add_middleware(MetricsMiddleware)
+    # DNS-rebinding guard — outermost, rejects before rate limit/metrics
+    app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependencies from config ────────────────────────────────
     verify_admin = make_admin_key_dependency(config.auth)
@@ -2626,9 +2629,10 @@ def create_proxy_app(config: BrokerConfig) -> FastAPI:
     )
     app.state.config = config
 
-    # Middleware: rate limiting + metrics
+    # Middleware: rate limiting + metrics + rebinding guard (outermost)
     app.add_middleware(RateLimitMiddleware, config=config.rate_limit)
     app.add_middleware(MetricsMiddleware)
+    app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependency ─────────────────────────────────────────────
     verify_admin = make_admin_key_dependency(config.auth)
@@ -2708,8 +2712,9 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
     )
     app.state.config = config
 
-    # Metrics middleware only (no proxy-style rate limiting on admin port)
+    # Metrics + rebinding guard (no proxy-style rate limiting on admin port)
     app.add_middleware(MetricsMiddleware)
+    app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependencies ──────────────────────────────────────────
     verify_admin = make_admin_key_dependency(config.auth)

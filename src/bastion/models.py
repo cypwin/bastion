@@ -32,6 +32,9 @@ class ServerConfig(BaseModel):
     port: int = 11434  # Standard Ollama port — clients connect here
     admin_port: int = 0  # Separate admin+A2A port (0 = disabled, same port as proxy)
     public_url: str | None = None  # Full external URL for A2A agent card advertisement
+    # Extra hostnames accepted by the DNS-rebinding guard (loopback names,
+    # the bind host, and the public_url host are always accepted).
+    trusted_hosts: list[str] = Field(default_factory=list)
 
     @property
     def two_port_mode(self) -> bool:
