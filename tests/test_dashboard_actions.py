@@ -16,8 +16,9 @@ What is covered
 * ``action_drain``: drain toggle (running -> draining) and resume
   toggle (draining -> running), failure path, exception path,
   confirmation declined.
-* ``action_service_restart``: success (rc=0), failure (rc=1 with stderr),
-  timeout (asyncio.wait_for raises), confirmation declined.
+* ``action_service_restart``: POSTs /broker/control/restart via the client
+  (ADR-006 slice 5 — no sudo/systemctl subprocess), unexpected-status warning,
+  exception path, confirmation declined.
 * ``action_help``: pushes a HelpModal.
 * ``action_fan_control``: toggle-auto and empty-speed early returns.
 """
@@ -58,6 +59,7 @@ def _stub_client() -> MagicMock:
     client.post_unload = AsyncMock(return_value={"status": "unloaded"})
     client.post_drain = AsyncMock(return_value={"status": "draining"})
     client.post_resume = AsyncMock(return_value={"status": "running"})
+    client.post_restart = AsyncMock(return_value={"status": "restarting"})
     client.close = AsyncMock(return_value=None)
     return client
 
@@ -408,96 +410,63 @@ async def test_action_fan_control_failure_notifies_error() -> None:
 
 
 # ---------------------------------------------------------------------------
-# action_service_restart -- subprocess mocking
+# action_service_restart -- POST /broker/control/restart (ADR-006 slice 5)
 # ---------------------------------------------------------------------------
 
 
-def _proc_stub(returncode: int, stderr: bytes = b"") -> AsyncMock:
-    """Build an AsyncMock that mimics asyncio.subprocess.Process."""
-    proc = MagicMock()
-    proc.returncode = returncode
-    proc.communicate = AsyncMock(return_value=(b"", stderr))
-    proc.kill = MagicMock()
-    proc.wait = AsyncMock(return_value=returncode)
-    return proc
+async def test_service_restart_declined_no_client_call() -> None:
+    async with _mounted_dashboard() as (app, _pilot, runner):
+        runner.next_value = False  # user cancels
+        app.action_service_restart()
+        await _drain_workers(app)
+        app._client.post_restart.assert_not_called()
 
 
-async def test_service_restart_declined_no_subprocess() -> None:
+async def test_service_restart_posts_endpoint_no_subprocess() -> None:
+    """The sudo systemctl shellout is gone: restart goes through the
+    auth-gated control endpoint, and no subprocess is ever spawned."""
     with patch("asyncio.create_subprocess_exec") as cse:
         async with _mounted_dashboard() as (app, _pilot, runner):
-            runner.next_value = False  # user cancels
-            app.action_service_restart()
-            await _drain_workers(app)
-            cse.assert_not_called()
-
-
-async def test_service_restart_success_notifies() -> None:
-    proc = _proc_stub(returncode=0)
-    with patch(
-        "asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)
-    ):
-        async with _mounted_dashboard() as (app, _pilot, runner):
             runner.next_value = True
             app.action_service_restart()
             await _drain_workers(app)
+            app._client.post_restart.assert_awaited_once()
+            cse.assert_not_called()
             assert any(
-                "bastion.service restarted" in n["message"]
+                "restart requested" in n["message"].lower()
                 for n in app._notifications
             )
+            assert isinstance(runner.pushed[0], ConfirmActionModal)
 
 
-async def test_service_restart_failure_notifies_stderr() -> None:
-    proc = _proc_stub(returncode=1, stderr=b"not authorized")
-    with patch(
-        "asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)
-    ):
-        async with _mounted_dashboard() as (app, _pilot, runner):
-            runner.next_value = True
-            app.action_service_restart()
-            await _drain_workers(app)
-            msgs = app._notifications
-            assert any(
-                "Restart failed" in n["message"] and "not authorized" in n["message"]
-                for n in msgs
-            )
-            assert any(n["severity"] == "error" for n in msgs)
-
-
-async def test_service_restart_timeout_notifies() -> None:
-    proc = _proc_stub(returncode=0)
-    # Make communicate hang past wait_for's timeout.
-    proc.communicate = AsyncMock(side_effect=TimeoutError("timeout"))
-
-    async def _fake_wait_for(coro: Any, timeout: float) -> Any:  # noqa: ARG001
-        # Cancel the inner coroutine so no warnings leak, then raise.
-        if asyncio.iscoroutine(coro):
-            coro.close()
-        raise TimeoutError("timeout")
-
-    with patch(
-        "asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)
-    ), patch("asyncio.wait_for", new=_fake_wait_for):
-        async with _mounted_dashboard() as (app, _pilot, runner):
-            runner.next_value = True
-            app.action_service_restart()
-            await _drain_workers(app)
-            assert any(
-                "Restart timed out" in n["message"] for n in app._notifications
-            )
+async def test_service_restart_unexpected_status_warns() -> None:
+    client = _stub_client()
+    client.post_restart = AsyncMock(
+        return_value={"status": "weird", "detail": "unexpected"}
+    )
+    async with _mounted_dashboard(client=client) as (app, _pilot, runner):
+        runner.next_value = True
+        app.action_service_restart()
+        await _drain_workers(app)
+        msgs = app._notifications
+        assert any(
+            "Restart failed" in n["message"] and n["severity"] == "warning"
+            for n in msgs
+        )
 
 
 async def test_service_restart_exception_notifies() -> None:
-    with patch(
-        "asyncio.create_subprocess_exec",
-        new=AsyncMock(side_effect=FileNotFoundError("no sudo")),
-    ):
-        async with _mounted_dashboard() as (app, _pilot, runner):
-            runner.next_value = True
-            app.action_service_restart()
-            await _drain_workers(app)
-            msgs = app._notifications
-            assert any("Restart failed" in n["message"] for n in msgs)
-            assert any(n["severity"] == "error" for n in msgs)
+    client = _stub_client()
+    client.post_restart = AsyncMock(
+        side_effect=RuntimeError("503 Service Unavailable")
+    )
+    async with _mounted_dashboard(client=client) as (app, _pilot, runner):
+        runner.next_value = True
+        app.action_service_restart()
+        await _drain_workers(app)
+        msgs = app._notifications
+        assert any("Restart failed" in n["message"] for n in msgs)
+        assert any(n["severity"] == "error" for n in msgs)
 
 
 # ---------------------------------------------------------------------------
