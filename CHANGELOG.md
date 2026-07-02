@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **ADR-006 auth model implemented** (see `docs/adrs/ADR-006-auth-model.md`).
+  `bastion init` issues a 256-bit bearer token at `~/.config/bastion/token`
+  (mode 0600, owner-checked, read from file only — never env or CLI);
+  `/broker/*` and `/a2a/*` accept it via constant-time compare alongside the
+  existing `auth.api_keys`. Loopback requests stay exempt unless
+  `auth.require_auth_loopback: true`; repeated failures trip a per-IP 30s
+  lockout (`auth.lockout`). **A non-loopback bind refuses to start while
+  auth is disabled** — the fatal error includes the remediation.
+- **Default bind is now loopback-only** (`server.host: "127.0.0.1"`). LAN
+  exposure is a deliberate, auth-gated decision instead of the default.
+- **DNS-rebinding guard.** Requests with a foreign `Host` header are
+  rejected on loopback binds (allowlist: loopback names, the bind host, the
+  `public_url` host, plus `server.trusted_hosts`), and cross-origin browser
+  requests to `/broker/*`/`/a2a/*` are rejected via `Origin` validation.
+  Kernel loopback routing alone is not a security boundary against
+  in-browser attackers (cf. Ollama CVE-2024-28224).
+- **Dashboard restart no longer uses sudo.** New auth-gated, audited
+  `POST /broker/control/restart` (202) gracefully drains the broker and
+  re-execs it in place; the dashboard's `[s]` key posts it via the admin
+  client. The sudoers template is retired and a user-mode systemd unit
+  (`systemd/bastion-user.service.example`, `loginctl enable-linger`) ships
+  for fully unprivileged operation.
+
+### Documentation
+- `docs/security.md` — threat model and hardening guide rewritten for the
+  ADR-006 defaults (token auth, loopback exemption semantics, rebinding
+  guard, no-sudo restart path).
+- `docs/getting-started.md` — `bastion init` documented as a first-run step;
+  `docs/configuration.md` — `server.host` default and `server.trusted_hosts`
+  documented; `systemd/README.md` — user-service setup is the recommended
+  path.
+
 ## [0.5.0a2] - 2026-06-23
 
 _Pre-release (alpha). Packaging/tooling fixes on top of `0.5.0a1`; no runtime broker changes. Still excluded from `pip install bastion-broker` by default (PEP 440 pre-release)._

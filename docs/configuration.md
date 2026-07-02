@@ -50,10 +50,11 @@ BASTION server settings.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `host` | string | `"0.0.0.0"` | Bind address |
+| `host` | string | `"127.0.0.1"` | Bind address. Loopback-only by default (ADR-006); a non-loopback bind refuses to start unless `auth.enabled: true`. |
 | `port` | int | `11434` | Listen port (standard Ollama port) |
 | `admin_port` | int | `0` | Admin+A2A port. `0` = disabled (single-port mode). Set to a different port to enable two-port mode. |
 | `public_url` | string | `null` | Full external URL for A2A agent card advertisement. Use when BASTION runs behind a reverse proxy or on a specific IP and you want third-party agents to discover the correct endpoint. Defaults to `http://localhost:<port>` when unset. |
+| `trusted_hosts` | list[str] | `[]` | Extra hostnames accepted by the DNS-rebinding guard. Loopback names, the bind host, and the `public_url` host are always accepted; on loopback binds any other `Host` header is rejected with 400. |
 
 ### gpu
 

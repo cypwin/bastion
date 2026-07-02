@@ -86,7 +86,7 @@ _(none open — see "Resolved in v0.4.1" below)_
 
 ## Minor
 
-### Unauthenticated admin surface discloses build/config metadata (accepted risk pending ADR-006)
+### Unauthenticated admin surface discloses build/config metadata (RESOLVED by ADR-006, v0.5.0 unreleased)
 
 - **Location:** `GET /broker/version` (git SHA, boot time), `GET /broker/catalog`
   (`registry_source` config path — home directory redacted to `~` since S130).
@@ -95,9 +95,12 @@ _(none open — see "Resolved in v0.4.1" below)_
   the redacted config path. On the reference deployment exposure is bounded
   by the nftables port lockdown; on other hosts it is operator
   responsibility.
-- **Status:** Accepted risk until ADR-006 bearer-token auth lands in v0.5,
-  which gates the entire `/broker/*` surface by default. Enable
-  `auth.api_keys` today if the port is reachable beyond localhost.
+- **Status:** RESOLVED by the ADR-006 implementation: the default bind is
+  now loopback-only, a non-loopback bind refuses to start without enabled
+  auth, and the DNS-rebinding guard blocks in-browser access to the
+  loopback surface. Loopback CLI access remains auth-exempt **by design**
+  (documented in `docs/security.md`); set `auth.require_auth_loopback: true`
+  on shared hosts to close it entirely.
 
 ### Dev `httpx` dep was unpinned (FIXED in v0.4 Phase 4)
 

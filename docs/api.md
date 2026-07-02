@@ -457,6 +457,26 @@ curl -X POST http://localhost:11434/broker/resume
 {"status": "running"}
 ```
 
+#### `POST /broker/control/restart`
+
+Gracefully restart the broker process (ADR-006). The broker answers
+`202`, emits a `control_restart` audit record, drains in-flight work via
+its normal shutdown path, and re-execs itself in place. Replaces any need
+for a sudo/systemctl grant.
+
+```bash
+curl -X POST http://localhost:11434/broker/control/restart
+```
+
+**Response (202):**
+```json
+{"status": "restarting", "detail": "graceful shutdown, then re-exec"}
+```
+
+Returns `503` when the broker was not launched via `bastion` /
+`python -m bastion` (no restart handler is registered — e.g. embedded in
+tests or a custom ASGI host).
+
 ### Watchdog
 
 #### `GET /broker/watchdog`

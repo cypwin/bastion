@@ -95,6 +95,16 @@ Code surfaces touched in v0.5:
 
 Token format: `bst_` prefix + 256-bit base64url (no padding). Length 47 chars total. Constant-time compare via `hmac.compare_digest`.
 
+Call-7 implementation decision (2026-07-02): the in-process self-restart
+was selected over the DBus/systemd-unit variant. `POST /broker/control/restart`
+(202, audited, admin-gated) SIGTERMs the process after the response is
+flushed; uvicorn drains gracefully; `__main__` then re-execs the original
+command line (`python -m bastion …`). This works identically under systemd
+(PID is preserved across `execv`), in a terminal, and under the desktop
+launcher — no privileged helper of any kind. A user-mode unit
+(`systemd/bastion-user.service.example`) replaces the retired sudoers
+template for service management.
+
 Storage: file mode 0600 enforced on read (if other modes, refuse to start with a clear error). Owner check (if file owner != `os.geteuid()`, refuse). Never read from environment variables or command-line args — file-only.
 
 ## References
