@@ -198,6 +198,19 @@ def _maybe_reexec() -> None:
     os.execv(sys.executable, argv)
 
 
+def _absorb_sigterm(signum: int, frame: object) -> None:  # noqa: ARG001
+    """Survive the SIGTERM that uvicorn re-raises after graceful shutdown.
+
+    uvicorn's ``capture_signals()`` restores whatever handlers were
+    installed before ``serve()``, then re-raises captured signals so the
+    exit status reflects them (verified on uvicorn 0.40.0). The default
+    disposition would kill the process before ``_maybe_reexec()`` runs.
+    With this absorber installed as the "original" handler, a requested
+    restart reaches the re-exec, and a normal stop falls through to a
+    clean exit 0 — which systemd also treats as success.
+    """
+
+
 def main() -> None:
     # ADR-006: `bastion init [--rotate]` issues the first-run auth token, then exits.
     # Handled before argparse (options-only) so the existing flag CLI is untouched.
@@ -375,6 +388,7 @@ def main() -> None:
     # ADR-006 call-7: POST /broker/control/restart triggers a graceful
     # SIGTERM-shutdown, then _maybe_reexec() below relaunches the broker.
     set_restart_handler(_request_self_restart)
+    signal.signal(signal.SIGTERM, _absorb_sigterm)
 
     if config.server.two_port_mode:
         # Two-port mode: proxy on port, admin on admin_port
