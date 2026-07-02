@@ -249,7 +249,20 @@ class TestBrokerPreload:
         client.app.state.stubs.vram_tracker.can_load_model = AsyncMock(
             return_value=(True, "ok")
         )
-        with patch("bastion.server.httpx.AsyncClient") as mock_cls:
+        # The real-lifespan VRAMManager fails CLOSED on reserve(is_swap=True)
+        # when no nvidia-smi reading exists — correct F5 behavior in this
+        # sensor-dark test env. Stub the reservation so the happy path is
+        # reachable; commit must then be awaited exactly once.
+        with (
+            patch.object(
+                server_mod._vram_manager, "reserve",
+                AsyncMock(return_value=MagicMock()),
+            ),
+            patch.object(
+                server_mod._vram_manager, "commit", AsyncMock()
+            ) as commit_mock,
+            patch("bastion.server.httpx.AsyncClient") as mock_cls,
+        ):
             instance = AsyncMock()
             instance.post = AsyncMock(return_value=MagicMock(status_code=200))
             mock_cls.return_value.__aenter__.return_value = instance
@@ -260,6 +273,7 @@ class TestBrokerPreload:
         body = resp.json()
         assert body["status"] == "loaded"
         assert body["model"] == "qwen3:14b"
+        commit_mock.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
