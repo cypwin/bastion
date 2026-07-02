@@ -102,6 +102,21 @@ _(none open — see "Resolved in v0.4.1" below)_
   (documented in `docs/security.md`); set `auth.require_auth_loopback: true`
   on shared hosts to close it entirely.
 
+### Scheduler logs "Drain complete — queue empty" ~10×/second while watchdog-unhealthy
+
+- **Observed:** 2026-07-02, during the ADR-006 restart e2e run (broker up with
+  Ollama absent). Once the watchdog marked the system UNHEALTHY and the
+  scheduler entered drain mode, `bastion.scheduler: Drain complete — queue
+  empty` was emitted roughly every 100 ms at INFO, indefinitely.
+- **Problem:** during a real Ollama outage this floods the journal/audit disk
+  and buries actionable log lines. The drain-complete transition should log
+  once (or on state change), not every scheduler tick.
+- **Fix path:** log the drain-complete message only on the transition into
+  the drained state (guard with a `_drain_logged` flag reset when draining
+  starts), or demote the repeat to DEBUG. Regression test: unhealthy watchdog
+  + empty queue → exactly one INFO drain-complete line.
+- **Surfaced by:** live restart e2e (`tests/test_e2e_restart.py` groundwork).
+
 ### Dev `httpx` dep was unpinned (FIXED in v0.4 Phase 4)
 
 - **Status:** Resolved. `pyproject.toml` dev now reads
