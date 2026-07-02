@@ -474,3 +474,33 @@ class TestFastShedThrottlesCaller:
 
         assert resp.status_code == 503
         limiter.throttle.assert_called_once_with("203.0.113.9", "qwen3:14b")
+
+
+class TestRejectedGrants:
+    """A grant event set by ``_dispatch_error_cleanup`` is a rejection, not a
+    grant: dispatch FAILED, so forwarding would hit Ollama (and increment
+    in-flight counters) for a request the scheduler could not dispatch —
+    the same unmarked-grant class as the swept-request bug."""
+
+    @pytest.mark.asyncio
+    async def test_rejected_grant_returns_502_and_does_not_forward(self):
+        async def rejecting_enqueue(queued: QueuedRequest):
+            event = asyncio.Event()
+            event.rejected = "dispatch_error"  # type: ignore[attr-defined]
+            event.set()
+            return event, lambda: None, lambda: None
+
+        proxy = OllamaProxy(BrokerConfig(), enqueue_fn=rejecting_enqueue)
+
+        post_mock = AsyncMock()
+        with patch.object(proxy._http, "post", post_mock), \
+             patch.object(proxy._http, "stream", MagicMock()) as stream_mock:
+            req = _make_request(
+                body=b'{"model": "qwen3:14b", "prompt": "hi", "stream": false}'
+            )
+            resp = await proxy.handle_request(req)
+
+        assert resp.status_code == 502
+        assert "dispatch" in json.loads(bytes(resp.body)).get("error", "")
+        post_mock.assert_not_called()
+        stream_mock.assert_not_called()
