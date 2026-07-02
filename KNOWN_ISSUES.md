@@ -60,16 +60,17 @@ _(none open — see "Resolved in v0.4.1" below)_
 - **Surfaced by:** a high-concurrency batch run (2026-06-11); filed
   S131 (2026-06-12).
 
-### `_dispatch_error_cleanup` sets grant events without distinguishing failure from grant
+### `_dispatch_error_cleanup` sets grant events without distinguishing failure from grant (RESOLVED, v0.5.0 unreleased)
 
-- **Location:** `src/bastion/server.py:1279-1291`
+- **Location:** `src/bastion/server.py` (`_dispatch_error_cleanup`)
 - **Problem:** Same bug class as the swept-request issue resolved in v0.5
   (see below): when dispatch fails, `_dispatch_error_cleanup` pops and sets
   the grant event with no marker, so the waiting proxy handler treats the
   failure as a grant and forwards to Ollama anyway.
-- **Fix path:** reuse the `swept`-style attribute marker (perhaps renamed
-  to a generic `rejected`) so the proxy returns an error instead of
-  forwarding; one unit test mirroring `TestReleaseSweptRequest`.
+- **Status:** RESOLVED (2026-07-02): the grant event is marked
+  `rejected="dispatch_error"` before being set; the proxy returns **502**
+  instead of forwarding. Pinned by
+  `TestDispatchErrorCleanup` (server) + `TestRejectedGrants` (proxy).
 - **Surfaced by:** S131 swept-vs-granted fix (deliberately not folded in to
   keep that change minimal).
 

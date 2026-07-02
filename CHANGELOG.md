@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Failed dispatches are no longer forwarded to Ollama.** A grant event set
+  by the dispatch-error cleanup path carried no marker, so the waiting proxy
+  handler treated the failure as a real grant and forwarded anyway (same
+  unmarked-grant class as the v0.5.0a1 swept-request fix). The event is now
+  marked `rejected` and the proxy answers **502**.
+- **Swap-brake review fixes** (pre-merge review, 2026-07-02): the F4
+  infeasible latch now survives the residency delta caused by the admin
+  force-unload it pairs with (it previously self-cleared on the next
+  scheduler tick, letting the caller's `keep_alive=-1` re-pin proceed);
+  `/broker/preload` now gates through `reserve(is_swap=True)` so the F5
+  cold-swap fail-closed path covers preloads; the proxy's latched-infeasible
+  fast-shed applies the same rate-limit admission coupling as the preload
+  funnel (a shed is never a faster retry path); admin unloads debit the
+  brake's token bucket like internal evictions; and the swap-brake
+  force-release remote-guard now recognizes the ADR-006 on-disk token as
+  enforced auth (token-only setups no longer 403 valid remote overrides).
+
 ### Security
 - **ADR-006 auth model implemented** (see `docs/adrs/ADR-006-auth-model.md`).
   `bastion init` issues a 256-bit bearer token at `~/.config/bastion/token`
