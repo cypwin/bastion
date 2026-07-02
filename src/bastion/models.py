@@ -28,7 +28,7 @@ class OllamaConfig(BaseModel):
 
 class ServerConfig(BaseModel):
     """BASTION server settings."""
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"  # ADR-006 §2: loopback by default; non-loopback needs auth
     port: int = 11434  # Standard Ollama port — clients connect here
     admin_port: int = 0  # Separate admin+A2A port (0 = disabled, same port as proxy)
     public_url: str | None = None  # Full external URL for A2A agent card advertisement

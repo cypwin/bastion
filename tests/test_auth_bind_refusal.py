@@ -8,8 +8,13 @@ the on-disk-token check hermetic.
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from bastion.auth import is_public_bind, issue_token, public_bind_auth_error
-from bastion.models import AuthConfig
+from bastion.config import load_config
+from bastion.models import AuthConfig, ServerConfig
 
 
 def test_loopback_is_not_public():
@@ -46,3 +51,21 @@ def test_public_enabled_without_credential_is_refused():
 def test_public_enabled_with_token_is_allowed():
     issue_token()
     assert public_bind_auth_error(AuthConfig(enabled=True), "0.0.0.0") is None
+
+
+def test_default_server_bind_is_loopback():
+    """ADR-006 §2 mandates a loopback default bind. If the no-config default is
+    public, the shipped product trips its own §3 startup guard (auth off by
+    default), the broker exits 1, and the desktop dashboard renders empty."""
+    assert is_public_bind(ServerConfig().host) is False
+
+
+@pytest.mark.parametrize("cfg_name", ["broker.yaml", "broker.example.yaml"])
+def test_shipped_config_starts_without_auth(cfg_name):
+    """Regression (2026-06-29): the desktop launcher runs
+    ``python -m bastion --config config/broker.yaml``. The shipped config must
+    not trigger the ADR-006 §3 non-loopback-bind refusal, or the broker dies on
+    startup and the dashboard polls a dead broker — every panel renders empty."""
+    repo_root = Path(__file__).resolve().parent.parent
+    config = load_config(repo_root / "config" / cfg_name)
+    assert public_bind_auth_error(config.auth, config.server.host) is None

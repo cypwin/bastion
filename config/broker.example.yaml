@@ -16,7 +16,10 @@ ollama:
 
 # ── Broker server ───────────────────────────────────────────────────
 server:
-  host: "0.0.0.0"
+  host: "127.0.0.1"        # ADR-006 §2: loopback-only by default. For LAN exposure,
+                           # set "0.0.0.0" AND enable auth (auth.enabled: true +
+                           # `bastion init`) — non-loopback bind without auth refuses
+                           # to start.
   port: 11434              # Standard Ollama port — clients connect here
   # admin_port: 9999       # Uncomment for two-port mode (admin on separate port)
 
