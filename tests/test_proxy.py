@@ -446,3 +446,31 @@ class TestSweptRequests:
             resp = await proxy.handle_request(req)
 
         assert resp.status_code == 200
+
+
+class TestFastShedThrottlesCaller:
+    """Review finding (2026-07-02): the NH-2 fast-shed must apply the same
+    admission coupling as the preload funnel — a client that ignores
+    Retry-After and hot-retries the latched model gets its rate-limit bucket
+    drained, not a faster failure loop."""
+
+    @pytest.mark.asyncio
+    async def test_latched_fast_shed_throttles_caller(self):
+        async def fake_enqueue(queued: QueuedRequest):
+            raise AssertionError("latched request must never be enqueued")
+
+        proxy = OllamaProxy(BrokerConfig(), enqueue_fn=fake_enqueue)
+        proxy._latch_retry_after_fn = (
+            lambda model: 4.0 if model == "qwen3:14b" else None
+        )
+
+        limiter = MagicMock()
+        limiter._get_client_ip.return_value = "203.0.113.9"
+        with patch("bastion.proxy.find_rate_limiter", return_value=limiter):
+            req = _make_request(
+                body=b'{"model": "qwen3:14b", "prompt": "hi", "stream": false}'
+            )
+            resp = await proxy.handle_request(req)
+
+        assert resp.status_code == 503
+        limiter.throttle.assert_called_once_with("203.0.113.9", "qwen3:14b")

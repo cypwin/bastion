@@ -1903,3 +1903,39 @@ class TestColdSwapFailClosed:
 
         assert result is True
         assert sched._swaps_during_brake == 1
+
+
+# ---------------------------------------------------------------------------
+# Review findings (2026-07-02) — admin force-unload brake integration
+# ---------------------------------------------------------------------------
+
+
+class TestAdminUnloadBrakeIntegration:
+    @pytest.mark.asyncio
+    async def test_force_unload_latch_survives_next_tick(
+        self, sched_config: BrokerConfig
+    ) -> None:
+        """The F4 latch must survive the residency delta caused by the unload
+        itself — the pre-fix behavior cleared it on the very next tick, letting
+        the caller's keep_alive=-1 re-pin proceed ~100ms later."""
+        sched = _make_sched(sched_config)
+        sched.swap_brake.clear_on_residency_delta({"qwen3:14b", "other:8b"})
+        with patch.object(sched.vram, "unload_model", AsyncMock(return_value=True)):
+            status, _ = await sched.unload_model_admin("qwen3:14b")
+        assert status == "unloaded"
+        # Next tick: residency now reflects the unload — latch must hold.
+        sched.swap_brake.clear_on_residency_delta({"other:8b"})
+        assert sched.swap_brake.is_latched("qwen3:14b") is True
+
+    @pytest.mark.asyncio
+    async def test_admin_unload_debits_brake_token(
+        self, sched_config: BrokerConfig
+    ) -> None:
+        """D4 two-token accounting: an admin unload is a real residency
+        transition and must debit the bucket like the internal unload path."""
+        sched = _make_sched(sched_config)
+        before = sched.swap_brake.snapshot()["tokens"]
+        with patch.object(sched.vram, "unload_model", AsyncMock(return_value=True)):
+            await sched.unload_model_admin("qwen3:14b")
+        after = sched.swap_brake.snapshot()["tokens"]
+        assert after <= before - 0.9  # ~1 token debited (tiny refill slack)

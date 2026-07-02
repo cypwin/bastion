@@ -46,6 +46,9 @@ class _FakeBrake:
     def record_load(self, model: str) -> None:
         self.loaded.append(model)
 
+    def abort_probe(self) -> None:
+        self.aborted = getattr(self, "aborted", 0) + 1
+
 
 class _FakeScheduler:
     def __init__(self, brake: _FakeBrake) -> None:
@@ -372,3 +375,91 @@ def test_preload_post_failure_aborts_orphan_probe(factory, monkeypatch):
 
     assert brake._probe_outstanding is False
     assert brake.snapshot()["state"] == BrakeState.OPEN
+
+
+# ── Review finding (2026-07-02): preload must gate through reserve(is_swap=True) ──
+
+
+class _FakeReservation:
+    pass
+
+
+def _install_with_manager(brake_decision: BrakeDecision, *, reserve_raises: bool):
+    from unittest.mock import AsyncMock, MagicMock
+
+    brake = _FakeBrake(brake_decision)
+    srv._scheduler = _FakeScheduler(brake)  # type: ignore[assignment]
+    srv._vram_tracker = _FakeTracker(can_load=True)  # type: ignore[assignment]
+    manager = MagicMock()
+    if reserve_raises:
+        manager.reserve = AsyncMock(
+            side_effect=ValueError("hardware gate blind — cold swap fails closed")
+        )
+    else:
+        manager.reserve = AsyncMock(return_value=_FakeReservation())
+    manager.commit = AsyncMock()
+    manager.release = AsyncMock()
+    srv._vram_manager = manager  # type: ignore[assignment]
+    return brake, manager
+
+
+class TestPreloadReserveIsSwap:
+    """F5 contract: a preload is a residency-increasing COLD load, so with a
+    VRAMManager present it must gate through ``reserve(is_swap=True)`` — the
+    fail-closed-on-sensor-miss path — not the steady-state fail-open
+    ``can_load_model`` check alone."""
+
+    def test_preload_reserves_with_is_swap_true_and_commits(self, records):
+        brake, manager = _install_with_manager(_PROCEED, reserve_raises=False)
+        client = TestClient(create_app(BrokerConfig()))
+
+        resp = client.post("/broker/preload", json={"model": "qwen3:14b"})
+
+        assert resp.status_code == 200
+        manager.reserve.assert_awaited_once()
+        assert manager.reserve.call_args.kwargs.get("is_swap") is True
+        manager.commit.assert_awaited_once()
+        manager.release.assert_not_awaited()
+        assert brake.loaded == ["qwen3:14b"]
+
+    def test_preload_fails_closed_when_reserve_refuses(self, records):
+        """A fail-closed reserve (transient nvidia-smi miss on the cold path)
+        must refuse the preload BEFORE any load POST reaches Ollama."""
+        brake, manager = _install_with_manager(_PROCEED, reserve_raises=True)
+        client = TestClient(create_app(BrokerConfig()))
+
+        resp = client.post("/broker/preload", json={"model": "qwen3:14b"})
+
+        assert resp.status_code == 409
+        assert resp.json()["reason_code"] == "vram_no_fit"
+        assert records == []  # no /api/generate POST was issued
+        assert brake.loaded == []
+        manager.commit.assert_not_awaited()
+
+    def test_preload_releases_reservation_when_load_fails(self, records, monkeypatch):
+        """A reserve that succeeds but whose load POST raises must release the
+        reservation (and never commit)."""
+        brake, manager = _install_with_manager(_PROCEED, reserve_raises=False)
+
+        class _ExplodingClient:
+            def __init__(self, *_a, **_k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def post(self, *_a, **_k):
+                raise RuntimeError("ollama connection dropped mid-load")
+
+        monkeypatch.setattr(srv.httpx, "AsyncClient", _ExplodingClient)
+        client = TestClient(create_app(BrokerConfig()), raise_server_exceptions=False)
+
+        resp = client.post("/broker/preload", json={"model": "qwen3:14b"})
+
+        assert resp.status_code == 500
+        manager.release.assert_awaited_once()
+        manager.commit.assert_not_awaited()
+        assert brake.loaded == []

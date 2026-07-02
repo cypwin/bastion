@@ -527,3 +527,47 @@ class TestBrakeStateGauge:
             BrakeState.HALF_OPEN.gauge_value, BrakeState.OPEN.gauge_value,
         ]
         assert vals == sorted(vals)  # strictly increasing with engagement severity
+
+
+# ---------------------------------------------------------------------------
+# Review finding (2026-07-02) — admin-unload latch baseline
+# ---------------------------------------------------------------------------
+
+
+class TestAdminUnloadLatchBaseline:
+    """A latch paired with an admin force-unload must survive the residency
+    delta CAUSED BY that unload — otherwise the next scheduler tick (~100ms)
+    clears it and the caller's keep_alive=-1 re-pin proceeds, defeating the
+    F4 'refuse this model's next loads' contract."""
+
+    def test_latch_survives_the_unload_it_paired_with(self) -> None:
+        clk = FakeClock()
+        b = _brake(clk)
+        b.clear_on_residency_delta({"pinned:a", "victim:x"})  # pre-unload tick
+        b.note_infeasible("victim:x")  # admin force-unload latches the model
+        assert b.is_latched("victim:x") is True
+        # Next tick reflects the unload itself (victim gone) — must NOT clear.
+        b.clear_on_residency_delta({"pinned:a"})
+        assert b.is_latched("victim:x") is True
+
+    def test_latch_clears_when_model_reappears(self) -> None:
+        """A reappearance means someone reloaded it anyway — shedding further
+        requests for a model that IS resident again would be wrong."""
+        clk = FakeClock()
+        b = _brake(clk)
+        b.clear_on_residency_delta({"pinned:a", "victim:x"})
+        b.note_infeasible("victim:x")
+        b.clear_on_residency_delta({"pinned:a"})              # the unload itself
+        b.clear_on_residency_delta({"pinned:a", "victim:x"})  # re-pinned/reloaded
+        assert b.is_latched("victim:x") is False
+
+    def test_swap_candidate_latch_semantics_unchanged(self) -> None:
+        """The primary path latches a NON-resident candidate; its latch still
+        clears on any real residency delta."""
+        clk = FakeClock()
+        b = _brake(clk)
+        b.clear_on_residency_delta({"pinned:a"})
+        b.note_infeasible("candidate:z")  # candidate is not resident
+        assert b.is_latched("candidate:z") is True
+        b.clear_on_residency_delta({"pinned:a", "other:b"})  # real delta
+        assert b.is_latched("candidate:z") is False
