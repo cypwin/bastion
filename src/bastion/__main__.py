@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -164,6 +165,39 @@ def _init_token(*, rotate: bool) -> None:
         print("Pass `--rotate` to replace it.")
 
 
+# ── ADR-006 call-7: self-restart plumbing ───────────────────────────────
+# POST /broker/control/restart (server.py) invokes _request_self_restart
+# after its 202 response is flushed: SIGTERM triggers uvicorn's graceful
+# shutdown (queue drain, watchdog STOPPING), then main() re-execs the
+# original command line so the new process picks up updated code/config.
+_restart_requested = False
+
+
+def _request_self_restart() -> None:
+    """Flag a restart and SIGTERM ourselves (uvicorn handles TERM gracefully)."""
+    global _restart_requested
+    _restart_requested = True
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _reexec_argv() -> list[str]:
+    """Reconstruct the launch command as a ``python -m bastion`` invocation.
+
+    Works for both ``python -m bastion`` and the ``bastion`` console script:
+    the original CLI arguments carry over, the interpreter stays the same.
+    """
+    return [sys.executable, "-m", "bastion", *sys.argv[1:]]
+
+
+def _maybe_reexec() -> None:
+    """Replace this process with a fresh broker if a restart was requested."""
+    if not _restart_requested:
+        return
+    argv = _reexec_argv()
+    logging.getLogger("bastion").info("Restart requested — re-exec: %s", argv)
+    os.execv(sys.executable, argv)
+
+
 def main() -> None:
     # ADR-006: `bastion init [--rotate]` issues the first-run auth token, then exits.
     # Handled before argparse (options-only) so the existing flag CLI is untouched.
@@ -309,7 +343,7 @@ def main() -> None:
 
     # Lazy import to allow config override before app creation
     from bastion.config import load_config
-    from bastion.server import create_app
+    from bastion.server import create_app, set_restart_handler
 
     try:
         config = load_config(args.config)
@@ -338,6 +372,10 @@ def main() -> None:
     for line in _security_banner_lines(config):
         logger.warning(line)
 
+    # ADR-006 call-7: POST /broker/control/restart triggers a graceful
+    # SIGTERM-shutdown, then _maybe_reexec() below relaunches the broker.
+    set_restart_handler(_request_self_restart)
+
     if config.server.two_port_mode:
         # Two-port mode: proxy on port, admin on admin_port
         admin_port = config.server.admin_port
@@ -356,6 +394,8 @@ def main() -> None:
             host, port, config.ollama.host, config.ollama.port,
         )
         uvicorn.run(app, host=host, port=port, log_level=args.log_level.lower())
+
+    _maybe_reexec()
 
 
 async def _run_two_port(

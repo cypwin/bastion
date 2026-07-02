@@ -995,29 +995,24 @@ class BastionDashboard(App):
             self.notify(f"Drain toggle failed: {exc}", severity="error")
 
     def action_service_restart(self) -> None:
-        """Restart bastion.service via systemctl (dispatched off the UI thread)."""
+        """Restart the broker via POST /broker/control/restart (ADR-006 call-7).
+
+        Replaces the former privileged shellout — the broker gracefully
+        drains and re-execs itself; no elevated grant needed.
+        """
 
         async def _do_restart() -> None:
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    "sudo", "-n", "systemctl", "restart", "bastion.service",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                try:
-                    _, stderr = await asyncio.wait_for(
-                        proc.communicate(), timeout=15.0
-                    )
-                except TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-                    self.notify("Restart timed out after 15s", severity="error")
-                    return
-                if proc.returncode == 0:
-                    self.notify("bastion.service restarted")
+                result = await self._client.post_restart()
+                if result.get("status") == "restarting":
+                    self.notify("Broker restart requested (graceful re-exec)")
                 else:
-                    msg = stderr.decode("utf-8", errors="replace").strip()
-                    self.notify(f"Restart failed: {msg}", severity="error")
+                    detail = (
+                        result.get("detail")
+                        or result.get("error")
+                        or "unknown response"
+                    )
+                    self.notify(f"Restart failed: {detail}", severity="warning")
             except Exception as exc:
                 self.notify(f"Restart failed: {exc}", severity="error")
 
@@ -1028,8 +1023,8 @@ class BastionDashboard(App):
 
         self.push_screen(
             ConfirmActionModal(
-                "Restart Service",
-                "Restart bastion.service via systemctl? Requires sudo.",
+                "Restart Broker",
+                "Restart the broker via its control endpoint?",
             ),
             callback=_handle_confirm,
         )

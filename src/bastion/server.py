@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import bastion
@@ -1769,6 +1769,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         await _vram_tracker.close()
 
 
+# ── ADR-006 call-7: restart handler seam ────────────────────────────────
+# Registered by ``bastion.__main__`` at launch. None when the broker is
+# embedded (tests, custom ASGI hosts) — then POST /broker/control/restart
+# answers 503 instead of pretending a restart is possible.
+_restart_handler: Callable[[], None] | None = None
+
+
+def set_restart_handler(handler: Callable[[], None] | None) -> None:
+    """Register the process-restart callable behind /broker/control/restart."""
+    global _restart_handler
+    _restart_handler = handler
+
+
 def create_app(config: BrokerConfig) -> FastAPI:
     """Create and configure the FastAPI application."""
     global _config
@@ -2038,6 +2051,31 @@ def create_app(config: BrokerConfig) -> FastAPI:
             await _scheduler.resume()
             return {"status": "running"}
         return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
+
+    @broker_router.post("/control/restart", status_code=202)
+    async def control_restart(request: Request, background_tasks: BackgroundTasks):
+        """Gracefully restart the broker process (ADR-006 call-7).
+
+        Replaces the dashboard's ``sudo -n systemctl restart`` shellout.
+        The handler runs after the 202 response is flushed: it SIGTERMs
+        this process, uvicorn drains via lifespan, and __main__ re-execs
+        the original command line.
+        """
+        if _restart_handler is None:
+            return JSONResponse(
+                {
+                    "error": (
+                        "Restart unavailable: no restart handler registered "
+                        "(broker not launched via `python -m bastion`)"
+                    )
+                },
+                status_code=503,
+            )
+        audit.emit("control_restart", {
+            "client_host": request.client.host if request.client else "unknown",
+        })
+        background_tasks.add_task(_restart_handler)
+        return {"status": "restarting", "detail": "graceful shutdown, then re-exec"}
 
     @broker_router.get("/metrics")
     async def broker_metrics():
@@ -2899,6 +2937,28 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
             await _scheduler.resume()
             return {"status": "running"}
         return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
+
+    @broker_router.post("/control/restart", status_code=202)
+    async def control_restart(request: Request, background_tasks: BackgroundTasks):
+        """Gracefully restart the broker process (ADR-006 call-7, admin app).
+
+        See create_app's control_restart for the contract.
+        """
+        if _restart_handler is None:
+            return JSONResponse(
+                {
+                    "error": (
+                        "Restart unavailable: no restart handler registered "
+                        "(broker not launched via `python -m bastion`)"
+                    )
+                },
+                status_code=503,
+            )
+        audit.emit("control_restart", {
+            "client_host": request.client.host if request.client else "unknown",
+        })
+        background_tasks.add_task(_restart_handler)
+        return {"status": "restarting", "detail": "graceful shutdown, then re-exec"}
 
     @broker_router.get("/metrics")
     async def broker_metrics():

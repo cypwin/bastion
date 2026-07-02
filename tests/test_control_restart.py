@@ -33,7 +33,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import bastion.__main__ as main_mod
-import bastion.server as server_mod
 from bastion.auth import issue_token
 from bastion.dashboard.client import BastionClient
 from bastion.models import AuthConfig, BrokerConfig

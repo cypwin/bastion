@@ -313,14 +313,20 @@ def test_gpu_temp_threshold_below_ceiling_is_green() -> None:
     )
 
 
-def test_service_restart_uses_async_subprocess() -> None:
-    """The service-restart handler must NOT call subprocess.run inline;
-    it must dispatch to an async worker. Verified by source inspection."""
+def test_service_restart_no_subprocess_no_sudo() -> None:
+    """ADR-006 slice 5: the restart handler must go through the auth-gated
+    control endpoint — never a subprocess, never sudo/systemctl — and still
+    dispatch via run_worker to avoid blocking the TUI. Source inspection."""
     from bastion.dashboard import app as app_module
 
     source = inspect.getsource(app_module.BastionDashboard.action_service_restart)
-    assert "asyncio.create_subprocess_exec" in source, (
-        "action_service_restart must use asyncio.create_subprocess_exec, not subprocess.run"
+    for banned in ("subprocess", "sudo", "systemctl"):
+        assert banned not in source, (
+            f"action_service_restart must not reference {banned!r} — the sudo "
+            "shellout was replaced by POST /broker/control/restart (ADR-006)"
+        )
+    assert "post_restart" in source, (
+        "action_service_restart must POST /broker/control/restart via the client"
     )
     assert "run_worker" in source, (
         "action_service_restart must dispatch via run_worker to avoid blocking the TUI"

@@ -231,7 +231,7 @@ class HelpModal(ModalScreen[bool]):
             yield Label("")
             yield Label(" BROKER")
             yield Label("  [d]  Toggle drain mode (pause/resume scheduling)")
-            yield Label("  [s]  Restart bastion.service (requires sudoers)")
+            yield Label("  [s]  Restart broker (control endpoint)")
             yield Label("")
             yield Label("  Data refreshes automatically at the configured interval.")
             yield Label("  Connection indicator shows STALE when broker unreachable.")
