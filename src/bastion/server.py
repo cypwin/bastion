@@ -1283,9 +1283,15 @@ def _dispatch_error_cleanup(request_id: str) -> None:
 
     Pops from _pending_grants and _pending_completions, setting both events
     so nothing waits forever. Called by scheduler._dispatch_error_fn.
+
+    The grant event is marked ``rejected`` BEFORE being set — same
+    unmarked-grant class as the swept-request bug (08e8bad): a bare set is
+    indistinguishable from a real grant, so the waiting proxy handler would
+    forward the FAILED dispatch to Ollama.
     """
     grant_evt = _pending_grants.pop(request_id, None)
     if grant_evt:
+        grant_evt.rejected = "dispatch_error"  # type: ignore[attr-defined]
         grant_evt.set()
     completion_evt = _pending_completions.pop(request_id, None)
     if completion_evt:

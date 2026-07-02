@@ -379,6 +379,21 @@ class OllamaProxy:
                     status_code=504,
                 )
 
+            # Same unmarked-grant class as the sweep: a grant set by
+            # _dispatch_error_cleanup means dispatch FAILED — forwarding would
+            # hit Ollama (and bump in-flight counters) for a request the
+            # scheduler could not dispatch.
+            rejection = getattr(grant_event, "rejected", None)
+            if rejection:
+                logger.warning(
+                    "Request %s grant was rejected (%s) — not forwarding",
+                    queued.id, rejection,
+                )
+                return JSONResponse(
+                    {"error": f"Scheduler dispatch failed ({rejection}); retry later"},
+                    status_code=502,
+                )
+
             logger.debug("Request %s granted by scheduler", queued.id)
             queue_wait_seconds = queued.age_seconds
 
