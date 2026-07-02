@@ -34,6 +34,7 @@ from bastion import audit, metrics
 from bastion.circuitbreaker import CircuitBreaker
 from bastion.inference_tap import InferenceTapCollector
 from bastion.models import BrokerConfig, PriorityTier, QueuedRequest
+from bastion.ratelimit import find_rate_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -292,6 +293,13 @@ class OllamaProxy:
             if self._latch_retry_after_fn is not None:
                 latch_retry = self._latch_retry_after_fn(model)
                 if latch_retry is not None:
+                    # Admission coupling (same contract as the preload funnel):
+                    # drain this caller's rate-limit bucket so a client that
+                    # ignores Retry-After cannot hot-retry the fast-shed into a
+                    # CPU busy-loop — a shed must never be a FASTER retry path.
+                    limiter = find_rate_limiter(request.scope.get("app"))
+                    if limiter is not None:
+                        limiter.throttle(limiter._get_client_ip(request), model)
                     logger.warning(
                         "Fast-shedding '%s': demand exceeds VRAM capacity (latched "
                         "infeasible) — 503 Retry-After %.0fs", model, latch_retry,

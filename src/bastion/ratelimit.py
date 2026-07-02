@@ -196,3 +196,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             )
 
         return await call_next(request)
+
+
+def find_rate_limiter(app: Any) -> RateLimitMiddleware | None:
+    """Walk a built ASGI middleware stack and return the live rate limiter.
+
+    Shed paths (the preload funnel, the proxy's latched-infeasible fast-shed)
+    need the live :class:`RateLimitMiddleware` instance to drain the offending
+    caller's bucket (admission coupling). ``add_middleware`` does not hand back
+    the instance, so locate it by walking the ``middleware_stack`` chain (each
+    node exposes its inner app via ``.app``). ``None``-safe for bare scopes.
+    """
+    node = getattr(app, "middleware_stack", None)
+    for _ in range(64):  # bounded — the stack is short; never loop forever
+        if node is None:
+            return None
+        if isinstance(node, RateLimitMiddleware):
+            return node
+        node = getattr(node, "app", None)
+    return None

@@ -87,11 +87,11 @@ from bastion.models import (
 )
 from bastion.proxy import OllamaProxy
 from bastion.queue import AffinityQueue
-from bastion.ratelimit import RateLimitMiddleware
+from bastion.ratelimit import RateLimitMiddleware, find_rate_limiter
 from bastion.rebindguard import RebindGuardMiddleware
 from bastion.scheduler import Scheduler
 from bastion.thrashing import ThrashingDetector, ThrashingVerdict
-from bastion.vram import VRAMManager, VRAMTracker
+from bastion.vram import VRAMManager, VRAMTracker, registry_lookup
 from bastion.watchdog import (
     ProcessMonitor,
     init_watchdog,
@@ -1787,24 +1787,6 @@ def set_restart_handler(handler: Callable[[], None] | None) -> None:
     _restart_handler = handler
 
 
-def _find_rate_limiter(app: Any) -> RateLimitMiddleware | None:
-    """Walk the built ASGI middleware stack and return the rate limiter.
-
-    The shed path needs the live :class:`RateLimitMiddleware` instance to
-    drain the offending caller's bucket (admission coupling). ``add_middleware``
-    does not hand back the instance, so we locate it by walking the
-    ``middleware_stack`` chain (each node exposes its inner app via ``.app``).
-    """
-    node = getattr(app, "middleware_stack", None)
-    for _ in range(64):  # bounded — the stack is short; never loop forever
-        if node is None:
-            break
-        if isinstance(node, RateLimitMiddleware):
-            return node
-        node = getattr(node, "app", None)
-    return None
-
-
 async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
     """Shared body for BOTH ``/broker/preload`` routes (SRV1).
 
@@ -1847,7 +1829,7 @@ async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
             # Admission coupling: throttle this caller so a client that ignores
             # Retry-After (the stress calibrator will) cannot hot-retry the
             # shed path into a CPU busy-loop.
-            limiter = _find_rate_limiter(request.app)
+            limiter = find_rate_limiter(request.app)
             if limiter is not None:
                 caller = limiter._get_client_ip(request)
                 limiter.throttle(caller, model)
@@ -1868,14 +1850,34 @@ async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
         # in flight" forever — bricking ALL scheduler swaps AND preloads until
         # restart/force-release. Abort the probe on every exit that does not record.
         loaded_ok = False
+        reservation = None
         try:
             # Re-check fit INSIDE the serializer — another load may have landed
             # while we awaited the semaphore (the fit TOCTOU the spec calls out).
-            can_load, reason = await _vram_tracker.can_load_model(model)
-            if not can_load:
-                return JSONResponse(
-                    {"error": reason, "reason_code": "vram_no_fit"}, status_code=409
-                )
+            # With a VRAMManager present the check is reserve(is_swap=True): a
+            # preload is a residency-INCREASING cold load, so the F5 fail-closed
+            # machinery (transient nvidia-smi miss ⇒ refuse; degrade to blind
+            # only after K consecutive misses) must gate it exactly like the
+            # scheduler swap path — can_load_model alone is the steady-state
+            # fail-open branch and would leave F5 unreachable from this route.
+            if _vram_manager is not None:
+                info = registry_lookup(config.models, model)
+                vram_gb = info.vram_gb if info else config.gpu.default_vram_estimate_gb
+                try:
+                    reservation = await _vram_manager.reserve(
+                        model, int(vram_gb * 1024 * 1024 * 1024), is_swap=True,
+                    )
+                except ValueError as exc:
+                    return JSONResponse(
+                        {"error": str(exc), "reason_code": "vram_no_fit"},
+                        status_code=409,
+                    )
+            else:
+                can_load, reason = await _vram_tracker.can_load_model(model)
+                if not can_load:
+                    return JSONResponse(
+                        {"error": reason, "reason_code": "vram_no_fit"}, status_code=409
+                    )
 
             # NH-1 — stamp the min-spacing floor at the issue point so a load that
             # is issued then fails (POST raises) still spaces the next attempt.
@@ -1893,12 +1895,16 @@ async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
                 )
             # Debit the brake token at the true GPU-I/O point.
             brake.record_load(model)
+            if reservation is not None:
+                await _vram_manager.commit(reservation)
             loaded_ok = True
         finally:
             if not loaded_ok:
                 # No-op unless a probe is genuinely outstanding (record_load above
                 # already cleared it on the success path); re-OPENs an orphaned probe.
                 brake.abort_probe()
+                if reservation is not None:
+                    await _vram_manager.release(reservation)
 
     return {"status": "loaded", "model": model}
 
@@ -1982,11 +1988,19 @@ async def _force_swap_brake(request: Request) -> Any:
     # NH-5 — force-RELEASE disarms the crash backstop. When admin auth is not
     # actually ENFORCED, restrict it to a loopback peer so a remote caller cannot
     # silently disable the velocity brake. Auth is enforced only when enabled AND a
-    # key is configured: make_admin_key_dependency passes through when api_keys is
-    # empty, so keying on enabled alone would leave the realistic enabled-but-no-keys
-    # misconfig wide open. A missing _config also requires loopback (fail safe).
-    # Force-ENGAGE keeps the brake ON (fails safe) and is intentionally not gated.
-    auth_enforced = bool(_config and _config.auth.enabled and _config.auth.api_keys)
+    # credential exists — static api_keys OR the ADR-006 on-disk bearer token
+    # (mirrors auth.public_bind_auth_error): make_admin_key_dependency passes
+    # through when no credential is configured, so keying on enabled alone would
+    # leave the realistic enabled-but-no-credential misconfig wide open. A missing
+    # _config also requires loopback (fail safe). Force-ENGAGE keeps the brake ON
+    # (fails safe) and is intentionally not gated.
+    from bastion.paths import token_path
+
+    auth_enforced = bool(
+        _config
+        and _config.auth.enabled
+        and (_config.auth.api_keys or token_path().exists())
+    )
     if release and not auth_enforced and not _peer_is_loopback(request):
         host = request.client.host if request.client else "unknown"
         logger.warning(

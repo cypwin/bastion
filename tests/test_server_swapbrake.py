@@ -198,3 +198,29 @@ def test_force_release_within_cap_is_not_clamped(factory):
     emitted = [c.args[0] for c in emit.call_args_list if c.args]
     assert "swap_brake_override_clamped" not in emitted  # within cap → no clamp
     assert "swap_brake_override" in emitted               # normal override still audited
+
+
+def test_force_release_remote_allowed_with_disk_token_auth() -> None:
+    """NH-5 + ADR-006: a token-only setup (auth.enabled, no api_keys, disk
+    token issued) IS enforced auth — a remote force-release presenting the
+    valid bearer token must be accepted, not 403'd as an unauthenticated
+    surface. Pre-fix, auth_enforced keyed on api_keys alone."""
+    from bastion.auth import issue_token
+    from bastion.models import AuthConfig
+    from bastion.paths import token_path
+
+    issue_token()
+    token = token_path().read_text(encoding="ascii").strip()
+    config = BrokerConfig()
+    config.auth = AuthConfig(enabled=True)
+
+    with _client(
+        create_app, client_addr=("203.0.113.7", 50000), config=config
+    ) as client:
+        resp = client.post(
+            "/broker/swap-brake",
+            json={"release": True, "ttl_s": 5.0},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "force_release"

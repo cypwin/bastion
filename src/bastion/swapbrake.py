@@ -396,7 +396,12 @@ class SwapBrake:
         now = self._clock()
         # monotonic TTL backstop
         self._infeasible[model] = now + self._cfg.infeasible_window_seconds
-        self._latch_baseline[model] = self._last_resident or frozenset()
+        # Baseline excludes the latched model itself: when the latch pairs with
+        # an admin force-unload of that model, the unload's OWN residency delta
+        # (model leaving) must not clear the latch one tick later — only a real
+        # subsequent change (including the model REAPPEARING) should. For the
+        # swap-candidate path the model is non-resident, so this is a no-op.
+        self._latch_baseline[model] = (self._last_resident or frozenset()) - {model}
 
     def clear_on_residency_delta(self, resident: set[str]) -> None:
         """Clear latches when the resident set changes (never on a pure time advance)."""

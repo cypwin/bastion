@@ -1306,9 +1306,14 @@ class Scheduler:
             )
 
         record_model_swap(from_model=model, to_model="_none", reason="eviction")
+        # D4 two-token accounting — an admin unload is a real residency
+        # transition; debit it like the internal _unload_model path so looped
+        # admin unloads stay visible to the velocity budget.
+        self._brake.record_unload(model)
         # F4 — pair operator force-unload with "refuse this model's next loads" so
         # the keep_alive=0 force isn't instantly re-pinned by a caller's
-        # last-writer-wins keep_alive=-1.
+        # last-writer-wins keep_alive=-1. (The latch baseline excludes the model
+        # itself, so the unload's own residency delta cannot clear it next tick.)
         self._brake.note_infeasible(model)
         if self._current_model == model:
             self._current_model = None
