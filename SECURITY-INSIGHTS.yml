@@ -1,0 +1,49 @@
+# OpenSSF Security Insights (https://github.com/ossf/security-insights-spec)
+header:
+  schema-version: 1.0.0
+  expiration-date: '2027-07-04T00:00:00.000Z'
+  last-updated: '2026-07-04'
+  last-reviewed: '2026-07-04'
+  project-url: https://github.com/cypwin/bastion
+  license: https://github.com/cypwin/bastion/blob/main/LICENSE
+  project-si-source: https://github.com/cypwin/bastion/blob/main/SECURITY-INSIGHTS.yml
+
+project-lifecycle:
+  status: active
+  bug-fixes-only: false
+  core-maintainers:
+    - https://github.com/cypwin
+  release-cycle: https://github.com/cypwin/bastion/blob/main/CHANGELOG.md
+  release-process: >
+    Tagged releases published to PyPI (bastion-broker) via GitHub Actions
+    Trusted Publishing. Semantic-ish alpha versioning (0.5.0a).
+
+contribution-policy:
+  accepts-pull-requests: true
+  accepts-automated-pull-requests: false
+  contributing-policy: https://github.com/cypwin/bastion/blob/main/README.md#support--status
+  code-of-conduct: https://github.com/cypwin/bastion/blob/main/README.md#support--status
+
+distribution-points:
+  - https://pypi.org/project/bastion-broker/
+
+security-contacts:
+  - type: url
+    value: https://github.com/cypwin/bastion/security/advisories/new
+    primary: true
+
+vulnerability-reporting:
+  accepts-vulnerability-reports: true
+  security-policy: https://github.com/cypwin/bastion/blob/main/SECURITY.md
+  bug-bounty-available: false
+  comment: >
+    Report via GitHub Private Security Advisory only. No bug bounty. Single
+    developer, best-effort SLA, no third-party audit. AI-generated reports
+    must be reproduced on a real instance before submission.
+
+security-assessments:
+  self-assessment:
+    comment: >
+      Self-reviewed only. No third-party security audit or formal penetration
+      test has been performed. Auth model documented in ADR-006; threat model
+      in docs/security.md.

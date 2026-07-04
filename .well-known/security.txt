@@ -1,0 +1,8 @@
+# BASTION security contact (RFC 9116)
+# https://github.com/cypwin/bastion
+
+Contact: https://github.com/cypwin/bastion/security/advisories/new
+Policy: https://github.com/cypwin/bastion/blob/main/SECURITY.md
+Preferred-Languages: en
+Canonical: https://raw.githubusercontent.com/cypwin/bastion/main/.well-known/security.txt
+Expires: 2027-07-04T00:00:00.000Z

@@ -26,11 +26,22 @@ GitHub's private advisory flow keeps the report confidential until a fix is
 ready, and makes CVE coordination straightforward. This is the only reporting
 channel — please do not open public issues for security reports.
 
+**There is no bug bounty.** This is a single-developer, MIT-licensed personal
+project. Reports are welcome and credited (see [Credit](#credit)), but there is
+no monetary reward, and unsolicited invoices will be ignored.
+
+The [threat model](docs/security.md#threat-model) is published in the Security
+Guide — please read it before reporting, so in-scope vs out-of-scope is clear.
+
 **What to include in your report**
 
 - Affected version(s) and commit hash if you have it
 - Component: proxy / admin API / A2A / scheduler / audit / etc.
-- Reproduction steps or proof-of-concept
+- Reproduction steps or proof-of-concept — **verified by you, not just
+  model-generated.** If you used an AI tool to find or draft the report,
+  please say so and confirm you reproduced the issue on a real instance first.
+  Unverified, AI-generated "vulnerabilities" that do not reproduce will be
+  closed without further triage.
 - Impact assessment (what does the attacker gain?)
 - Any suggested mitigation
 
@@ -91,3 +102,24 @@ Unless you ask to remain anonymous, we will credit you in the advisory, in
 `CHANGELOG.md`, and in any commit messages fixing the reported issue. If you
 want to be credited under a handle other than your real name, just say so in
 your report.
+
+## Known Limitations
+
+Be honest about what this policy can and cannot promise:
+
+- **Single developer.** One person triages, fixes, and releases. There is no
+  security team and no on-call rotation.
+- **No SLA.** Acknowledgement and fix timelines are best-effort, not
+  contractual.
+- **No third-party audit.** The code is self-reviewed. No external firm has
+  audited BASTION, and no formal penetration test has been performed.
+- **No signed releases yet.** PyPI Trusted Publishing + PEP 740 attestations
+  are planned; verify provenance from the GitHub release and PyPI file page.
+- **Alpha software.** Auth, config, and endpoint surfaces may still change
+  between `0.5.0a` releases.
+
+## Policy currency
+
+This policy was last reviewed on **2026-07-04** for BASTION `0.5.0a`. It is
+maintained in the repository and updated as the project evolves; the version
+in `main` is authoritative.
