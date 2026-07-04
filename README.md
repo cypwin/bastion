@@ -7,11 +7,13 @@
 
 **Batch Affinity Scheduler for Throttled Inference on Ollama Networks**
 
-A system-level GPU inference broker that prevents crashes from concurrent
-[Ollama](https://ollama.com) access. BASTION sits as a transparent HTTP proxy
-between your applications and Ollama, serializing model loads, enforcing VRAM
-budgets, and eliminating the memory-mapped I/O conditions that cause GPU driver
-crashes under heavy inference workloads.
+A system-level GPU inference broker for [Ollama](https://ollama.com). BASTION
+sits as a transparent HTTP proxy between your applications and Ollama,
+serializing model loads and enforcing a VRAM budget. On my single RTX 5090
+(32 GB) workstation this eliminated the hard reboots I was hitting under rapid
+model cycling — a single-machine (n=1) result with a *hypothesized* mechanism,
+not a general guarantee. See [Crash Mitigation](docs/crash-prevention.md) for
+the full caveat.
 
 ---
 
@@ -126,10 +128,11 @@ ollama run llama3.1:8b "Hello, world!"    # Transparent proxy
   with `nvidia-smi` data. Enforces a configurable budget and blocks model
   loads that would exceed it.
 
-- **Crash prevention** -- BASTION injects `use_mmap: false` into scheduled
+- **Crash mitigation** -- BASTION injects `use_mmap: false` into scheduled
   inference requests (`/api/generate`, `/api/chat`, `/api/embed`) when the
-  client hasn't specified `use_mmap` explicitly. This mitigates PCIe power
-  transients that crashed RTX 5090 during mmap-backed model cycling.
+  client hasn't specified `use_mmap` explicitly. This targets the mmap-backed
+  model-cycling pattern that triggered reboots on my RTX 5090 (mechanism
+  hypothesized; n=1 — see [Crash Mitigation](docs/crash-prevention.md)).
   Passthrough endpoints (`/api/pull`, `/api/show`, `/api/tags`, etc.) forward
   unchanged. Cooldown periods between model transitions and swap-rate limiting
   provide additional protection.
@@ -220,7 +223,7 @@ mode, `r` manual refresh, `h` help overlay, `q` quit.
 | [Troubleshooting](docs/troubleshooting.md) | Common issues and fixes |
 | [Operations](docs/operations.md) | Monitoring, restart, day-2 ops |
 | [Security](docs/security.md) | Auth, TLS, network isolation |
-| [Crash Prevention](docs/crash-prevention.md) | How BASTION prevents GPU crashes |
+| [Crash Mitigation](docs/crash-prevention.md) | The n=1 reboot observation and what BASTION does about it |
 | [API Reference](docs/api.md) | All endpoints with examples |
 | [Deployment](docs/deployment.md) | Systemd, Docker, desktop launcher |
 | [Releasing](docs/releasing.md) | One-time PyPI/OIDC setup and release cut procedure |

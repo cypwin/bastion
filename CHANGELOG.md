@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests to `/broker/*`/`/a2a/*` are rejected via `Origin` validation.
   Kernel loopback routing alone is not a security boundary against
   in-browser attackers (cf. Ollama CVE-2024-28224).
-- **Dashboard restart no longer uses sudo.** New auth-gated, audited
+- **Dashboard restart no longer uses sudo.** New auth-gated, audit-logged
   `POST /broker/control/restart` (202) gracefully drains the broker and
   re-execs it in place; the dashboard's `[s]` key posts it via the admin
   client. The sudoers template is retired and a user-mode systemd unit

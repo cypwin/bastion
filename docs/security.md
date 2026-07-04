@@ -197,7 +197,7 @@ parameter allows short spikes above the sustained rate.
 ### 5. Systemd Security Hardening
 
 No sudoers grant is needed anywhere: broker restarts go through the
-auth-gated, audited `POST /broker/control/restart` endpoint (the broker
+auth-gated, audit-logged `POST /broker/control/restart` endpoint (the broker
 drains gracefully and re-execs itself), and the user-mode unit
 (`systemd/bastion-user.service.example`) runs entirely without root —
 see `systemd/README.md`.

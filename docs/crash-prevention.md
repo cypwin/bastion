@@ -1,14 +1,31 @@
-# Crash Prevention: How BASTION Protects GPU Inference
+# Crash Mitigation: the reboots I saw, and what BASTION does about them
 
-## The Failure Mode
+> **n=1 caveat — read first.** Everything below comes from a single machine:
+> my RTX 5090 (32 GB) workstation. I hit repeatable hard reboots under rapid
+> Ollama model cycling, changed how models are loaded and scheduled, and the
+> reboots stopped. That is the whole evidence base — one machine, no controlled
+> A/B, no second reproduction. **The causal mechanism is hypothesized, not
+> established.** Documented Blackwell-class reboot causes are power delivery,
+> GSP/driver faults, and Xid 79/119/154 events; I could not isolate which (if
+> any) applied here. Treat the swap-rate numbers as what I observed on this one
+> box, not as general thresholds. An instrumented before/after benchmark is
+> planned to test this properly; until it lands, this is an engineering
+> hypothesis that happened to fix my problem.
 
-Running multiple LLM inference requests concurrently on NVIDIA GPUs can cause system instability, including hard reboots. This is not a hardware defect -- it is a consequence of how model loading interacts with GPU memory management under concurrent access patterns.
+## The failure mode (as I observed it)
 
-The failure mode is specific: rapid model load/unload cycling (swapping one model out and another in repeatedly) triggers PCIe bus-mastered DMA power transients. After approximately 60 rapid swaps in a short window (roughly 8-9 per minute sustained), the system hits a protection threshold and reboots.
+Running rapid model load/unload cycling on my GPU — swapping one model out and
+another in repeatedly — produced hard reboots. After roughly 60 rapid swaps in
+a short window (about 8–9 per minute sustained) the machine rebooted. It never
+happened in single-model workloads; it appeared when several agents or
+pipelines shared the one GPU and requested different models in quick
+succession.
 
-This problem is invisible in single-model workloads. It appears when multiple agents, pipelines, or users share a single GPU and request different models in rapid succession.
+My working hypothesis is that memory-mapped model loading is involved (see
+below), but I want to be clear that this is a hypothesis I could not prove on a
+single machine.
 
-## Memory-Mapped Loading
+## Memory-mapped loading (the hypothesis)
 
 When Ollama loads a model, it can use either of two strategies:
 
@@ -18,30 +35,40 @@ When Ollama loads a model, it can use either of two strategies:
 
 Ollama defaults to `mmap = true`. The only way to control this is per-request via the `use_mmap` option in the API request body. There is no environment variable, no config file option, and no command-line flag.
 
-With mmap enabled, each model load triggers PCIe bus-mastered DMA transfers. When models are rapidly cycled (loaded, unloaded, loaded again), these DMA transfers create power transients on the PCIe bus. Under sustained rapid cycling, something -- likely VRM thermal limits, CUDA memory fragmentation, or PSU transient response -- hits a protection threshold.
+With mmap enabled, each model load triggers PCIe bus-mastered DMA transfers. My
+hypothesis is that rapidly cycling models turns these into sustained power
+transients on the PCIe bus, and that *something* downstream — plausibly VRM
+thermal limits, CUDA memory fragmentation, or PSU transient response, I could
+not tell which — hits a protection threshold. I am hypothesizing the chain, not
+asserting it.
 
-## Swap Rate Thresholds
+## Swap-rate observations (this machine only)
 
-A clear relationship exists between model swap frequency and system stability:
+On my machine I saw a rough relationship between model swap frequency and
+stability. These are single-machine observations, not validated thresholds:
 
-| Swap Rate | Behavior |
-|-----------|----------|
+| Swap Rate | Behavior I observed |
+|-----------|---------------------|
 | < 4 swaps/min | Stable operation |
-| 4-6 swaps/min | Warning zone; occasional GPU driver slowdowns |
-| 6-8 swaps/min | Danger zone; nvidia-smi timeouts begin appearing |
-| > 8 swaps/min | Crash zone; system reboots within 4-6 minutes |
+| 4-6 swaps/min | Occasional GPU driver slowdowns |
+| 6-8 swaps/min | nvidia-smi timeouts begin appearing |
+| > 8 swaps/min | System rebooted within 4-6 minutes |
 
-The crash threshold is not a hard line -- it depends on model sizes, VRAM pressure, and ambient conditions. BASTION's rate limiter uses conservative thresholds well below the danger zone.
+The point where it broke was not a hard line — it moved with model sizes, VRAM
+pressure, and ambient conditions. BASTION's rate limiter uses conservative
+thresholds well below where I saw trouble.
 
-## BASTION's Prevention Mechanisms
+## What BASTION does
 
-BASTION addresses GPU crash prevention through four complementary layers:
+BASTION addresses the problem with four complementary layers. Each is an
+honest description of what the code does; whether they *prevent* crashes on
+hardware other than mine is untested.
 
 ### 1. use_mmap:false Injection
 
 A request that does not already specify `use_mmap` gets `use_mmap: false` injected into the `options` dictionary (when the shipped `request_overrides.use_mmap=false` default applies); a client that explicitly sets `use_mmap` is left as-is. This is implemented in the proxy layer and applies to all Ollama API calls (`/api/generate`, `/api/chat`, `/api/embed`).
 
-This eliminates the PCIe DMA power transients that are the primary crash trigger. With mmap disabled, model loading uses sequential reads instead of demand-paged DMA, producing a smooth and predictable power draw.
+This removes the demand-paged DMA pattern I hypothesize was the trigger. With mmap disabled, model loading uses sequential reads instead of demand-paged DMA, producing a smoother and more predictable power draw.
 
 Clients do not need to cooperate -- the injection is transparent for any request that does not already set `use_mmap`.
 
@@ -53,13 +80,13 @@ BASTION maintains a VRAM budget (derived from `gpu.total_vram_gb` minus `gpu.hea
 - **Confirm**: Mark the reservation as allocated after successful load
 - **Release**: Return reserved VRAM to the pool on failure or TTL expiry
 
-This prevents VRAM overcommit, which compounds the swap problem by forcing the system to cycle models more frequently as memory pressure increases.
+This avoids VRAM overcommit, which compounds the swap problem by forcing the system to cycle models more frequently as memory pressure increases.
 
 ### 3. Serialized Model Scheduling
 
 The scheduler serializes model swap operations. Only one model transition (load or unload) can happen at a time. Concurrent inference to already-loaded models is allowed, but new model loads are queued and dispatched one at a time.
 
-This prevents the most dangerous pattern: multiple concurrent model loads competing for VRAM and PCIe bandwidth simultaneously.
+This avoids the pattern I consider most dangerous: multiple concurrent model loads competing for VRAM and PCIe bandwidth simultaneously.
 
 The affinity queue groups requests by model, reducing total swap count from O(N * M) (N requests across M models) to O(M) by batching same-model requests together.
 
@@ -75,27 +102,34 @@ Critical (>= 6 swaps/min): 10.0s cooldown
 
 The swap rate limiter uses a rolling window of swap timestamps to calculate the current rate. Level transitions are logged for operational visibility.
 
-For co-resident models (already loaded in VRAM), the cooldown is skipped entirely -- switching between loaded models does not trigger a model load and carries no crash risk.
+For co-resident models (already loaded in VRAM), the cooldown is skipped entirely -- switching between loaded models does not trigger a model load.
 
 ## Monitoring: What to Watch
 
-BASTION exposes several signals relevant to crash prevention:
+BASTION exposes several signals relevant to stability:
 
 ### nvidia-smi Timeout
-The GPU lockup detector runs `nvidia-smi` on a configurable interval (default 10 seconds) with a 5-second timeout. A timeout suggests the GPU driver is wedged, which is a precursor to crashes. Three consecutive timeouts trigger automatic scheduler drain.
+The GPU lockup detector runs `nvidia-smi` on a configurable interval (default 10 seconds) with a 5-second timeout. A timeout suggests the GPU driver is wedged, which I saw precede reboots. Three consecutive timeouts trigger automatic scheduler drain.
 
 ### Swap Rate
 The `/broker/status` endpoint reports `total_model_swaps`. A sustained rate above 4 swaps/minute warrants investigation. The Prometheus metric `bastion_model_swap_total` enables alerting on swap rate.
 
 ### VRAM Utilization
-Monitor `bastion_vram_used_bytes` relative to the configured budget. Sustained operation above 90% of budget increases eviction frequency and raises crash risk.
+Monitor `bastion_vram_used_bytes` relative to the configured budget. Sustained operation above 90% of budget increases eviction frequency.
 
 ### GPU Temperature
-High temperatures reduce the thermal margin for PCIe power transients. The watchdog pauses scheduling when temperature exceeds the configured threshold.
+On my machine, higher temperatures seemed to narrow the margin before trouble. The watchdog pauses scheduling when temperature exceeds the configured threshold.
 
 ### Circuit Breaker State
 A circuit breaker in `open` state means Ollama is unreachable. Requests during this period are fast-failed with 503 rather than piling up in the queue. The breaker transitions through `half-open` (probe with one request) before returning to `closed`.
 
 ## Summary
 
-GPU inference crashes from rapid model cycling are preventable. The key insight is that the crash trigger is not any single model load, but the cumulative effect of rapid PCIe DMA power transients from memory-mapped model loading. BASTION prevents this through a defense-in-depth approach: disabling mmap at the request level, enforcing VRAM budgets to reduce eviction pressure, serializing model transitions, and dynamically adjusting cooldown based on observed swap rates.
+On my single RTX 5090 workstation, rapid model cycling caused hard reboots, and
+the mitigations here stopped them. The hypothesis is that the trigger is the
+cumulative effect of demand-paged DMA under memory-mapped model loading, not any
+single load — but that mechanism is unproven. BASTION's response is
+defense-in-depth: disabling mmap at the request level, enforcing a VRAM budget
+to reduce eviction pressure, serializing model transitions, and escalating
+cooldown based on observed swap rate. Whether this generalizes beyond my machine
+is exactly what the planned before/after benchmark is meant to find out.
