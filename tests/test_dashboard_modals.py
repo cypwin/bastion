@@ -758,3 +758,57 @@ def test_set_fan_speed_generic_exception_returns_false() -> None:
         ok, msg = set_fan_speed("70")
         assert ok is False
         assert "no sudo" in msg
+
+
+# ---------------------------------------------------------------------------
+# No-sudo fan control (Coolbits on X11): BASTION_FAN_CONTROL=direct drops the
+# sudo prefix so the dashboard controls fans as the logged-in session user.
+# Default stays ``sudo`` — portable, unchanged for existing NOPASSWD setups.
+# ---------------------------------------------------------------------------
+
+
+class _OkResult:
+    returncode = 0
+    stdout = "ok"
+    stderr = ""
+
+
+def test_set_fan_speed_default_prefixes_sudo(monkeypatch) -> None:
+    from bastion.dashboard.modals import set_fan_speed
+
+    monkeypatch.delenv("BASTION_FAN_CONTROL", raising=False)
+    with patch(
+        "bastion.dashboard.modals.fan_control_available", return_value=True
+    ), patch(
+        "bastion.dashboard.modals.subprocess.run", return_value=_OkResult()
+    ) as run:
+        set_fan_speed("70")
+    assert run.call_args.args[0][0] == "sudo"
+
+
+def test_set_fan_speed_direct_env_omits_sudo(monkeypatch) -> None:
+    from bastion.dashboard.modals import FAN_PYTHON_PATH, set_fan_speed
+
+    monkeypatch.setenv("BASTION_FAN_CONTROL", "direct")
+    with patch(
+        "bastion.dashboard.modals.fan_control_available", return_value=True
+    ), patch(
+        "bastion.dashboard.modals.subprocess.run", return_value=_OkResult()
+    ) as run:
+        set_fan_speed("70")
+    cmd = run.call_args.args[0]
+    assert "sudo" not in cmd
+    assert cmd[0] == str(FAN_PYTHON_PATH)
+
+
+def test_set_fan_speed_use_sudo_false_overrides_env(monkeypatch) -> None:
+    from bastion.dashboard.modals import set_fan_speed
+
+    monkeypatch.setenv("BASTION_FAN_CONTROL", "sudo")  # env says sudo…
+    with patch(
+        "bastion.dashboard.modals.fan_control_available", return_value=True
+    ), patch(
+        "bastion.dashboard.modals.subprocess.run", return_value=_OkResult()
+    ) as run:
+        set_fan_speed("70", use_sudo=False)  # …explicit arg wins
+    assert "sudo" not in run.call_args.args[0]

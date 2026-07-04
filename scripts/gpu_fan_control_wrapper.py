@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """
 Minimal wrapper for GPU fan control commands.
-Designed to be called via sudo NOPASSWD for security.
 
 This script validates input and only accepts predefined fan speeds.
 It wraps nvidia-settings commands for fan control.
 
+Two ways to run it, both supported by the dashboard (see
+``BASTION_FAN_CONTROL`` in ``bastion.dashboard.modals.set_fan_speed``):
+
+* **sudo NOPASSWD** (default) — run as root; ``get_display_env`` locates the
+  logged-in user's X display/authority.
+* **direct, no privilege** — run as the logged-in user on an X11 desktop with
+  the NVIDIA ``Coolbits`` fan-control bit enabled (``nvidia-xconfig
+  --cool-bits=4`` + relogin). No sudo, no NOPASSWD entry.
+
 Usage:
-    sudo python gpu_fan_control_wrapper.py 90      # Set to 90%
-    sudo python gpu_fan_control_wrapper.py 100     # Set to 100%
-    sudo python gpu_fan_control_wrapper.py auto    # Reset to auto
+    python gpu_fan_control_wrapper.py 90       # direct (Coolbits, as user)
+    sudo python gpu_fan_control_wrapper.py 90  # via NOPASSWD
+    python gpu_fan_control_wrapper.py auto     # Reset to auto
 
 Origin: Adapted from an earlier in-house monitoring project for BASTION standalone use.
 """
