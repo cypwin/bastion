@@ -8,6 +8,7 @@ version = "0.2.0"
 description = "Python client library for BASTION GPU/LLM broker"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27",

@@ -34,3 +34,17 @@ asyncio.run(main())
 
 - Python 3.11+
 - BASTION running on `http://127.0.0.1:11434`
+
+## Scope and non-goals
+
+A thin async HTTP client for BASTION's proxy + admin API — inference, priority
+tiers, and broker status. It is **not** a general Ollama client and does not
+reimplement Ollama's API surface; talk to Ollama directly for that.
+
+## Known Limitations
+
+- Requires a running BASTION instance — there is no embedded broker.
+- Async-only (`httpx.AsyncClient`); no synchronous wrapper yet.
+- Tracks BASTION's API version; pin the client and broker together across
+  breaking changes.
+- Single-developer, best-effort support; n=1 testing.
