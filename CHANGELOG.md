@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-07-04
+
+First stable release. Consolidates the ADR-006 authentication model, the
+swap-velocity circuit breaker, and the DNS-rebinding guard onto a loopback-by-
+default broker. Security posture and the crash-mitigation claim are documented
+honestly (n=1) in the README and `docs/crash-prevention.md`.
+
 ### Fixed
 - **Failed dispatches are no longer forwarded to Ollama.** A grant event set
   by the dispatch-error cleanup path carried no marker, so the waiting proxy

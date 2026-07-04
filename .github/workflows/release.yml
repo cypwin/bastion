@@ -27,6 +27,9 @@ jobs:
         run: python -m build
 
       - name: Publish to PyPI
+        # `release/v1` tracks the latest v1.x (>= v1.11.0), so PEP 740
+        # provenance attestations generate automatically for Trusted Publishing
+        # (id-token: write above). No `attestations:` override — default is on.
         uses: pypa/gh-action-pypi-publish@release/v1
 
   docker:
