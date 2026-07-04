@@ -33,6 +33,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import bastion.__main__ as main_mod
+import bastion.server as server_mod
 from bastion.auth import issue_token
 from bastion.dashboard.client import BastionClient
 from bastion.models import AuthConfig, BrokerConfig
@@ -49,6 +50,7 @@ def _reset_restart_state():
     yield
     set_restart_handler(None)
     main_mod._restart_requested = False
+    server_mod._restart_in_progress = False
 
 
 def _client(
@@ -199,3 +201,70 @@ class TestDashboardClientPostRestart:
 
         with pytest.raises(Exception, match="503"):
             await client.post_restart()
+
+
+# ---------------------------------------------------------------------------
+# Systemd contract: an in-process re-exec must NOT send STOPPING=1
+# ---------------------------------------------------------------------------
+
+
+class TestRestartSuppressesSystemdStopping:
+    """Regression for the 2026-07-03 SIGKILL loop (journal-confirmed).
+
+    ADR-006 call-7 re-execs in place (``os.execv`` preserves the PID). If the
+    graceful-shutdown path tells systemd ``STOPPING=1``, systemd enters
+    ``stop-sigterm``, waits ``TimeoutStopSec``, and SIGKILLs the still-alive
+    PID (``Failed with result 'timeout'``) — a real outage window + a burned
+    ``StartLimitBurst`` slot. So a *restart* must suppress ``STOPPING=1`` while
+    a *genuine stop* must still send it (systemd needs the honest signal).
+    """
+
+    def test_request_self_restart_marks_restart_in_progress(self) -> None:
+        assert server_mod._restart_in_progress is False
+        with patch.object(main_mod.os, "kill"):
+            main_mod._request_self_restart()
+        assert server_mod._restart_in_progress is True
+
+    def test_shutdown_notify_suppressed_during_restart(self) -> None:
+        with patch.object(server_mod, "notify_stopping") as ns:
+            server_mod.mark_restart_in_progress()
+            server_mod._shutdown_notify()
+        ns.assert_not_called()
+
+    def test_shutdown_notify_sent_on_genuine_stop(self) -> None:
+        with patch.object(server_mod, "notify_stopping") as ns:
+            server_mod._shutdown_notify()  # flag stays False
+        ns.assert_called_once()
+
+    def test_no_stopping_datagram_reaches_notify_socket_on_restart(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Faithful reproduction: drive the real sd_notify unix socket."""
+        import socket as _socket
+
+        import bastion.watchdog as wd
+
+        sockpath = str(tmp_path / "notify.sock")
+        try:  # sandboxed CI may forbid AF_UNIX socket creation/bind entirely
+            srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_DGRAM)
+            srv.bind(sockpath)
+        except OSError as exc:
+            pytest.skip(f"AF_UNIX datagram socket not permitted here: {exc}")
+        srv.settimeout(0.3)
+        monkeypatch.setenv("NOTIFY_SOCKET", sockpath)
+        assert wd.init_watchdog() is True
+        try:
+            # Re-exec path: systemd must receive nothing (no STOPPING=1).
+            server_mod.mark_restart_in_progress()
+            server_mod._shutdown_notify()
+            with pytest.raises(_socket.timeout):
+                srv.recv(64)
+
+            # Genuine stop: STOPPING=1 must still be delivered.
+            server_mod._restart_in_progress = False
+            server_mod._shutdown_notify()
+            assert srv.recv(64) == b"STOPPING=1"
+        finally:
+            srv.close()
+            wd._socket = None
+            wd._notify_addr = None

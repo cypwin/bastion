@@ -1748,8 +1748,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
 
     yield
 
-    # Shutdown
-    notify_stopping()
+    # Shutdown — suppress STOPPING=1 on a self-restart re-exec (see
+    # mark_restart_in_progress); a genuine stop still notifies systemd.
+    _shutdown_notify()
     logger.info("BASTION shutting down...")
     if _sweep_task:
         _sweep_task.cancel()
@@ -1786,11 +1787,37 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
 # answers 503 instead of pretending a restart is possible.
 _restart_handler: Callable[[], None] | None = None
 
+# ADR-006 call-7 / 2026-07-03 SIGKILL fix: a self-restart re-execs in place
+# (``os.execv`` preserves the PID) instead of exiting. Under systemd
+# ``Type=notify`` the graceful-shutdown ``STOPPING=1`` would make systemd
+# enter ``stop-sigterm`` and SIGKILL the still-alive PID after
+# ``TimeoutStopSec``. So the re-exec path marks this flag and the lifespan
+# suppresses ``STOPPING=1`` — systemd stays ``active (running)`` across the
+# execv (the new image re-sends ``READY=1``). A genuine stop leaves the flag
+# clear and sends the honest ``STOPPING=1``.
+_restart_in_progress = False
+
 
 def set_restart_handler(handler: Callable[[], None] | None) -> None:
     """Register the process-restart callable behind /broker/control/restart."""
     global _restart_handler
     _restart_handler = handler
+
+
+def mark_restart_in_progress() -> None:
+    """Record that the current SIGTERM is a self-restart re-exec, not a stop.
+
+    Called by ``bastion.__main__._request_self_restart`` before it SIGTERMs
+    the process, so the lifespan shutdown can skip ``STOPPING=1``.
+    """
+    global _restart_in_progress
+    _restart_in_progress = True
+
+
+def _shutdown_notify() -> None:
+    """Send systemd ``STOPPING=1`` only for a genuine stop, not a re-exec."""
+    if not _restart_in_progress:
+        notify_stopping()
 
 
 async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:

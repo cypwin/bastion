@@ -177,6 +177,12 @@ def _request_self_restart() -> None:
     """Flag a restart and SIGTERM ourselves (uvicorn handles TERM gracefully)."""
     global _restart_requested
     _restart_requested = True
+    # Tell the server lifespan this SIGTERM is a re-exec, not a stop, so it
+    # suppresses systemd STOPPING=1 (else systemd SIGKILLs the PID-preserved
+    # process after TimeoutStopSec — see server.mark_restart_in_progress).
+    from bastion.server import mark_restart_in_progress
+
+    mark_restart_in_progress()
     os.kill(os.getpid(), signal.SIGTERM)
 
 
@@ -465,7 +471,10 @@ async def _run_two_port(
 
     def _handle_signal(sig: signal.Signals) -> None:
         logger.info("Received %s — initiating graceful shutdown", sig.name)
-        notify_stopping()
+        # A self-restart re-exec must not tell systemd STOPPING=1 (it would
+        # SIGKILL the PID-preserved process after TimeoutStopSec).
+        if not _restart_requested:
+            notify_stopping()
         proxy_server.should_exit = True
         admin_server.should_exit = True
 
