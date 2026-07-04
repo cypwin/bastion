@@ -28,11 +28,11 @@ If you discover a security vulnerability in BASTION, please report it
 responsibly:
 
 1. **Do NOT open a public issue.**
-2. Email **cw.claustrum@gmail.com** with a description of the
-   vulnerability, steps to reproduce, and any relevant logs or config.
-3. Alternatively, use GitHub's
+2. Use GitHub's
    [private security advisory](https://github.com/cypwin/bastion/security/advisories/new)
-   feature to report the issue confidentially.
+   feature to report the issue confidentially — this is the only reporting
+   channel. See [`SECURITY.md`](../SECURITY.md) for what to include and the
+   disclosure timeline.
 
 You should receive an acknowledgement within 72 hours. We will work with you to
 understand the issue and coordinate a fix before any public disclosure.

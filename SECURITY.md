@@ -18,18 +18,13 @@ against unsupported releases.
 
 ## Reporting a Vulnerability
 
-**Preferred: GitHub Private Security Advisory**
+**GitHub Private Security Advisory**
 
 Open a private advisory at
 [github.com/cypwin/bastion/security/advisories/new](https://github.com/cypwin/bastion/security/advisories/new).
 GitHub's private advisory flow keeps the report confidential until a fix is
-ready, and makes CVE coordination straightforward.
-
-**Fallback: Email**
-
-If you prefer email, send your report to **cw.claustrum@gmail.com**. PGP is
-not currently supported — if you need encrypted transport, ask first and
-we'll arrange a channel.
+ready, and makes CVE coordination straightforward. This is the only reporting
+channel — please do not open public issues for security reports.
 
 **What to include in your report**
 
