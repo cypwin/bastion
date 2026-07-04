@@ -48,6 +48,18 @@ def config_dir() -> Path:
     return d
 
 
+def token_path() -> Path:
+    """Return the path to the auth token file (ADR-006) without creating anything.
+
+    Resolves the config dir like :func:`config_dir` (``BASTION_CONFIG_DIR`` override,
+    else ``${XDG_CONFIG_HOME:-~/.config}/bastion``) but does NOT create it — the
+    bearer-auth dependency reads this on every request, so it must be side-effect-free.
+    ``bastion init`` creates the parent before writing.
+    """
+    base = Path(os.environ.get("BASTION_CONFIG_DIR", _xdg_config_home() / "bastion"))
+    return base / "token"
+
+
 def audit_log_path() -> str:
     """Return the path to the audit log file.
 

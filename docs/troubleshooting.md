@@ -4,7 +4,7 @@
 
 ### "Address already in use" on port 11434
 
-**Symptom:** `OSError: [Errno 98] error while attempting to bind on address ('0.0.0.0', 11434)`
+**Symptom:** `OSError: [Errno 98] error while attempting to bind on address ('127.0.0.1', 11434)`
 
 **Cause:** Another process (likely Ollama) is using port 11434.
 

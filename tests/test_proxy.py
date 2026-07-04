@@ -154,6 +154,54 @@ class TestSchedulerIntegration:
         assert enqueue_called is True
 
     @pytest.mark.asyncio
+    async def test_latched_model_fast_sheds_503_without_enqueue(self):
+        """NH-2 — a request for a latched-INFEASIBLE model is provably unservable
+        until the pinned resident set changes; fast-shed it with 503 + a latch-
+        derived Retry-After instead of enqueuing it to block until the queue
+        timeout (504)."""
+        enqueue_called = False
+
+        async def fake_enqueue(queued: QueuedRequest):
+            nonlocal enqueue_called
+            enqueue_called = True
+            event = asyncio.Event()
+            event.set()
+            return event, lambda: None, lambda: None
+
+        proxy = OllamaProxy(BrokerConfig(), enqueue_fn=fake_enqueue)
+        proxy._latch_retry_after_fn = lambda model: 4.0 if model == "qwen3:14b" else None
+
+        req = _make_request(body=b'{"model": "qwen3:14b", "prompt": "hi", "stream": false}')
+        resp = await proxy.handle_request(req)
+
+        assert resp.status_code == 503
+        assert int(resp.headers["Retry-After"]) >= 1
+        assert enqueue_called is False  # shed BEFORE enqueue — no doomed queue entry
+
+    @pytest.mark.asyncio
+    async def test_unlatched_model_still_enqueues(self):
+        """A non-latched model is unaffected by the NH-2 fast-shed check."""
+        enqueue_called = False
+
+        async def fake_enqueue(queued: QueuedRequest):
+            nonlocal enqueue_called
+            enqueue_called = True
+            event = asyncio.Event()
+            event.set()
+            return event, lambda: None, lambda: None
+
+        proxy = OllamaProxy(BrokerConfig(), enqueue_fn=fake_enqueue)
+        proxy._latch_retry_after_fn = lambda model: None  # nothing latched
+
+        mock_resp = httpx.Response(200, json={"response": "ok", "done": True},
+                                   request=httpx.Request("POST", "http://mock"))
+        with patch.object(proxy._http, "post", new_callable=AsyncMock, return_value=mock_resp):
+            req = _make_request(body=b'{"model": "qwen3:14b", "prompt": "hi", "stream": false}')
+            await proxy.handle_request(req)
+
+        assert enqueue_called is True
+
+    @pytest.mark.asyncio
     async def test_passthrough_bypasses_scheduler(self):
         """Passthrough endpoints do NOT call enqueue_fn."""
         enqueue_called = False
@@ -398,3 +446,61 @@ class TestSweptRequests:
             resp = await proxy.handle_request(req)
 
         assert resp.status_code == 200
+
+
+class TestFastShedThrottlesCaller:
+    """Review finding (2026-07-02): the NH-2 fast-shed must apply the same
+    admission coupling as the preload funnel — a client that ignores
+    Retry-After and hot-retries the latched model gets its rate-limit bucket
+    drained, not a faster failure loop."""
+
+    @pytest.mark.asyncio
+    async def test_latched_fast_shed_throttles_caller(self):
+        async def fake_enqueue(queued: QueuedRequest):
+            raise AssertionError("latched request must never be enqueued")
+
+        proxy = OllamaProxy(BrokerConfig(), enqueue_fn=fake_enqueue)
+        proxy._latch_retry_after_fn = (
+            lambda model: 4.0 if model == "qwen3:14b" else None
+        )
+
+        limiter = MagicMock()
+        limiter._get_client_ip.return_value = "203.0.113.9"
+        with patch("bastion.proxy.find_rate_limiter", return_value=limiter):
+            req = _make_request(
+                body=b'{"model": "qwen3:14b", "prompt": "hi", "stream": false}'
+            )
+            resp = await proxy.handle_request(req)
+
+        assert resp.status_code == 503
+        limiter.throttle.assert_called_once_with("203.0.113.9", "qwen3:14b")
+
+
+class TestRejectedGrants:
+    """A grant event set by ``_dispatch_error_cleanup`` is a rejection, not a
+    grant: dispatch FAILED, so forwarding would hit Ollama (and increment
+    in-flight counters) for a request the scheduler could not dispatch —
+    the same unmarked-grant class as the swept-request bug."""
+
+    @pytest.mark.asyncio
+    async def test_rejected_grant_returns_502_and_does_not_forward(self):
+        async def rejecting_enqueue(queued: QueuedRequest):
+            event = asyncio.Event()
+            event.rejected = "dispatch_error"  # type: ignore[attr-defined]
+            event.set()
+            return event, lambda: None, lambda: None
+
+        proxy = OllamaProxy(BrokerConfig(), enqueue_fn=rejecting_enqueue)
+
+        post_mock = AsyncMock()
+        with patch.object(proxy._http, "post", post_mock), \
+             patch.object(proxy._http, "stream", MagicMock()) as stream_mock:
+            req = _make_request(
+                body=b'{"model": "qwen3:14b", "prompt": "hi", "stream": false}'
+            )
+            resp = await proxy.handle_request(req)
+
+        assert resp.status_code == 502
+        assert "dispatch" in json.loads(bytes(resp.body)).get("error", "")
+        post_mock.assert_not_called()
+        stream_mock.assert_not_called()

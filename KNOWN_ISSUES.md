@@ -60,16 +60,17 @@ _(none open — see "Resolved in v0.4.1" below)_
 - **Surfaced by:** a high-concurrency batch run (2026-06-11); filed
   S131 (2026-06-12).
 
-### `_dispatch_error_cleanup` sets grant events without distinguishing failure from grant
+### `_dispatch_error_cleanup` sets grant events without distinguishing failure from grant (RESOLVED, v0.5.0 unreleased)
 
-- **Location:** `src/bastion/server.py:1279-1291`
+- **Location:** `src/bastion/server.py` (`_dispatch_error_cleanup`)
 - **Problem:** Same bug class as the swept-request issue resolved in v0.5
   (see below): when dispatch fails, `_dispatch_error_cleanup` pops and sets
   the grant event with no marker, so the waiting proxy handler treats the
   failure as a grant and forwards to Ollama anyway.
-- **Fix path:** reuse the `swept`-style attribute marker (perhaps renamed
-  to a generic `rejected`) so the proxy returns an error instead of
-  forwarding; one unit test mirroring `TestReleaseSweptRequest`.
+- **Status:** RESOLVED (2026-07-02): the grant event is marked
+  `rejected="dispatch_error"` before being set; the proxy returns **502**
+  instead of forwarding. Pinned by
+  `TestDispatchErrorCleanup` (server) + `TestRejectedGrants` (proxy).
 - **Surfaced by:** S131 swept-vs-granted fix (deliberately not folded in to
   keep that change minimal).
 
@@ -86,7 +87,7 @@ _(none open — see "Resolved in v0.4.1" below)_
 
 ## Minor
 
-### Unauthenticated admin surface discloses build/config metadata (accepted risk pending ADR-006)
+### Unauthenticated admin surface discloses build/config metadata (RESOLVED by ADR-006, v0.5.0 unreleased)
 
 - **Location:** `GET /broker/version` (git SHA, boot time), `GET /broker/catalog`
   (`registry_source` config path — home directory redacted to `~` since S130).
@@ -95,9 +96,27 @@ _(none open — see "Resolved in v0.4.1" below)_
   the redacted config path. On the reference deployment exposure is bounded
   by the nftables port lockdown; on other hosts it is operator
   responsibility.
-- **Status:** Accepted risk until ADR-006 bearer-token auth lands in v0.5,
-  which gates the entire `/broker/*` surface by default. Enable
-  `auth.api_keys` today if the port is reachable beyond localhost.
+- **Status:** RESOLVED by the ADR-006 implementation: the default bind is
+  now loopback-only, a non-loopback bind refuses to start without enabled
+  auth, and the DNS-rebinding guard blocks in-browser access to the
+  loopback surface. Loopback CLI access remains auth-exempt **by design**
+  (documented in `docs/security.md`); set `auth.require_auth_loopback: true`
+  on shared hosts to close it entirely.
+
+### Scheduler logs "Drain complete — queue empty" ~10×/second while watchdog-unhealthy
+
+- **Observed:** 2026-07-02, during the ADR-006 restart e2e run (broker up with
+  Ollama absent). Once the watchdog marked the system UNHEALTHY and the
+  scheduler entered drain mode, `bastion.scheduler: Drain complete — queue
+  empty` was emitted roughly every 100 ms at INFO, indefinitely.
+- **Problem:** during a real Ollama outage this floods the journal/audit disk
+  and buries actionable log lines. The drain-complete transition should log
+  once (or on state change), not every scheduler tick.
+- **Fix path:** log the drain-complete message only on the transition into
+  the drained state (guard with a `_drain_logged` flag reset when draining
+  starts), or demote the repeat to DEBUG. Regression test: unhealthy watchdog
+  + empty queue → exactly one INFO drain-complete line.
+- **Surfaced by:** live restart e2e (`tests/test_e2e_restart.py` groundwork).
 
 ### Dev `httpx` dep was unpinned (FIXED in v0.4 Phase 4)
 

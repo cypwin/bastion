@@ -1,6 +1,7 @@
 """Modal dialogs for the BASTION dashboard."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -39,8 +40,27 @@ def fan_control_available() -> bool:
     return FAN_WRAPPER_PATH.exists()
 
 
-def set_fan_speed(speed: str) -> tuple[bool, str]:
+def _resolve_fan_use_sudo(use_sudo: bool | None) -> bool:
+    """Decide whether to prefix ``sudo`` when invoking the fan wrapper.
+
+    An explicit ``use_sudo`` argument wins. Otherwise the ``BASTION_FAN_CONTROL``
+    environment variable selects the mode: ``direct`` runs the wrapper as the
+    current session user (the no-privilege path for X11 desktops with the NVIDIA
+    ``Coolbits`` fan-control bit enabled), anything else (default) keeps the
+    ``sudo``/NOPASSWD path so existing deployments are unchanged.
+    """
+    if use_sudo is not None:
+        return use_sudo
+    return os.environ.get("BASTION_FAN_CONTROL", "sudo").strip().lower() != "direct"
+
+
+def set_fan_speed(speed: str, *, use_sudo: bool | None = None) -> tuple[bool, str]:
     """Set GPU fan speed via the wrapper script.
+
+    By default the wrapper runs under ``sudo`` (NOPASSWD). Set
+    ``BASTION_FAN_CONTROL=direct`` (or pass ``use_sudo=False``) to run it as the
+    logged-in user instead — the zero-privilege path on X11 desktops with the
+    NVIDIA ``Coolbits`` fan-control bit enabled.
 
     Returns
     -------
@@ -49,9 +69,12 @@ def set_fan_speed(speed: str) -> tuple[bool, str]:
     """
     if not fan_control_available():
         return False, "fan control wrapper not found (requires source install)"
+    cmd = [str(FAN_PYTHON_PATH), str(FAN_WRAPPER_PATH), speed]
+    if _resolve_fan_use_sudo(use_sudo):
+        cmd = ["sudo", *cmd]
     try:
         result = subprocess.run(
-            ["sudo", str(FAN_PYTHON_PATH), str(FAN_WRAPPER_PATH), speed],
+            cmd,
             capture_output=True,
             text=True,
             timeout=10,
@@ -231,7 +254,7 @@ class HelpModal(ModalScreen[bool]):
             yield Label("")
             yield Label(" BROKER")
             yield Label("  [d]  Toggle drain mode (pause/resume scheduling)")
-            yield Label("  [s]  Restart bastion.service (requires sudoers)")
+            yield Label("  [s]  Restart broker (control endpoint)")
             yield Label("")
             yield Label("  Data refreshes automatically at the configured interval.")
             yield Label("  Connection indicator shows STALE when broker unreachable.")
@@ -300,7 +323,8 @@ class FanControlModal(ModalScreen[str]):
             if not available:
                 yield Label("Fan control unavailable.")
                 yield Label("Requires source install with scripts/ directory,")
-                yield Label("nvidia-settings, X11, and sudo NOPASSWD.")
+                yield Label("nvidia-settings + X11. Privilege: sudo NOPASSWD,")
+                yield Label("or BASTION_FAN_CONTROL=direct with Coolbits (no sudo).")
                 yield Label("")
                 with Horizontal(id="fan-row-actions"):
                     yield Button("Close", id="fan-cancel", variant="primary")

@@ -113,6 +113,17 @@ bastion --init-config
 
 This creates `~/.config/bastion/broker.yaml` with sensible defaults for your hardware.
 
+Issue an auth token (recommended; required before any non-loopback bind):
+
+```bash
+bastion init
+```
+
+This writes `~/.config/bastion/token` (mode 0600). Loopback setups work
+without it — the default bind is `127.0.0.1` and loopback requests are
+auth-exempt. See the [Security Guide](security.md) for the full auth
+model (ADR-006).
+
 Next, discover your installed Ollama models:
 
 ```bash
@@ -165,7 +176,7 @@ bastion --admin-port 9999
 You should see:
 
 ```
-INFO bastion: Starting BASTION on 0.0.0.0:11434 -> Ollama at 127.0.0.1:11435
+INFO bastion: Starting BASTION on 127.0.0.1:11434 -> Ollama at 127.0.0.1:11435
 ```
 
 ### As a systemd service

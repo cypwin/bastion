@@ -16,9 +16,17 @@ ollama:
 
 # ── Broker server ───────────────────────────────────────────────────
 server:
-  host: "0.0.0.0"
+  host: "127.0.0.1"        # ADR-006 §2: loopback-only by default. For LAN exposure,
+                           # set "0.0.0.0" AND enable auth (auth.enabled: true +
+                           # `bastion init`) — non-loopback bind without auth refuses
+                           # to start.
   port: 11434              # Standard Ollama port — clients connect here
   # admin_port: 9999       # Uncomment for two-port mode (admin on separate port)
+  # trusted_hosts: []      # DNS-rebinding guard: extra Host-header names to accept
+                           # (loopback names, the bind host, and public_url are always
+                           # accepted). On loopback binds any other Host is rejected —
+                           # kernel loopback routing is NOT a security boundary against
+                           # in-browser attackers (cf. Ollama CVE-2024-28224).
 
 # ── GPU safety thresholds ───────────────────────────────────────────
 # Set total_vram_gb to 0 (default) to auto-detect from nvidia-smi.
@@ -34,6 +42,22 @@ scheduler:
   model_affinity_bonus: 10 # Priority boost for currently loaded model
   aging_rate: 2.0          # Priority points gained per second waiting
   max_queue_size: 512      # Reject with 503 above this
+
+  # Swap-velocity circuit breaker — the sensor-independent crash backstop.
+  # Bounds how fast BASTION cold-loads models (rapid loads cause the GPU power
+  # transients that hard-lock the host). Defaults are a conservative floor for
+  # an unknown card; run `bastion --stress-test` to calibrate refill/bucket up.
+  swap_brake:
+    enabled: true              # hard to disable; the backstop for fail-open gates
+    min_spacing_seconds: 8.0   # min seconds between cold loads (inrush floor)
+    bucket_capacity: 3.0       # burst tolerance (calibrated: safe_burst_depth)
+    refill_per_minute: 5.0     # sustained safe velocity (calibrated: safe_swap_rate_per_min)
+    count_evictions: true      # an evict+load swap spends ~2 tokens
+
+  # Detect Ollama keep_alive=-1 pins so BASTION stops fighting (evicting) them.
+  pin_detection:
+    enabled: true
+    expires_horizon_seconds: 3600.0  # /api/ps expires_at beyond now+this ⇒ pinned
 
 # ── Proxy settings ──────────────────────────────────────────────────
 proxy:
@@ -91,7 +115,15 @@ request_overrides:
 
 # auth:
 #   enabled: true
-#   api_keys: ["sk-your-secret-key"]
+#   api_keys: ["sk-your-secret-key"]    # extra static keys; the `bastion init` token is also accepted
+#   require_auth_loopback: false        # ADR-006: require a token even from 127.0.0.1/::1
+#   lockout:                            # ADR-006: per-IP lockout after repeated auth failures
+#     enabled: true
+#     threshold: 5                      # consecutive failures before lockout
+#     window_seconds: 30.0              # lockout duration once the threshold is hit
+# Run `bastion init` to create the on-disk token (~/.config/bastion/token, 0600); it is
+# accepted alongside api_keys. A non-loopback bind (--bind 0.0.0.0) refuses to start unless
+# auth is enabled AND a credential exists.
 
 # a2a:
 #   enabled: true

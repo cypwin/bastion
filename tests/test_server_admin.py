@@ -249,7 +249,20 @@ class TestBrokerPreload:
         client.app.state.stubs.vram_tracker.can_load_model = AsyncMock(
             return_value=(True, "ok")
         )
-        with patch("bastion.server.httpx.AsyncClient") as mock_cls:
+        # The real-lifespan VRAMManager fails CLOSED on reserve(is_swap=True)
+        # when no nvidia-smi reading exists — correct F5 behavior in this
+        # sensor-dark test env. Stub the reservation so the happy path is
+        # reachable; commit must then be awaited exactly once.
+        with (
+            patch.object(
+                server_mod._vram_manager, "reserve",
+                AsyncMock(return_value=MagicMock()),
+            ),
+            patch.object(
+                server_mod._vram_manager, "commit", AsyncMock()
+            ) as commit_mock,
+            patch("bastion.server.httpx.AsyncClient") as mock_cls,
+        ):
             instance = AsyncMock()
             instance.post = AsyncMock(return_value=MagicMock(status_code=200))
             mock_cls.return_value.__aenter__.return_value = instance
@@ -260,6 +273,7 @@ class TestBrokerPreload:
         body = resp.json()
         assert body["status"] == "loaded"
         assert body["model"] == "qwen3:14b"
+        commit_mock.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +785,32 @@ class TestReleaseSweptRequest:
 
             assert grant_evt.is_set()
             assert getattr(grant_evt, "swept", False) is True
+            assert completion_evt.is_set()
+            assert req.id not in server_mod._pending_grants
+            assert req.id not in server_mod._pending_completions
+        finally:
+            server_mod._pending_grants.pop(req.id, None)
+            server_mod._pending_completions.pop(req.id, None)
+
+
+class TestDispatchErrorCleanup:
+    """``_dispatch_error_cleanup`` must mark grant events ``rejected`` before
+    setting them — the same unmarked-grant class as the sweep bug (08e8bad):
+    a bare set is indistinguishable from a real grant, so the waiting proxy
+    would forward the FAILED dispatch to Ollama (proxy side pinned by
+    TestRejectedGrants in test_proxy.py)."""
+
+    def test_marks_grant_event_rejected_and_sets_both_events(self) -> None:
+        req = make_request()
+        grant_evt = asyncio.Event()
+        completion_evt = asyncio.Event()
+        server_mod._pending_grants[req.id] = grant_evt
+        server_mod._pending_completions[req.id] = completion_evt
+        try:
+            server_mod._dispatch_error_cleanup(req.id)
+
+            assert grant_evt.is_set()
+            assert getattr(grant_evt, "rejected", None) == "dispatch_error"
             assert completion_evt.is_set()
             assert req.id not in server_mod._pending_grants
             assert req.id not in server_mod._pending_completions

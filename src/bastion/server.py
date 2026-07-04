@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import os
@@ -32,7 +33,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import bastion
@@ -86,10 +87,11 @@ from bastion.models import (
 )
 from bastion.proxy import OllamaProxy
 from bastion.queue import AffinityQueue
-from bastion.ratelimit import RateLimitMiddleware
+from bastion.ratelimit import RateLimitMiddleware, find_rate_limiter
+from bastion.rebindguard import RebindGuardMiddleware
 from bastion.scheduler import Scheduler
 from bastion.thrashing import ThrashingDetector, ThrashingVerdict
-from bastion.vram import VRAMManager, VRAMTracker
+from bastion.vram import VRAMManager, VRAMTracker, registry_lookup
 from bastion.watchdog import (
     ProcessMonitor,
     init_watchdog,
@@ -1281,9 +1283,15 @@ def _dispatch_error_cleanup(request_id: str) -> None:
 
     Pops from _pending_grants and _pending_completions, setting both events
     so nothing waits forever. Called by scheduler._dispatch_error_fn.
+
+    The grant event is marked ``rejected`` BEFORE being set — same
+    unmarked-grant class as the swept-request bug (08e8bad): a bare set is
+    indistinguishable from a real grant, so the waiting proxy handler would
+    forward the FAILED dispatch to Ollama.
     """
     grant_evt = _pending_grants.pop(request_id, None)
     if grant_evt:
+        grant_evt.rejected = "dispatch_error"  # type: ignore[attr-defined]
         grant_evt.set()
     completion_evt = _pending_completions.pop(request_id, None)
     if completion_evt:
@@ -1614,6 +1622,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # continue to serve).
     if _proxy is not None:
         _proxy._is_draining_fn = lambda: _scheduler is not None and _scheduler.is_draining
+        # NH-2 — wire latch-aware admission: the proxy fast-sheds inference requests
+        # for a model whose swap is latched infeasible, instead of queuing doomed work.
+        _proxy._latch_retry_after_fn = _swap_brake_latch_retry_after
     _start_time = time.time()
     _reset_epoch = datetime.now(UTC).isoformat()
 
@@ -1737,8 +1748,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
 
     yield
 
-    # Shutdown
-    notify_stopping()
+    # Shutdown — suppress STOPPING=1 on a self-restart re-exec (see
+    # mark_restart_in_progress); a genuine stop still notifies systemd.
+    _shutdown_notify()
     logger.info("BASTION shutting down...")
     if _sweep_task:
         _sweep_task.cancel()
@@ -1769,6 +1781,296 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         await _vram_tracker.close()
 
 
+# ── ADR-006 call-7: restart handler seam ────────────────────────────────
+# Registered by ``bastion.__main__`` at launch. None when the broker is
+# embedded (tests, custom ASGI hosts) — then POST /broker/control/restart
+# answers 503 instead of pretending a restart is possible.
+_restart_handler: Callable[[], None] | None = None
+
+# ADR-006 call-7 / 2026-07-03 SIGKILL fix: a self-restart re-execs in place
+# (``os.execv`` preserves the PID) instead of exiting. Under systemd
+# ``Type=notify`` the graceful-shutdown ``STOPPING=1`` would make systemd
+# enter ``stop-sigterm`` and SIGKILL the still-alive PID after
+# ``TimeoutStopSec``. So the re-exec path marks this flag and the lifespan
+# suppresses ``STOPPING=1`` — systemd stays ``active (running)`` across the
+# execv (the new image re-sends ``READY=1``). A genuine stop leaves the flag
+# clear and sends the honest ``STOPPING=1``.
+_restart_in_progress = False
+
+
+def set_restart_handler(handler: Callable[[], None] | None) -> None:
+    """Register the process-restart callable behind /broker/control/restart."""
+    global _restart_handler
+    _restart_handler = handler
+
+
+def mark_restart_in_progress() -> None:
+    """Record that the current SIGTERM is a self-restart re-exec, not a stop.
+
+    Called by ``bastion.__main__._request_self_restart`` before it SIGTERMs
+    the process, so the lifespan shutdown can skip ``STOPPING=1``.
+    """
+    global _restart_in_progress
+    _restart_in_progress = True
+
+
+def _shutdown_notify() -> None:
+    """Send systemd ``STOPPING=1`` only for a genuine stop, not a re-exec."""
+    if not _restart_in_progress:
+        notify_stopping()
+
+
+async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
+    """Shared body for BOTH ``/broker/preload`` routes (SRV1).
+
+    The admin preload is a residency-INCREASING load path and must therefore
+    pass through the SAME non-skippable chokepoint as the scheduler swap:
+    the scheduler-owned load serializer, with the swap brake's authoritative
+    ``acquire()`` + ``record_load()`` running INSIDE it. A direct
+    ``keep_alive:-1`` load that bypassed the serializer would be exactly the
+    unbounded swap-velocity hole the brake exists to close.
+    """
+    body = await request.json()
+    model = body.get("model")
+    if not model:
+        return JSONResponse({"error": "Missing 'model' field"}, status_code=400)
+
+    if not _vram_tracker:
+        return JSONResponse({"error": "VRAM tracker not initialized"}, status_code=503)
+
+    # None-guard: the serializer + brake live on the scheduler. Without it we
+    # MUST shed (503) rather than fall through to a direct, ungated load.
+    if _scheduler is None:
+        return JSONResponse(
+            {"error": "Scheduler not initialized", "reason_code": "scheduler_unavailable"},
+            status_code=503,
+        )
+
+    # Cheap pre-check before queueing on the serializer (fail fast on no-fit).
+    can_load, reason = await _vram_tracker.can_load_model(model)
+    if not can_load:
+        return JSONResponse({"error": reason, "reason_code": "vram_no_fit"}, status_code=409)
+
+    brake = _scheduler.swap_brake
+
+    # THE single chokepoint: hold the load serializer across gate + load.
+    async with _scheduler.load_serializer:
+        # Authoritative brake gate INSIDE the serializer (closes the TOCTOU:
+        # only one task holds the serializer, so its record_load wins the race).
+        decision = brake.acquire(model)
+        if decision.action != "proceed":
+            # Admission coupling: throttle this caller so a client that ignores
+            # Retry-After (the stress calibrator will) cannot hot-retry the
+            # shed path into a CPU busy-loop.
+            limiter = find_rate_limiter(request.app)
+            if limiter is not None:
+                caller = limiter._get_client_ip(request)
+                limiter.throttle(caller, model)
+            retry_after = max(1, int(decision.retry_after_s) + 1)
+            return JSONResponse(
+                {
+                    "error": f"swap brake {decision.action}: {decision.reason}",
+                    "reason_code": f"swap_brake_{decision.action}",
+                },
+                status_code=503,
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        # F-1 — acquire() above may have granted the single HALF_OPEN probe
+        # (this funnel is the SECOND acquire() site on the shared brake). If the
+        # load then fails to record (no-fit re-check returns 409, or the cold-load
+        # POST raises), the orphaned probe would wedge the brake at "half-open probe
+        # in flight" forever — bricking ALL scheduler swaps AND preloads until
+        # restart/force-release. Abort the probe on every exit that does not record.
+        loaded_ok = False
+        reservation = None
+        try:
+            # Re-check fit INSIDE the serializer — another load may have landed
+            # while we awaited the semaphore (the fit TOCTOU the spec calls out).
+            # With a VRAMManager present the check is reserve(is_swap=True): a
+            # preload is a residency-INCREASING cold load, so the F5 fail-closed
+            # machinery (transient nvidia-smi miss ⇒ refuse; degrade to blind
+            # only after K consecutive misses) must gate it exactly like the
+            # scheduler swap path — can_load_model alone is the steady-state
+            # fail-open branch and would leave F5 unreachable from this route.
+            if _vram_manager is not None:
+                info = registry_lookup(config.models, model)
+                vram_gb = info.vram_gb if info else config.gpu.default_vram_estimate_gb
+                try:
+                    reservation = await _vram_manager.reserve(
+                        model, int(vram_gb * 1024 * 1024 * 1024), is_swap=True,
+                    )
+                except ValueError as exc:
+                    return JSONResponse(
+                        {"error": str(exc), "reason_code": "vram_no_fit"},
+                        status_code=409,
+                    )
+            else:
+                can_load, reason = await _vram_tracker.can_load_model(model)
+                if not can_load:
+                    return JSONResponse(
+                        {"error": reason, "reason_code": "vram_no_fit"}, status_code=409
+                    )
+
+            # NH-1 — stamp the min-spacing floor at the issue point so a load that
+            # is issued then fails (POST raises) still spaces the next attempt.
+            brake.note_load_issued(model)
+            # Trigger the cold load via a minimal generate request.
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                await client.post(
+                    f"{config.ollama.base_url}/api/generate",
+                    json={
+                        "model": model,
+                        "prompt": "",
+                        "keep_alive": -1,  # Keep loaded indefinitely
+                        "options": {"use_mmap": False},
+                    },
+                )
+            # Debit the brake token at the true GPU-I/O point.
+            brake.record_load(model)
+            if reservation is not None:
+                await _vram_manager.commit(reservation)
+            loaded_ok = True
+        finally:
+            if not loaded_ok:
+                # No-op unless a probe is genuinely outstanding (record_load above
+                # already cleared it on the success path); re-OPENs an orphaned probe.
+                brake.abort_probe()
+                if reservation is not None:
+                    await _vram_manager.release(reservation)
+
+    return {"status": "loaded", "model": model}
+
+
+def _embed_brake_snapshot(result: dict[str, Any], loaded: list[Any]) -> None:
+    """Embed the swap-brake snapshot into a ``/broker/status`` result dict (SRV2).
+
+    Populates the ``BrokerStatus`` brake fields (3am visibility). ``pinned_*``
+    are fused from the VRAM tracker's pin set and the already-fetched loaded
+    model list, so no extra GPU query is incurred.
+    """
+    if _scheduler is None:
+        return
+    snap = _scheduler.swap_brake.snapshot()
+    result["brake_state"] = str(snap["state"])
+    result["brake_reason"] = snap["reason"]
+    result["cooloff_remaining_s"] = snap["cooloff_remaining_s"]
+    result["windowed_rate_per_min"] = snap["windowed_rate_per_min"]
+    result["backoff_level"] = snap["backoff_level"]
+    # F5 — force-release visibility: the backstop is OFF while active, so surface
+    # it (and how long it stays off) on /broker/status, not just on the gauge.
+    result["force_release_active"] = snap["force_release_active"]
+    result["force_release_remaining_s"] = snap["force_release_remaining_s"]
+    # The VRAMManager hardware gate is the authoritative blind signal; fall
+    # back to the brake's own degraded flag when the manager is absent.
+    if _vram_manager is not None:
+        result["hardware_gate_blind"] = _vram_manager.hardware_gate_blind
+    else:
+        result["hardware_gate_blind"] = snap["hardware_gate_blind"]
+
+    pinned = sorted(_vram_tracker._pinned) if _vram_tracker is not None else []
+    result["pinned_models"] = pinned
+    pinned_set = set(pinned)
+    result["pinned_vram_gb"] = round(
+        sum(getattr(m, "vram_gb", 0.0) for m in loaded if getattr(m, "name", None) in pinned_set),
+        3,
+    )
+
+
+def _swap_brake_latch_retry_after(model: str) -> float | None:
+    """NH-2 — Retry-After (seconds) for a model whose swap is latched INFEASIBLE,
+    else None. The proxy uses this to fast-shed doomed inference requests at
+    admission with a latch-authoritative Retry-After (not a token-refill estimate).
+    Uses the side-effect-free ``peek`` so admission never mutates brake state."""
+    if _scheduler is None:
+        return None
+    decision = _scheduler.swap_brake.peek(model)
+    return decision.retry_after_s if decision.action == "shed" else None
+
+
+def _peer_is_loopback(request: Request) -> bool:
+    """True when the request's SOCKET peer is loopback (ignores X-Forwarded-For,
+    which is client-spoofable — the loopback gate must trust the real peer only)."""
+    host = request.client.host if request.client else None
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
+async def _force_swap_brake(request: Request) -> Any:
+    """Shared body for BOTH ``POST /broker/swap-brake`` admin routes (SRV2).
+
+    Maps ``{release: bool, ttl_s: float}`` to ``SwapBrake.force`` — an
+    auto-expiring override (force-release cannot be silently left on). Separate
+    from ``/drain``. Emits exactly one audit event per engage/release.
+    """
+    if _scheduler is None:
+        return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
+    body = await request.json()
+    release = bool(body.get("release", False))
+    try:
+        ttl_s = float(body.get("ttl_s", 0.0))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "ttl_s must be a number"}, status_code=400)
+    if ttl_s < 0:
+        return JSONResponse({"error": "ttl_s must be >= 0"}, status_code=400)
+
+    # NH-5 — force-RELEASE disarms the crash backstop. When admin auth is not
+    # actually ENFORCED, restrict it to a loopback peer so a remote caller cannot
+    # silently disable the velocity brake. Auth is enforced only when enabled AND a
+    # credential exists — static api_keys OR the ADR-006 on-disk bearer token
+    # (mirrors auth.public_bind_auth_error): make_admin_key_dependency passes
+    # through when no credential is configured, so keying on enabled alone would
+    # leave the realistic enabled-but-no-credential misconfig wide open. A missing
+    # _config also requires loopback (fail safe). Force-ENGAGE keeps the brake ON
+    # (fails safe) and is intentionally not gated.
+    from bastion.paths import token_path
+
+    auth_enforced = bool(
+        _config
+        and _config.auth.enabled
+        and (_config.auth.api_keys or token_path().exists())
+    )
+    if release and not auth_enforced and not _peer_is_loopback(request):
+        host = request.client.host if request.client else "unknown"
+        logger.warning(
+            "Refused remote force-release from %s on an unauthenticated admin "
+            "surface — enable auth or issue it from loopback.", host,
+        )
+        audit.emit("swap_brake_release_refused_remote", {"client": host})
+        return JSONResponse(
+            {
+                "error": "force-release requires loopback or enabled auth",
+                "reason_code": "force_release_forbidden",
+            },
+            status_code=403,
+        )
+
+    brake = _scheduler.swap_brake
+    # F5 — clamp a force-RELEASE ttl to the configured cap so the velocity backstop
+    # can NEVER be silently left disabled by an unbounded ttl_s; emit a LOUD audit
+    # whenever we clamp so the override (and its reduction) is visible. Force-engage
+    # keeps the brake ON (fails safe) and is therefore not capped.
+    if release and _config is not None:
+        cap = _config.scheduler.swap_brake.force_release_max_ttl_seconds
+        if ttl_s > cap:
+            logger.warning(
+                "Force-release ttl_s=%.1f exceeds the %.1fs cap — clamping so the "
+                "swap-brake backstop cannot be silently disabled.", ttl_s, cap,
+            )
+            audit.emit("swap_brake_override_clamped", {
+                "requested_ttl_s": ttl_s, "clamped_ttl_s": cap,
+            })
+            ttl_s = cap
+    brake.force(release=release, ttl_s=ttl_s)
+    action = "force_release" if release else "force_engage"
+    audit.emit("swap_brake_override", {"action": action, "ttl_s": ttl_s})
+    return {"status": action, "ttl_s": ttl_s, "snapshot": brake.snapshot()}
+
+
 def create_app(config: BrokerConfig) -> FastAPI:
     """Create and configure the FastAPI application."""
     global _config
@@ -1786,11 +2088,13 @@ def create_app(config: BrokerConfig) -> FastAPI:
     )
     app.state.config = config
 
-    # Add middleware (order matters: outermost first)
+    # Add middleware (last added = outermost)
     # Rate limiting per client IP
     app.add_middleware(RateLimitMiddleware, config=config.rate_limit)
     # Metrics recording
     app.add_middleware(MetricsMiddleware)
+    # DNS-rebinding guard — outermost, rejects before rate limit/metrics
+    app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependencies from config ────────────────────────────────
     verify_admin = make_admin_key_dependency(config.auth)
@@ -1882,6 +2186,9 @@ def create_app(config: BrokerConfig) -> FastAPI:
         # Recent audit events for AuditStreamPanel
         result["recent_audit_events"] = audit.recent_events(10)
 
+        # SRV2: swap-velocity brake snapshot (3am visibility).
+        _embed_brake_snapshot(result, loaded)
+
         return result
 
     @broker_router.get("/queue")
@@ -1967,31 +2274,8 @@ def create_app(config: BrokerConfig) -> FastAPI:
 
     @broker_router.post("/preload")
     async def broker_preload(request: Request):
-        """Pre-load a model into VRAM."""
-        body = await request.json()
-        model = body.get("model")
-        if not model:
-            return JSONResponse({"error": "Missing 'model' field"}, status_code=400)
-
-        if not _vram_tracker:
-            return JSONResponse({"error": "VRAM tracker not initialized"}, status_code=503)
-
-        can_load, reason = await _vram_tracker.can_load_model(model)
-        if not can_load:
-            return JSONResponse({"error": reason}, status_code=409)
-
-        # Trigger model load via a minimal generate request
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            await client.post(
-                f"{config.ollama.base_url}/api/generate",
-                json={
-                    "model": model,
-                    "prompt": "",
-                    "keep_alive": -1,  # Keep loaded indefinitely
-                    "options": {"use_mmap": False},
-                },
-            )
-        return {"status": "loaded", "model": model}
+        """Pre-load a model into VRAM (funnelled through the brake + serializer)."""
+        return await _funnel_preload(request, config)
 
     @broker_router.post("/unload")
     async def broker_unload(request: Request):
@@ -2038,6 +2322,41 @@ def create_app(config: BrokerConfig) -> FastAPI:
             await _scheduler.resume()
             return {"status": "running"}
         return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
+
+    @broker_router.post("/control/restart", status_code=202)
+    async def control_restart(request: Request, background_tasks: BackgroundTasks):
+        """Gracefully restart the broker process (ADR-006 call-7).
+
+        Replaces the dashboard's ``sudo -n systemctl restart`` shellout.
+        The handler runs after the 202 response is flushed: it SIGTERMs
+        this process, uvicorn drains via lifespan, and __main__ re-execs
+        the original command line.
+        """
+        if _restart_handler is None:
+            return JSONResponse(
+                {
+                    "error": (
+                        "Restart unavailable: no restart handler registered "
+                        "(broker not launched via `python -m bastion`)"
+                    )
+                },
+                status_code=503,
+            )
+        audit.emit("control_restart", {
+            "client_host": request.client.host if request.client else "unknown",
+        })
+        background_tasks.add_task(_restart_handler)
+        return {"status": "restarting", "detail": "graceful shutdown, then re-exec"}
+
+    @broker_router.post("/swap-brake")
+    async def broker_swap_brake(request: Request):
+        """Auto-expiring admin override of the swap-velocity brake (SRV2).
+
+        Body ``{release: bool, ttl_s: float}`` -> ``SwapBrake.force``. Separate
+        from ``/drain``; force-release expires after ``ttl_s`` so the crash
+        backstop can never be silently left off.
+        """
+        return await _force_swap_brake(request)
 
     @broker_router.get("/metrics")
     async def broker_metrics():
@@ -2588,9 +2907,10 @@ def create_proxy_app(config: BrokerConfig) -> FastAPI:
     )
     app.state.config = config
 
-    # Middleware: rate limiting + metrics
+    # Middleware: rate limiting + metrics + rebinding guard (outermost)
     app.add_middleware(RateLimitMiddleware, config=config.rate_limit)
     app.add_middleware(MetricsMiddleware)
+    app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependency ─────────────────────────────────────────────
     verify_admin = make_admin_key_dependency(config.auth)
@@ -2670,8 +2990,9 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
     )
     app.state.config = config
 
-    # Metrics middleware only (no proxy-style rate limiting on admin port)
+    # Metrics + rebinding guard (no proxy-style rate limiting on admin port)
     app.add_middleware(MetricsMiddleware)
+    app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependencies ──────────────────────────────────────────
     verify_admin = make_admin_key_dependency(config.auth)
@@ -2762,6 +3083,9 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         # Recent audit events for AuditStreamPanel
         result["recent_audit_events"] = audit.recent_events(10)
 
+        # SRV2: swap-velocity brake snapshot (3am visibility).
+        _embed_brake_snapshot(result, loaded)
+
         return result
 
     @broker_router.get("/queue")
@@ -2833,27 +3157,8 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
 
     @broker_router.post("/preload")
     async def broker_preload(request: Request):
-        """Pre-load a model into VRAM."""
-        body = await request.json()
-        model = body.get("model")
-        if not model:
-            return JSONResponse({"error": "Missing 'model' field"}, status_code=400)
-        if not _vram_tracker:
-            return JSONResponse({"error": "VRAM tracker not initialized"}, status_code=503)
-        can_load, reason = await _vram_tracker.can_load_model(model)
-        if not can_load:
-            return JSONResponse({"error": reason}, status_code=409)
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            await client.post(
-                f"{config.ollama.base_url}/api/generate",
-                json={
-                    "model": model,
-                    "prompt": "",
-                    "keep_alive": -1,
-                    "options": {"use_mmap": False},
-                },
-            )
-        return {"status": "loaded", "model": model}
+        """Pre-load a model into VRAM (funnelled through the brake + serializer)."""
+        return await _funnel_preload(request, config)
 
     @broker_router.post("/unload")
     async def broker_unload(request: Request):
@@ -2899,6 +3204,33 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
             await _scheduler.resume()
             return {"status": "running"}
         return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
+
+    @broker_router.post("/control/restart", status_code=202)
+    async def control_restart(request: Request, background_tasks: BackgroundTasks):
+        """Gracefully restart the broker process (ADR-006 call-7, admin app).
+
+        See create_app's control_restart for the contract.
+        """
+        if _restart_handler is None:
+            return JSONResponse(
+                {
+                    "error": (
+                        "Restart unavailable: no restart handler registered "
+                        "(broker not launched via `python -m bastion`)"
+                    )
+                },
+                status_code=503,
+            )
+        audit.emit("control_restart", {
+            "client_host": request.client.host if request.client else "unknown",
+        })
+        background_tasks.add_task(_restart_handler)
+        return {"status": "restarting", "detail": "graceful shutdown, then re-exec"}
+
+    @broker_router.post("/swap-brake")
+    async def broker_swap_brake(request: Request):
+        """Auto-expiring admin override of the swap-velocity brake (admin app, SRV2)."""
+        return await _force_swap_brake(request)
 
     @broker_router.get("/metrics")
     async def broker_metrics():

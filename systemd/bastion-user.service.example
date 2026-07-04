@@ -1,0 +1,46 @@
+# BASTION — Batch Affinity Scheduler for Throttled Inference on Ollama Networks
+#
+# User-mode service unit (ADR-006 call-7). Runs the broker under YOUR user
+# account — no root, no sudoers grant. The dashboard's restart key ([s]) goes
+# through the auth-gated POST /broker/control/restart endpoint, and manual
+# restarts are `systemctl --user restart bastion` — no privileges needed.
+#
+# SETUP:
+#   1. Copy this file to ~/.config/systemd/user/bastion.service
+#   2. Substitute the placeholders:
+#        <BASTION_DIR>  — absolute path to the BASTION project directory
+#        <PYTHON_PATH>  — absolute path to the python binary with bastion installed
+#   3. Ensure your user is a member of the `bastion` group:
+#      `sudo usermod -aG bastion $USER` (then re-login)
+#      (the nftables GID lockdown on port 11435 depends on this)
+#   4. `systemctl --user daemon-reload && systemctl --user enable --now bastion`
+#   5. To keep the broker running when you are not logged in:
+#      `loginctl enable-linger $USER`
+#
+# NOTE: user units cannot declare dependencies on system units, so there is
+# no After=/Requires=ollama.service here. Ensure the system ollama.service is
+# enabled; BASTION's watchdog tolerates Ollama restarts and outages.
+
+[Unit]
+Description=BASTION GPU/LLM Broker (user service, Ollama proxy on :11434)
+Documentation=https://github.com/cypwin/bastion
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+WorkingDirectory=<BASTION_DIR>
+ExecStart=<PYTHON_PATH> -m bastion --config config/broker.yaml
+Restart=always
+RestartSec=3
+
+# Environment — only needed for editable installs; remove for `pip install` setups
+Environment="PYTHONPATH=<BASTION_DIR>/src"
+
+# Logging — the user journal captures stdout/stderr (journalctl --user -u bastion)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastion
+
+[Install]
+WantedBy=default.target

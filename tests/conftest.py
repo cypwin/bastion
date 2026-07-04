@@ -9,6 +9,7 @@ Provides:
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -26,8 +27,10 @@ from bastion.models import (
     QueuedRequest,
     SchedulerConfig,
     ServerConfig,
+    SwapBrakeConfig,
 )
 from bastion.queue import AffinityQueue
+from bastion.swapbrake import SwapBrake
 from bastion.vram import VRAMTracker
 
 # ---------------------------------------------------------------------------
@@ -328,6 +331,18 @@ def _isolate_audit_logger():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_bastion_config_dir(tmp_path, monkeypatch):
+    """Point the BASTION config dir at a per-test tmp dir.
+
+    Keeps on-disk auth-token reads (ADR-006) hermetic — tests never see the
+    developer's real ``~/.config/bastion/token``. Tests that exercise token
+    behaviour call ``issue_token()`` to populate this isolated dir.
+    """
+    monkeypatch.setenv("BASTION_CONFIG_DIR", str(tmp_path / "bastion-cfg"))
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_telemetry():
     """Reset telemetry module state between tests."""
     import bastion.telemetry as telem
@@ -411,6 +426,11 @@ def _build_scheduler_stub() -> AsyncMock:
     sched.drain = AsyncMock(return_value=None)
     sched.resume = AsyncMock(return_value=None)
     sched.stop = AsyncMock(return_value=None)
+    # Swap-velocity brake + load serializer (the /broker/preload funnel
+    # chokepoint and /broker/status + /broker/swap-brake read these). Real
+    # objects so acquire()/snapshot()/force() behave, not AsyncMock coroutines.
+    sched.swap_brake = SwapBrake(SwapBrakeConfig())
+    sched.load_serializer = asyncio.Semaphore(1)
     return sched
 
 

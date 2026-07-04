@@ -146,3 +146,9 @@ class BastionClient:
         resp = await self._client.post(f"{self.base_url}/broker/resume")
         resp.raise_for_status()
         return resp.json()
+
+    async def post_restart(self) -> dict:
+        """Gracefully restart the broker via /broker/control/restart (ADR-006)."""
+        resp = await self._client.post(f"{self.base_url}/broker/control/restart")
+        resp.raise_for_status()
+        return resp.json()

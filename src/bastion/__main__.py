@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -147,7 +148,82 @@ def _generate_config() -> None:
     print("Run `bastion --detect-models` to discover installed Ollama models.")
 
 
+def _init_token(*, rotate: bool) -> None:
+    """Issue the first-run auth token (ADR-006) and exit.
+
+    Writes a 256-bit bearer token to ``token_path()`` at mode 0600. No-op when
+    the token already exists unless ``--rotate`` is passed.
+    """
+    from bastion.auth import issue_token
+
+    path, created = issue_token(rotate=rotate)
+    if created:
+        print(f"Auth token written to {path} (mode 0600).")
+        print("Present it to admin endpoints as: Authorization: Bearer <token>")
+    else:
+        print(f"Auth token already exists: {path}")
+        print("Pass `--rotate` to replace it.")
+
+
+# ── ADR-006 call-7: self-restart plumbing ───────────────────────────────
+# POST /broker/control/restart (server.py) invokes _request_self_restart
+# after its 202 response is flushed: SIGTERM triggers uvicorn's graceful
+# shutdown (queue drain, watchdog STOPPING), then main() re-execs the
+# original command line so the new process picks up updated code/config.
+_restart_requested = False
+
+
+def _request_self_restart() -> None:
+    """Flag a restart and SIGTERM ourselves (uvicorn handles TERM gracefully)."""
+    global _restart_requested
+    _restart_requested = True
+    # Tell the server lifespan this SIGTERM is a re-exec, not a stop, so it
+    # suppresses systemd STOPPING=1 (else systemd SIGKILLs the PID-preserved
+    # process after TimeoutStopSec — see server.mark_restart_in_progress).
+    from bastion.server import mark_restart_in_progress
+
+    mark_restart_in_progress()
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _reexec_argv() -> list[str]:
+    """Reconstruct the launch command as a ``python -m bastion`` invocation.
+
+    Works for both ``python -m bastion`` and the ``bastion`` console script:
+    the original CLI arguments carry over, the interpreter stays the same.
+    """
+    return [sys.executable, "-m", "bastion", *sys.argv[1:]]
+
+
+def _maybe_reexec() -> None:
+    """Replace this process with a fresh broker if a restart was requested."""
+    if not _restart_requested:
+        return
+    argv = _reexec_argv()
+    logging.getLogger("bastion").info("Restart requested — re-exec: %s", argv)
+    os.execv(sys.executable, argv)
+
+
+def _absorb_sigterm(signum: int, frame: object) -> None:  # noqa: ARG001
+    """Survive the SIGTERM that uvicorn re-raises after graceful shutdown.
+
+    uvicorn's ``capture_signals()`` restores whatever handlers were
+    installed before ``serve()``, then re-raises captured signals so the
+    exit status reflects them (verified on uvicorn 0.40.0). The default
+    disposition would kill the process before ``_maybe_reexec()`` runs.
+    With this absorber installed as the "original" handler, a requested
+    restart reaches the re-exec, and a normal stop falls through to a
+    clean exit 0 — which systemd also treats as success.
+    """
+
+
 def main() -> None:
+    # ADR-006: `bastion init [--rotate]` issues the first-run auth token, then exits.
+    # Handled before argparse (options-only) so the existing flag CLI is untouched.
+    if len(sys.argv) > 1 and sys.argv[1] == "init":
+        _init_token(rotate="--rotate" in sys.argv[2:])
+        return
+
     parser = argparse.ArgumentParser(
         prog="bastion",
         description="BASTION — Batch Affinity Scheduler for Throttled Inference on Ollama Networks",
@@ -286,7 +362,7 @@ def main() -> None:
 
     # Lazy import to allow config override before app creation
     from bastion.config import load_config
-    from bastion.server import create_app
+    from bastion.server import create_app, set_restart_handler
 
     try:
         config = load_config(args.config)
@@ -302,10 +378,23 @@ def main() -> None:
     if args.ollama_port:
         config.ollama.port = args.ollama_port
 
+    # ADR-006 §3: refuse to start on a non-loopback bind without enforced auth.
+    from bastion.auth import public_bind_auth_error
+
+    fatal = public_bind_auth_error(config.auth, host)
+    if fatal:
+        logger.error(fatal)
+        sys.exit(1)
+
     bastion_logger = logging.getLogger("bastion")
 
     for line in _security_banner_lines(config):
         logger.warning(line)
+
+    # ADR-006 call-7: POST /broker/control/restart triggers a graceful
+    # SIGTERM-shutdown, then _maybe_reexec() below relaunches the broker.
+    set_restart_handler(_request_self_restart)
+    signal.signal(signal.SIGTERM, _absorb_sigterm)
 
     if config.server.two_port_mode:
         # Two-port mode: proxy on port, admin on admin_port
@@ -325,6 +414,8 @@ def main() -> None:
             host, port, config.ollama.host, config.ollama.port,
         )
         uvicorn.run(app, host=host, port=port, log_level=args.log_level.lower())
+
+    _maybe_reexec()
 
 
 async def _run_two_port(
@@ -380,7 +471,10 @@ async def _run_two_port(
 
     def _handle_signal(sig: signal.Signals) -> None:
         logger.info("Received %s — initiating graceful shutdown", sig.name)
-        notify_stopping()
+        # A self-restart re-exec must not tell systemd STOPPING=1 (it would
+        # SIGKILL the PID-preserved process after TimeoutStopSec).
+        if not _restart_requested:
+            notify_stopping()
         proxy_server.should_exit = True
         admin_server.should_exit = True
 

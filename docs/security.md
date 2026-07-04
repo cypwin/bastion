@@ -5,10 +5,19 @@
 BASTION is a local GPU broker. It is designed to run on a single machine or
 trusted LAN. It is NOT designed for public internet exposure.
 
-Default configuration:
-- Binds to `0.0.0.0` (all interfaces) on port 11434
-- No authentication required
-- No TLS
+Default configuration (ADR-006):
+- Binds to `127.0.0.1` (loopback only) on port 11434
+- Loopback requests are exempt from authentication unless
+  `auth.require_auth_loopback: true` is set
+- A non-loopback bind (`0.0.0.0`, a LAN address) **refuses to start**
+  unless `auth.enabled: true` — exposure is a deliberate, auth-gated
+  decision, never a default
+- A DNS-rebinding guard rejects requests with foreign `Host` headers and
+  cross-origin browser requests to `/broker/*` and `/a2a/*`. The loopback
+  exemption is a convenience for local CLI tools — kernel loopback routing
+  alone is **not** a security boundary against in-browser attackers, which
+  is why the guard exists
+- No TLS (terminate TLS at a reverse proxy for remote access)
 
 This is safe for single-user workstations. For shared or remote access,
 follow the hardening steps below.
@@ -32,45 +41,80 @@ understand the issue and coordinate a fix before any public disclosure.
 
 ### 1. Enable Authentication
 
-Edit `broker.yaml`:
+BASTION's canonical credential is an on-disk bearer token (ADR-006).
+Issue one:
+
+```bash
+bastion init            # writes ~/.config/bastion/token, mode 0600
+bastion init --rotate   # replace an existing token
+```
+
+The token is `bst_`-prefixed, 256-bit random, and compared in constant
+time. It is read **only** from that file — never from environment
+variables or command-line arguments. On read, the broker refuses to start
+if the file mode is looser than 0600 or the owner is not the invoking
+user.
+
+Enable auth in `broker.yaml`:
 
 ```yaml
 auth:
   enabled: true
-  api_keys:
-    - "your-secret-key-1"
-    - "your-secret-key-2"
+  # require_auth_loopback: true  # shared hosts: drop the loopback exemption
+  # api_keys:                    # optional static keys, still supported
+  #   - "your-secret-key-1"
+  # lockout:
+  #   enabled: true              # per-IP 30s lockout after 5 consecutive 401s
 ```
 
 Test with curl:
 
 ```bash
-# Without key -- should return 401
+# From this machine (loopback) -- exempt by default, returns 200
 curl http://localhost:11434/broker/status
 
-# With key -- should return 200
-curl http://localhost:11434/broker/status \
-  -H "Authorization: Bearer your-secret-key-1"
+# From another machine without a credential -- returns 401
+curl http://<host>:11434/broker/status
+
+# With the token -- returns 200
+curl http://<host>:11434/broker/status \
+  -H "Authorization: Bearer $(cat ~/.config/bastion/token)"
 ```
 
-Generate secure keys:
-
-```bash
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
+Non-loopback binds refuse to start while `auth.enabled: false`; the fatal
+error message includes the exact remediation. Repeated auth failures from
+one IP trip a 30-second lockout (tunable via `auth.lockout`).
 
 ### 2. Restrict Network Access
 
-#### Bind to localhost only
+#### Bind to localhost only (the default)
 
-Edit `broker.yaml`:
+Loopback-only is already the shipped default:
 
 ```yaml
 server:
   host: "127.0.0.1"    # only accessible from this machine
 ```
 
-Or pass `--host 127.0.0.1` on the command line.
+To expose the broker on a LAN, set `host: "0.0.0.0"` (or a specific
+address) **and** enable auth — the broker refuses to start otherwise.
+
+#### DNS-rebinding guard
+
+The broker rejects requests whose `Host` header — or, on `/broker/*` and
+`/a2a/*`, whose `Origin` — is not an allowed name. Loopback names, the
+bind host, and the `public_url` host are always allowed; add others
+explicitly:
+
+```yaml
+server:
+  trusted_hosts:
+    - "bastion.lan"
+```
+
+This closes the class of attack where a malicious web page rebinds its
+hostname to 127.0.0.1 and drives the auth-exempt loopback surface from
+the victim's browser (the gap behind Ollama's CVE-2024-28224).
 
 #### nftables port lockdown
 
@@ -151,6 +195,12 @@ Adjust `requests_per_minute` based on your expected traffic. The `burst`
 parameter allows short spikes above the sustained rate.
 
 ### 5. Systemd Security Hardening
+
+No sudoers grant is needed anywhere: broker restarts go through the
+auth-gated, audited `POST /broker/control/restart` endpoint (the broker
+drains gracefully and re-execs itself), and the user-mode unit
+(`systemd/bastion-user.service.example`) runs entirely without root —
+see `systemd/README.md`.
 
 The example service file includes security directives:
 
