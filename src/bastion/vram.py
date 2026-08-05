@@ -363,7 +363,7 @@ class VRAMTracker:
                 # GPU-resident byte count it measured — prefer it over both the
                 # config estimate and the disk ``size``. Fall back to the known
                 # config value, then the disk-size estimate.
-                known = self.config.models.get(name)
+                known = registry_lookup(self.config.models, name)
                 if size_vram > 0:
                     vram_gb = size_vram / (1024**3)
                 elif known:
@@ -437,8 +437,10 @@ class VRAMTracker:
         tuple[bool, str]
             (can_load, reason)
         """
-        # Check if model is always-allowed (e.g., embeddings)
-        known = self.config.models.get(model_name)
+        # Check if model is always-allowed (e.g., embeddings). Tag-aware: a
+        # registry key of 'nomic-embed-text' must still match the ':latest'
+        # form Ollama reports, or an always-allowed model gets VRAM-gated.
+        known = registry_lookup(self.config.models, model_name)
         if known and known.always_allowed:
             return True, "Always-allowed model"
 

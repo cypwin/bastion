@@ -893,8 +893,13 @@ class Scheduler:
         # --- VRAM reservation (assume/confirm/forget pattern) ---
         reservation = None
         if self.vram_manager is not None:
-            # Look up model VRAM from config, fall back to default estimate
-            known = self.config.models.get(candidate.model)
+            # Look up model VRAM from config, fall back to default estimate.
+            # Tag-aware: /api/ps and clients report ':latest'-normalised names
+            # for untagged registry keys. A plain dict.get() misses those and
+            # books default_vram_estimate_gb instead of the declared size —
+            # e.g. 10 GB for a declared 2.2 GB model, which over-books the
+            # budget and evicts models that would have fitted.
+            known = registry_lookup(self.config.models, candidate.model)
             vram_gb = known.vram_gb if known else self.config.gpu.default_vram_estimate_gb
             vram_bytes = int(vram_gb * 1024 * 1024 * 1024)
 

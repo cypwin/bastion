@@ -35,6 +35,7 @@ from bastion.circuitbreaker import CircuitBreaker
 from bastion.inference_tap import InferenceTapCollector
 from bastion.models import BrokerConfig, PriorityTier, QueuedRequest
 from bastion.ratelimit import find_rate_limiter
+from bastion.vram import registry_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -252,7 +253,9 @@ class OllamaProxy:
 
         # Inject default num_ctx if client didn't set one
         if "num_ctx" not in options:
-            model_info = self.config.models.get(model)
+            # Tag-aware: a ':latest'-normalised name must still resolve to an
+            # untagged registry key, or the declared default_num_ctx is lost.
+            model_info = registry_lookup(self.config.models, model)
             if model_info and model_info.default_num_ctx:
                 options["num_ctx"] = model_info.default_num_ctx
             elif self.config.request_overrides.default_num_ctx is not None:

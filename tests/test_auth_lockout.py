@@ -7,10 +7,10 @@ A successful auth resets the counter. Disabling lockout restores plain 401s.
 
 from __future__ import annotations
 
-import bastion.auth as auth_mod
 from fastapi import APIRouter, Depends, FastAPI
 from fastapi.testclient import TestClient
 
+import bastion.auth as auth_mod
 from bastion.auth import make_admin_key_dependency
 from bastion.models import AuthConfig, LockoutConfig
 
