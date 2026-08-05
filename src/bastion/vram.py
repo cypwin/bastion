@@ -301,6 +301,79 @@ class VRAMTracker:
         # get_loaded_models() call; the scheduler reads it to exclude pinned
         # models from the evictable set.
         self._pinned: set[str] = set()
+        # B — on-disk sizes from /api/tags, keyed by model name. Refreshed
+        # lazily and rarely (installed models change on `ollama pull`, not per
+        # request). Used to size an UNDECLARED model instead of falling back to
+        # a flat constant. Empty until the first successful refresh, in which
+        # case estimation degrades to the old constant.
+        self._disk_size_gb: dict[str, float] = {}
+        self._disk_sizes_fetched_at: float = 0.0
+        # A — models already reported for estimate/measurement drift, so the
+        # warning fires once per model rather than on every poll.
+        self._drift_reported: set[str] = set()
+
+    async def refresh_disk_sizes(self, *, ttl_seconds: float = 300.0) -> None:
+        """Refresh the /api/tags on-disk size map, at most once per TTL.
+
+        Never raises: this is an estimation aid, and a failure must not affect
+        admission. On failure the previous map is kept and estimation falls
+        back to ``default_vram_estimate_gb``.
+        """
+        now = time.time()
+        if self._disk_size_gb and (now - self._disk_sizes_fetched_at) < ttl_seconds:
+            return
+        try:
+            resp = await self._http.get(f"{self.config.ollama.base_url}/api/tags")
+            resp.raise_for_status()
+            sizes: dict[str, float] = {}
+            for m in resp.json().get("models", []):
+                name = m.get("name")
+                size = m.get("size", 0) or 0
+                if name and size > 0:
+                    sizes[str(name)] = size / (1024**3)
+            if sizes:
+                self._disk_size_gb = sizes
+                self._disk_sizes_fetched_at = now
+        except Exception as exc:  # noqa: BLE001 — advisory only, never fatal
+            logger.debug("Disk-size refresh failed (estimates degrade): %s", exc)
+
+    def _disk_size_lookup(self, model_name: str) -> float | None:
+        """On-disk GB for a model, tolerating ':latest' normalisation."""
+        found = self._disk_size_gb.get(model_name)
+        if found is not None:
+            return found
+        norm = model_name.removesuffix(":latest")
+        for key, size in self._disk_size_gb.items():
+            if key.removesuffix(":latest") == norm:
+                return size
+        return None
+
+    def report_drift(self, name: str, measured_gb: float, booked_gb: float) -> None:
+        """Warn once when a resident model's real size contradicts the ledger.
+
+        The direction matters and is stated explicitly: booking less than the
+        model actually occupies is the failure mode that lets an over-large
+        load through, whereas booking more merely wastes budget.
+        """
+        if name in self._drift_reported or measured_gb <= 0 or booked_gb <= 0:
+            return
+        delta = measured_gb - booked_gb
+        pct = abs(delta) / booked_gb * 100
+        gpu = self.config.gpu
+        if pct < gpu.vram_drift_warn_pct or abs(delta) < gpu.vram_drift_warn_min_gb:
+            return
+        self._drift_reported.add(name)
+        declared = registry_lookup(self.config.models, name) is not None
+        logger.warning(
+            "VRAM estimate drift for '%s': ledger booked %.1fGB, measured "
+            "%.1fGB (%s by %.1fGB, %.0f%%). %s",
+            name, booked_gb, measured_gb,
+            "UNDER-booked" if delta > 0 else "over-booked",
+            abs(delta), pct,
+            f"Update models['{name}'].vram_gb in your config."
+            if declared
+            else f"Model is undeclared — add models['{name}'] with vram_gb: {measured_gb:.1f}.",
+        )
 
     @staticmethod
     def _is_pinned(expires_at: Any, now_dt: datetime, horizon_seconds: float) -> bool:
@@ -372,6 +445,13 @@ class VRAMTracker:
                     vram_gb = size_bytes / (1024**3)
                 if self._is_pinned(expires_at, now_dt, horizon):
                     pinned.add(name)
+                # A — this is the only place real VRAM is observed. Compare it
+                # against what the ledger would have booked, so a wrong or
+                # missing registry entry surfaces instead of silently skewing
+                # admission for the lifetime of the process.
+                if size_vram > 0:
+                    booked = known.vram_gb if known else self._estimate_vram(name)
+                    self.report_drift(name, size_vram / (1024**3), booked)
                 models.append(LoadedModel(
                     name=name,
                     size_bytes=size_bytes,
@@ -480,6 +560,16 @@ class VRAMTracker:
                 and info.always_allowed
             )
         )
+        # B — only fetch /api/tags when we are actually about to guess, and only
+        # when this model's size is not already cached. Declared models (the
+        # common path) never reach here, so admission latency and the residency
+        # poll are both untouched. Never raises.
+        if (
+            known is None
+            and self.config.gpu.estimate_from_disk_size
+            and self._disk_size_lookup(model_name) is None
+        ):
+            await self.refresh_disk_sizes()
         model_vram = known.vram_gb if known else self._estimate_vram(model_name)
         proposed_total = loaded_vram + model_vram
 
@@ -615,16 +705,42 @@ class VRAMTracker:
             logger.debug("VRAM journal write failed: %s", e)
 
     def _estimate_vram(self, model_name: str) -> float:
-        """Estimate VRAM for unknown models.
+        """Estimate VRAM for models absent from the registry.
 
-        Falls back to gpu.default_vram_estimate_gb from config (default 10 GB).
+        Resolution order:
+
+        1. fuzzy match against a declared model,
+        2. the model's on-disk size from ``/api/tags`` scaled by
+           ``disk_size_vram_factor`` (B),
+        3. the flat ``gpu.default_vram_estimate_gb``.
+
+        Step 2 exists because a single constant is wrong in the dangerous
+        direction for large models: a 30b-class model booked at the 10 GB
+        default under-books by 7-9 GB, so the ledger can admit a load that
+        cannot fit and only the nvidia-smi hardware gate stands in the way.
         """
         # Try fuzzy matching against known models
         for known_name, info in self.config.models.items():
             if known_name in model_name or model_name in known_name:
                 return info.vram_gb
-        default = self.config.gpu.default_vram_estimate_gb
-        logger.warning("Unknown model '%s' — estimating %.1f GB VRAM", model_name, default)
+
+        gpu = self.config.gpu
+        if gpu.estimate_from_disk_size:
+            disk_gb = self._disk_size_lookup(model_name)
+            if disk_gb is not None:
+                estimate = disk_gb * gpu.disk_size_vram_factor
+                logger.warning(
+                    "Unknown model '%s' — estimating %.1f GB VRAM from %.1f GB "
+                    "on disk (x%.2f). Declare it in models[] for an exact value.",
+                    model_name, estimate, disk_gb, gpu.disk_size_vram_factor,
+                )
+                return estimate
+
+        default = gpu.default_vram_estimate_gb
+        logger.warning(
+            "Unknown model '%s' — no disk size available, estimating %.1f GB VRAM",
+            model_name, default,
+        )
         return default
 
     async def close(self) -> None:

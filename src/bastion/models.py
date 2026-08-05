@@ -68,6 +68,22 @@ class GPUConfig(BaseModel):
     max_temperature_c: int = 83
     max_power_watts: float = 300.0  # Conservative default; auto-detect overrides
     default_vram_estimate_gb: float = 10.0  # VRAM estimate for unknown models
+    # An undeclared model previously booked default_vram_estimate_gb whatever
+    # its real size — the same 10 GB for a 2 GB model and an 80 GB one. Ollama
+    # already reports each model's on-disk size via /api/tags, which tracks
+    # resident size far better than a constant, so it is preferred when
+    # available. The factor covers KV cache and runtime allocation on top of
+    # the weights; measured ratios on a 32 GB card ran 1.05-1.38.
+    # Set estimate_from_disk_size=false to restore the flat constant.
+    estimate_from_disk_size: bool = True
+    disk_size_vram_factor: float = 1.25
+    # A — drift reporting. When a model becomes resident, its measured
+    # size_vram is compared against what the ledger booked. Divergence beyond
+    # BOTH thresholds is reported once per model: it means the registry entry
+    # (or the estimate behind it) is wrong, which under-books VRAM in the
+    # dangerous direction or wastes budget in the harmless one.
+    vram_drift_warn_pct: float = 25.0
+    vram_drift_warn_min_gb: float = 1.0
     nvidia_smi_timeout_seconds: int = 5  # nvidia-smi subprocess timeout
     # F5 — physical-VRAM hardware gate (best-effort cross-check, NOT the crash boundary).
     # nvidia-smi free-VRAM safety margin; raise to 3-4 for multi-monitor GPUs.
