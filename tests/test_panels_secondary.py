@@ -106,7 +106,7 @@ async def test_trace_panel_source_column() -> None:
     recent = [
         {"timestamp": 1.0, "model": "m", "tier": "agent",
          "queue_wait_s": 0.0, "duration_s": 1.0, "status_code": 200,
-         "source": "cortex-digest"},
+         "source": "batch-digest"},
         {"timestamp": 2.0, "model": "m", "tier": "agent",
          "queue_wait_s": 0.0, "duration_s": 1.0, "status_code": 200,
          "source": "ollama"},
@@ -118,7 +118,7 @@ async def test_trace_panel_source_column() -> None:
         panel = app.query_one(TracePanel)
         table = panel.render_data(recent)
         cells = [str(c) for c in table.columns[2].cells]
-        assert cells == ["cortex-di…", "ollama", "-"]
+        assert cells == ["batch-dig…", "ollama", "-"]
 
 
 async def test_trace_panel_truncates_to_twenty() -> None:

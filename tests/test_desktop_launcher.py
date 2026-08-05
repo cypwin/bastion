@@ -81,7 +81,7 @@ def test_autodetects_env_not_named_bastion(tmp_path: Path) -> None:
     """
     home = tmp_path / "home"
     home.mkdir()
-    py = _make_fake_env(home, "phenotype", deps_ok=True)
+    py = _make_fake_env(home, "myenv", deps_ok=True)
 
     result = _run_launch(home, tmp_path)
 
@@ -127,7 +127,7 @@ def test_explicit_env_that_cannot_activate_dies(tmp_path: Path) -> None:
     home.mkdir()
     # A capable env exists, but the explicit request must take precedence and
     # fail loudly rather than silently falling through to auto-detect.
-    _make_fake_env(home, "phenotype", deps_ok=True)
+    _make_fake_env(home, "myenv", deps_ok=True)
 
     result = _run_launch(home, tmp_path, BASTION_CONDA_ENV="does_not_exist")
 
@@ -139,7 +139,7 @@ def test_selftest_exits_before_starting_services(tmp_path: Path) -> None:
     """Selftest must short-circuit before any GPU/Ollama/broker output."""
     home = tmp_path / "home"
     home.mkdir()
-    _make_fake_env(home, "phenotype", deps_ok=True)
+    _make_fake_env(home, "myenv", deps_ok=True)
 
     result = _run_launch(home, tmp_path)
 
@@ -189,7 +189,7 @@ def _run_install(
 
 def test_install_writes_app_and_autostart(tmp_path: Path) -> None:
     result, app_entry, autostart_entry = _run_install(
-        tmp_path, "install", conda_env="phenotype"
+        tmp_path, "install", conda_env="myenv"
     )
     assert result.returncode == 0, result.stderr
     assert app_entry.is_file()
@@ -197,11 +197,11 @@ def test_install_writes_app_and_autostart(tmp_path: Path) -> None:
 
 
 def test_install_bakes_active_conda_env_into_exec(tmp_path: Path) -> None:
-    _, app_entry, _ = _run_install(tmp_path, "install", conda_env="phenotype")
+    _, app_entry, _ = _run_install(tmp_path, "install", conda_env="myenv")
     exec_line = next(
         ln for ln in app_entry.read_text().splitlines() if ln.startswith("Exec=")
     )
-    assert "env BASTION_CONDA_ENV=phenotype" in exec_line
+    assert "env BASTION_CONDA_ENV=myenv" in exec_line
     assert "launch_dashboard.sh" in exec_line
 
 
@@ -217,7 +217,7 @@ def test_install_omits_env_prefix_for_base(tmp_path: Path) -> None:
 
 def test_no_autostart_flag_skips_autostart(tmp_path: Path) -> None:
     result, app_entry, autostart_entry = _run_install(
-        tmp_path, "--no-autostart", conda_env="phenotype"
+        tmp_path, "--no-autostart", conda_env="myenv"
     )
     assert result.returncode == 0, result.stderr
     assert app_entry.is_file()
@@ -225,7 +225,7 @@ def test_no_autostart_flag_skips_autostart(tmp_path: Path) -> None:
 
 
 def test_uninstall_removes_entries(tmp_path: Path) -> None:
-    _run_install(tmp_path, "install", conda_env="phenotype")
+    _run_install(tmp_path, "install", conda_env="myenv")
     result, app_entry, autostart_entry = _run_install(
         tmp_path, "uninstall", conda_env=None
     )
@@ -235,7 +235,7 @@ def test_uninstall_removes_entries(tmp_path: Path) -> None:
 
 
 def test_generated_entry_is_valid_desktop_file(tmp_path: Path) -> None:
-    _, app_entry, _ = _run_install(tmp_path, "install", conda_env="phenotype")
+    _, app_entry, _ = _run_install(tmp_path, "install", conda_env="myenv")
     text = app_entry.read_text()
     assert text.startswith("[Desktop Entry]")
     assert "Type=Application" in text
