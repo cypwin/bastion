@@ -5,9 +5,31 @@ This directory holds the recording recipe so it renders the same way every time.
 
 ## What ships
 
+- `capture_screenshots.py` — drives the dashboard against a **live** broker via
+  Textual's test pilot and writes SVG (plus PNG) stills to `docs/demo/`.
+  No extra system tooling required.
 - `dashboard.tape` — a [VHS](https://github.com/charmbracelet/vhs) tape that
   drives the dashboard against a **live** broker and renders
-  `docs/demo/dashboard.gif`.
+  `docs/demo/dashboard.gif`. Motion, at the cost of a Go toolchain install.
+
+Stills are the low-friction path; the tape is still the better artifact for
+showing a model swap actually happening.
+
+## Stills (no install needed)
+
+```bash
+python scripts/demo/capture_screenshots.py --outdir docs/demo
+```
+
+Run it **on the broker host** — a sandboxed session cannot reach the proxy
+socket. The script refuses to run when no broker answers, by design: a capture
+taken without one would be exactly the staged image this project declines to
+ship. Flags: `--layouts compact,standard,full`, `--settle` (seconds to let
+panels populate), `--width/--height`, `--no-png`.
+
+Embed with **absolute** raw.githubusercontent URLs, not relative paths —
+PyPI renders the README detached from the repo, so relative image links break
+there.
 
 ## Prerequisites
 
@@ -36,6 +58,39 @@ Then:
 - Sanity-check accessibility: meaningful first frame, no audio-only content,
   and a static fallback if the loop is long.
 
+## Showing it under load (do this before capturing)
+
+An idle dashboard — empty queue, `0.0 swaps/min`, no models loaded — hides
+everything BASTION does. `generate_load.py` drives real traffic so a capture
+shows real queue depth, real p50/p95, and real tier mixing. Run it in one
+terminal, capture from another.
+
+```bash
+# Safe: one model, deep queue, mixed priority tiers, no swaps at all.
+python scripts/demo/generate_load.py --duration 90 --concurrency 16
+
+# Higher risk, opt-in: forces real model swaps + cooldown + ledger churn.
+python scripts/demo/generate_load.py --swap-burst \
+    --models qwen3.6:27b,qwen3-coder:30b --swaps 6
+```
+
+Requests carry `X-Broker-Priority` and `X-Agent-Id`, so the Request Trace panel
+shows varied tiers and plausible sources rather than one repeated label.
+
+**On swap-burst:** swaps only happen when the two models' combined size exceeds
+the VRAM budget — pick two that each fit alone but not together, or nothing
+swaps. It is gated behind a confirmation prompt because sustained
+high-velocity swapping is the class of event that has hard-locked this box
+before; the 0.5.0 swap brake is the mitigation, but it is newly shipped. Keep
+`--swaps` modest.
+
+The strongest frame is arguably the brake *engaging*: heavy contention, swaps
+throttled, circuit breaker still `closed`/`healthy`. That shows the system
+doing its job under stress, which is the whole pitch — better than throughput.
+
+**Do not use `bastion --stress-test` for demos.** It is a calibrator: it ramps
+to hardware limits and overwrites `~/.config/bastion/gpu-profile.yaml`.
+
 ## Offline-proof beat (optional but strong)
 
 BASTION only touches `localhost`. A short second clip recorded with the NIC
@@ -45,6 +100,10 @@ authenticity rather than a scripted tape.
 
 ## Status
 
-**Blocked on:** VHS install + a human eyeballing that the captured run reads as
-a good demo (timing, which panels are on screen). The tape is a starting point —
-tune the `Sleep` values to your machine's model-load latency.
+**Stills:** unblocked — `capture_screenshots.py` needs only a live broker.
+Still requires a human to eyeball the result: panels must show real data, and
+no host-identifying text (paths, hostnames, env names) should be visible.
+
+**Motion clip:** blocked on VHS install + the same human check (timing, which
+panels are on screen). The tape is a starting point — tune the `Sleep` values
+to your machine's model-load latency.
