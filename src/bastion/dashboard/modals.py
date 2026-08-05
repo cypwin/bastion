@@ -227,37 +227,70 @@ class HelpModal(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         from bastion.dashboard.helpers import HISTORY_LEN, SPARKLINE_WIDTH
         with Vertical(id="help-dialog"):
-            yield Label("BASTION Dashboard v2 -- Keyboard Shortcuts", id="help-title")
-            yield Label("")
-            yield Label(" MONITORING")
-            yield Label("  [h]  Show this help overlay")
-            yield Label("  [r]  Force refresh all panels")
-            yield Label("  [q]  Quit the dashboard")
-            yield Label("")
-            yield Label(" LAYOUT")
-            yield Label("  [1]  Compact layout (1-column: GPU focused)")
-            yield Label("  [2]  Standard layout (2-column: GPU + system)")
-            yield Label("  [3]  Full layout (3-column: all panels)")
-            yield Label("  [t]  Toggle secondary panels (trace/A2A/leases/audit)")
-            yield Label("")
-            yield Label(" SPARKLINES")
-            yield Label(f"  [+]  Wider sparklines (+5 chars, now {SPARKLINE_WIDTH})")
-            yield Label(f"  [-]  Narrower sparklines (-5 chars, now {SPARKLINE_WIDTH})")
-            yield Label(f"  []]  Longer history (+30 samples, now {HISTORY_LEN})")
-            yield Label(f"  [[]  Shorter history (-30 samples, now {HISTORY_LEN})")
-            yield Label("")
-            yield Label(" GPU / MODELS")
-            yield Label("  [f]  GPU fan control (30/50/70/90/100%/auto)")
-            yield Label("  [g]  Kill a GPU process")
-            yield Label("  [p]  Preload a model into VRAM")
-            yield Label("  [u]  Unload a model from VRAM")
-            yield Label("")
-            yield Label(" BROKER")
-            yield Label("  [d]  Toggle drain mode (pause/resume scheduling)")
-            yield Label("  [s]  Restart broker (control endpoint)")
-            yield Label("")
-            yield Label("  Data refreshes automatically at the configured interval.")
-            yield Label("  Connection indicator shows STALE when broker unreachable.")
+            # markup=False throughout: every key is written as "[x]", which Rich
+            # would parse as a style tag. "[r]", "[u]", "[s]" and "[d]" are real
+            # styles (reverse/underline/strike/dim), so they were consumed —
+            # the key vanished and the rest of the line took the styling. Keys
+            # that are not style names ("[h]", "[q]", "[f]", "[g]", "[p]",
+            # "[t]") were dropped outright. Only digits survived.
+            yield Label(
+                "BASTION Dashboard v2 -- Keyboard Shortcuts",
+                id="help-title",
+                markup=False,
+            )
+            yield Label("", markup=False)
+            yield Label(" MONITORING", markup=False)
+            yield Label("  [h]  Show this help overlay", markup=False)
+            yield Label("  [r]  Force refresh all panels", markup=False)
+            yield Label("  [q]  Quit the dashboard", markup=False)
+            yield Label("", markup=False)
+            yield Label(" LAYOUT", markup=False)
+            yield Label("  [1]  Compact layout (1-column: GPU focused)", markup=False)
+            yield Label("  [2]  Standard layout (2-column: GPU + system)", markup=False)
+            yield Label("  [3]  Full layout (3-column: all panels)", markup=False)
+            yield Label(
+                "  [t]  Toggle secondary panels (trace/A2A/leases/audit)",
+                markup=False,
+            )
+            yield Label("", markup=False)
+            yield Label(" SPARKLINES", markup=False)
+            yield Label(
+                f"  [+]  Wider sparklines (+5 chars, now {SPARKLINE_WIDTH})",
+                markup=False,
+            )
+            yield Label(
+                f"  [-]  Narrower sparklines (-5 chars, now {SPARKLINE_WIDTH})",
+                markup=False,
+            )
+            yield Label(
+                f"  []]  Longer history (+30 samples, now {HISTORY_LEN})",
+                markup=False,
+            )
+            yield Label(
+                f"  [[]  Shorter history (-30 samples, now {HISTORY_LEN})",
+                markup=False,
+            )
+            yield Label("", markup=False)
+            yield Label(" GPU / MODELS", markup=False)
+            yield Label("  [f]  GPU fan control (30/50/70/90/100%/auto)", markup=False)
+            yield Label("  [g]  Kill a GPU process", markup=False)
+            yield Label("  [p]  Preload a model into VRAM", markup=False)
+            yield Label("  [u]  Unload a model from VRAM", markup=False)
+            yield Label("", markup=False)
+            yield Label(" BROKER", markup=False)
+            yield Label(
+                "  [d]  Toggle drain mode (pause/resume scheduling)", markup=False
+            )
+            yield Label("  [s]  Restart broker (control endpoint)", markup=False)
+            yield Label("", markup=False)
+            yield Label(
+                "  Data refreshes automatically at the configured interval.",
+                markup=False,
+            )
+            yield Label(
+                "  Connection indicator shows STALE when broker unreachable.",
+                markup=False,
+            )
             yield Label("")
             with Horizontal(id="confirm-buttons"):
                 yield Button("Close", variant="primary", id="close-help")
