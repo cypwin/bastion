@@ -613,16 +613,21 @@ class BastionDashboard(App):
         # VRAM alerts
         if vram_used is not None and vram_budget and vram_budget > 0:
             pct = vram_used / vram_budget * 100
+            # Name the denominator. This is measured (all GPU processes) against
+            # the configured budget, whereas the VRAM Ledger panel shows the
+            # ledger against the hardware total — the two percentages differ and
+            # an unlabelled one looks like a bug.
+            scope = f"of {vram_budget / 1024:.1f}GB budget"
             if pct >= AlertPanel.VRAM_CRIT_PCT:
                 alerts.append({
                     "severity": AlertPanel.SEVERITY_CRITICAL,
-                    "message": f"VRAM critical: {pct:.0f}%",
+                    "message": f"VRAM critical: {pct:.0f}% {scope}",
                     "time": now,
                 })
             elif pct >= AlertPanel.VRAM_WARN_PCT:
                 alerts.append({
                     "severity": AlertPanel.SEVERITY_WARN,
-                    "message": f"VRAM high: {pct:.0f}%",
+                    "message": f"VRAM high: {pct:.0f}% {scope}",
                     "time": now,
                 })
 

@@ -162,13 +162,19 @@ class VRAMLedgerPanel(BastionPanel):
             measured_used_mb = self._measured_used_mb_from_app()
         if measured_used_mb is not None:
             measured_bytes = int(measured_used_mb * 1024 * 1024)
-            table.add_row("Measured", Text(format_bytes_gb(measured_bytes), style="cyan"))
+            table.add_row(
+                "Measured",
+                Text(f"{format_bytes_gb(measured_bytes)} (all GPU procs)", style="cyan"),
+            )
             tracked = (allocated or 0) + (reserved or 0)
             delta = measured_bytes - tracked
             sign = "+" if delta >= 0 else "-"
             table.add_row(
                 "Δ overhead",
-                Text(f"{sign}{format_bytes_gb(int(abs(delta)))}", style="yellow"),
+                Text(
+                    f"{sign}{format_bytes_gb(int(abs(delta)))} (unledgered)",
+                    style="yellow",
+                ),
             )
 
         # Show utilization bar (safety margin shown separately, not counted here)
@@ -182,7 +188,10 @@ class VRAMLedgerPanel(BastionPanel):
             bar = Text()
             bar.append("\u2588" * filled, style=color)
             bar.append("\u2591" * empty, style="dim")
-            bar.append(f" {pct:.0f}%", style=color)
+            # Name the denominator: this row is ledger-vs-hardware-total, while
+            # the alert panel reports measured-vs-budget. Both are correct and
+            # they do not agree, so an unlabelled "%" reads as a contradiction.
+            bar.append(f" {pct:.0f}% of {format_bytes_gb(total)}", style=color)
             table.add_row("Usage", bar)
 
         # Show individual reservations
