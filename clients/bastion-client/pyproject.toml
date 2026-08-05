@@ -13,16 +13,43 @@ requires-python = ">=3.11"
 authors = [
     { name = "Cyprian Winogradow" },
 ]
+keywords = ["ollama", "llm", "gpu", "broker", "inference", "vram"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
 dependencies = [
     "httpx>=0.27",
     "pydantic>=2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/cypwin/bastion"
+Repository = "https://github.com/cypwin/bastion"
+Documentation = "https://github.com/cypwin/bastion/tree/main/clients/bastion-client"
+Changelog = "https://github.com/cypwin/bastion/blob/main/clients/bastion-client/CHANGELOG.md"
+"Bug Tracker" = "https://github.com/cypwin/bastion/issues"
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
 ]
+
+[tool.hatch.build.targets.wheel]
+# Explicit rather than auto-detected so the PEP 561 py.typed marker is
+# guaranteed into the wheel — without it downstream type checkers ignore
+# this package's annotations entirely.
+packages = ["bastion_client"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
