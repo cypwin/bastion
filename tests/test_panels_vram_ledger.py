@@ -67,6 +67,41 @@ async def test_measured_and_delta_rows_present() -> None:
 
 
 @pytest.mark.asyncio
+async def test_positive_delta_is_labelled_unledgered() -> None:
+    """More resident than booked: compositor, CUDA context, KV-cache growth."""
+    panel = VRAMLedgerPanel()
+    app = _Harness(panel)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        # measured 18 GB vs tracked 12 GB
+        tbl = app.panel.render_data(_ledger(), measured_used_mb=18 * 1024)
+        text = _all_text(tbl)
+        assert "+6.0GB" in text
+        assert "unledgered" in text
+        assert "over-booked" not in text
+
+
+@pytest.mark.asyncio
+async def test_negative_delta_is_labelled_over_booked() -> None:
+    """Fewer bytes resident than booked — the ledger over-estimated.
+
+    'unledgered' is the wrong word in this direction: nothing is unaccounted
+    for, the reservations were simply too large (typically an undeclared model
+    taking gpu.default_vram_estimate_gb).
+    """
+    panel = VRAMLedgerPanel()
+    app = _Harness(panel)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        # measured 8 GB vs tracked 12 GB -> Δ = -4.0 GB
+        tbl = app.panel.render_data(_ledger(), measured_used_mb=8 * 1024)
+        text = _all_text(tbl)
+        assert "-4.0GB" in text
+        assert "over-booked" in text
+        assert "unledgered" not in text
+
+
+@pytest.mark.asyncio
 async def test_rows_absent_without_measured() -> None:
     panel = VRAMLedgerPanel()
     app = _Harness(panel)  # no vram_history on this app

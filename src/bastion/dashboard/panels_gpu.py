@@ -168,12 +168,21 @@ class VRAMLedgerPanel(BastionPanel):
             )
             tracked = (allocated or 0) + (reserved or 0)
             delta = measured_bytes - tracked
-            sign = "+" if delta >= 0 else "-"
+            # The sign flips the meaning, so the caption has to flip with it.
+            # Positive: VRAM physically resident that the ledger never booked
+            # (compositor, CUDA context, KV-cache growth after admission).
+            # Negative: the ledger booked MORE than is physically resident —
+            # over-estimated reservations, usually a model that is not declared
+            # in config and took gpu.default_vram_estimate_gb instead.
+            if delta >= 0:
+                sign, caption, style = "+", "unledgered", "yellow"
+            else:
+                sign, caption, style = "-", "over-booked", "magenta"
             table.add_row(
                 "Δ overhead",
                 Text(
-                    f"{sign}{format_bytes_gb(int(abs(delta)))} (unledgered)",
-                    style="yellow",
+                    f"{sign}{format_bytes_gb(int(abs(delta)))} ({caption})",
+                    style=style,
                 ),
             )
 
