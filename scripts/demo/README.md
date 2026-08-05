@@ -66,8 +66,14 @@ shows real queue depth, real p50/p95, and real tier mixing. Run it in one
 terminal, capture from another.
 
 ```bash
-# Safe: one model, deep queue, mixed priority tiers, no swaps at all.
+# Default: auto-picks several models that fit the budget TOGETHER and pins a
+# worker group to each — the dashboard then shows multiple models co-resident,
+# each with its own affinity sub-queue. No swaps.
 python scripts/demo/generate_load.py --duration 90 --concurrency 16
+
+# Explicit set, or a single model for a pure head-of-line queue.
+python scripts/demo/generate_load.py --models granite4.1:3b,llama3.1:8b,qwen3.5:9b
+python scripts/demo/generate_load.py --model qwen3:14b
 
 # Higher risk, opt-in: forces real model swaps + cooldown + ledger churn.
 python scripts/demo/generate_load.py --swap-burst \
@@ -76,6 +82,13 @@ python scripts/demo/generate_load.py --swap-burst \
 
 Requests carry `X-Broker-Priority` and `X-Agent-Id`, so the Request Trace panel
 shows varied tiers and plausible sources rather than one repeated label.
+
+Co-residency is usually the better story: *several agents sharing one GPU* is
+the pitch, whereas a single model under load mostly demonstrates head-of-line
+queueing (expect `Stall: all_models_inflight` — accurate, but it reads as a
+problem state to a stranger). The script reads `max_vram_gb` from the broker
+and warns when the chosen set cannot fit together. `--resident N` controls how
+many to auto-pick (default 3).
 
 **On swap-burst:** swaps only happen when the two models' combined size exceeds
 the VRAM budget — pick two that each fit alone but not together, or nothing
