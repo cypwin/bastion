@@ -527,7 +527,10 @@ class LoadedModel(BaseModel):
     size_bytes: int = 0  # disk size from /api/ps (NOT runtime VRAM — see size_vram)
     vram_gb: float = 0.0
     details: dict[str, Any] = Field(default_factory=dict)
-    # F4 fields parsed from /api/ps (both currently dropped by get_loaded_models):
+    # F4 fields parsed from /api/ps — both are populated and acted on:
+    # ``expires_at`` feeds the pinned set (VRAMTracker._is_pinned, read by the
+    # scheduler), and ``size_vram`` is preferred over ``size_bytes`` when
+    # deriving ``vram_gb``.
     expires_at: str | None = None  # RFC3339 keep_alive expiry; far-future ⇒ keep_alive=-1 pin
     size_vram: int = 0  # actual GPU-resident bytes Ollama measured; preferred over disk size_bytes
 

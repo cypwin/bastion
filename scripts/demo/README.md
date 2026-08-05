@@ -104,6 +104,46 @@ doing its job under stress, which is the whole pitch — better than throughput.
 **Do not use `bastion --stress-test` for demos.** It is a calibrator: it ramps
 to hardware limits and overwrites `~/.config/bastion/gpu-profile.yaml`.
 
+## Explaining the VRAM Ledger panel
+
+Under load the ledger shows a large `Δ overhead` — on a 32 GB card this can be
+15 GB or more. It is the first thing a sceptical reader will point at, so it is
+worth captioning rather than cropping out. The two numbers come from different
+places on purpose:
+
+| Row | Source | Meaning |
+| --- | --- | --- |
+| `Allocated` | `VRAMManager._allocated` (`src/bastion/vram.py`) | VRAM BASTION **admitted**. Incremented on confirmed load, decremented on release. A point-in-time admission figure — it does not grow afterwards. |
+| `Measured` | nvidia-smi `vram_used_mb` (`dashboard/panels_gpu.py`) | The **whole card, every process**. Live. |
+| `Δ overhead` | `Measured − (Allocated + Reserved)` | Everything physically resident that BASTION did not admit. |
+
+A reservation's size resolves as: Ollama's actual `size_vram` from `/api/ps`
+when the model is already resident → the declared `config.models[<name>].vram_gb`
+→ `gpu.default_vram_estimate_gb` (10 GB) for anything unknown.
+
+What lives in the gap: the desktop compositor and framebuffer, the CUDA context
+and Ollama's runtime, any model Ollama loaded that BASTION did not admit, and —
+dominant under concurrency — **KV-cache and parallel-slot buffers that expand
+after a model is admitted**. Expect Δ to grow with `--concurrency`.
+
+Suggested caption:
+
+> `Allocated` is BASTION's ledger — VRAM it admitted and committed. `Measured`
+> is nvidia-smi: the whole card, every process. `Δ overhead` is the difference:
+> compositor, CUDA context, and KV-cache buffers that grow after a model is
+> admitted. BASTION gates on the ledger and keeps a safety margin sized to
+> absorb that gap, rather than assuming the two agree.
+
+This is a design property, not a leak: the safety margin
+(`max(safety_margin_pct, hardware_margin_gb)`) exists to absorb exactly this,
+and `VRAMTracker._hardware_miss` treats a reading claiming *less* free than the
+ledger believes as a sensor miss rather than as truth.
+
+**Tip:** `gpu.non_ollama_reserve_gb` defaults to `0.0`, so out of the box the
+budget does not subtract compositor/framebuffer VRAM. Setting it to 1–2 GB on a
+desktop machine tightens the accounting and visibly shrinks Δ before you
+capture.
+
 ## Offline-proof beat (optional but strong)
 
 BASTION only touches `localhost`. A short second clip recorded with the NIC
