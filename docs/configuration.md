@@ -68,8 +68,24 @@ GPU safety thresholds. Set `total_vram_gb` to `0` to auto-detect from nvidia-smi
 | `max_power_watts` | float | `300.0` | Max power threshold. Auto-detect overrides. |
 | `default_vram_estimate_gb` | float | `10.0` | VRAM estimate for models not in config |
 | `nvidia_smi_timeout_seconds` | int | `5` | nvidia-smi subprocess timeout |
+| `non_ollama_reserve_gb` | float | `0.0` | VRAM held by non-Ollama GPU processes |
+| `vram_drift_warn_pct` | float | `15.0` | Report a model whose measured size diverges from `vram_gb` by this much |
+| `vram_drift_warn_min_gb` | float | `1.0` | ...and by at least this many GB (both thresholds must trip) |
 
 Computed: `max_vram_gb = total_vram_gb - headroom_gb`
+
+**`non_ollama_reserve_gb`** covers VRAM that Ollama's `/api/ps` cannot see: the
+desktop compositor, and any other CUDA workload sharing the card (local speech,
+vision, or training jobs). Without a reserve the budget counts those bytes as
+free. The dashboard's VRAM Ledger panel reports the live figure on its
+`Δ outside` row — size the reserve from that.
+
+**Declared vs measured.** `models[].vram_gb` is an *admission-time estimate*: it
+is all the broker has before a model is resident. Once Ollama reports the real
+`size_vram`, the ledger trues the booking up to the measured value, and the
+dashboard's **Declared** column shows both figures side by side. A persistent
+gap means the config entry is stale — correct it, because every admission
+decision taken before the model loads still uses the declared number.
 
 ### scheduler
 
@@ -142,7 +158,13 @@ models:
 | `vram_gb` | float | required | Expected VRAM usage |
 | `default_num_ctx` | int | `4096` | Default context window |
 | `tags` | list[str] | `[]` | Arbitrary tags |
-| `always_allowed` | bool | `false` | Skip VRAM budget check |
+| `always_allowed` | bool | `false` | Never refuse to load this model, and never evict it |
+
+`always_allowed` governs **admission**, not accounting. The model is never
+refused and never evicted, but it is still counted in the VRAM ledger while
+resident — it occupies those bytes whatever its flag says, and a ledger that
+omitted them would under-count real residency and admit loads that do not fit.
+Expect a permanently smaller budget for everything else in exchange.
 
 Use `bastion --detect-models` to auto-generate this section.
 

@@ -7,14 +7,127 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-07-04
+### Added
+
+- **Declared-vs-measured VRAM is a figure on the dashboard**, not just a log
+  line. `LoadedModel` now carries `declared_vram_gb` (the `models[].vram_gb`
+  from config, `null` when undeclared), and the **Models Loaded** panel gains a
+  `Declared` column showing the config figure with the signed gap against what
+  Ollama actually measured. Under-declared is coloured louder than
+  over-declared: it is the direction that lets admission approve a load the card
+  cannot hold.
+- **The ledger trues bookings up to measured size.** The swap path books the
+  declared size because nothing better exists before a model is resident; once
+  `/api/ps` reports the real `size_vram`, `reconcile()` rewrites the booking to
+  match (audited as `vram_trueup`, ignored below a 64 MB noise floor). A stale
+  registry entry no longer distorts the budget for the whole residency.
+- `gpu.non_ollama_reserve_gb`, `gpu.vram_drift_warn_pct` and
+  `gpu.vram_drift_warn_min_gb` are documented in `docs/configuration.md`.
+
+### Changed
+
+- **`always_allowed` now governs admission only, not accounting.** Such models
+  are still never refused and never evicted, but they are counted in the VRAM
+  ledger while resident — `reconcile()` imports them, and `can_load_model()`
+  includes them in the loaded total. Excluding them made the flag mean "this
+  model occupies no VRAM", which under-counted real residency in the
+  over-commit direction. Expect a permanently smaller budget for other models
+  in exchange for an honest one.
+- `gpu.vram_drift_warn_pct` default lowered 25% → 15%. A registry entry
+  over-declaring by 1.7 GB on a 7.5 GB model drifts 22.7% and sat silently under
+  the old threshold.
+
+### Fixed
+
+- **The VRAM Ledger panel no longer lets opposite-sign errors cancel.** The
+  single `Δ overhead` row (measured − booked) is replaced by `Ollama`,
+  `Δ booking` (booked vs Ollama) and `Δ outside` (hardware vs Ollama). A ledger
+  over-booking by 1.7 GB against 1.5 GB of VRAM held outside Ollama netted to
+  −0.2 GB, which read as a rounding artifact rather than two unrelated errors.
+  The net figure is retained as a fallback when residency is unknown.
+- **The watchdog's `Checked` row rendered in UTC** while every other clock on
+  the dashboard rendered local time, making a healthy watchdog look a full
+  timezone offset stale next to the request trace.
+- `release()` of a committed reservation now frees what the model is actually
+  booked at rather than what was originally reserved, so a booking trued down
+  since commit cannot drift `allocated` below the truth.
+
+## [0.6.0] - 2026-08-06
 
 First stable release. Consolidates the ADR-006 authentication model, the
 swap-velocity circuit breaker, and the DNS-rebinding guard onto a loopback-by-
-default broker. Security posture and the crash-mitigation claim are documented
+default broker, and makes the VRAM ledger accurate for models the config never
+declared. Security posture and the crash-mitigation claim are documented
 honestly (n=1) in the README and `docs/crash-prevention.md`.
 
+> **Supersedes two prepared-but-unpublished versions.** `0.5.0a3` (2026-06-27)
+> and `0.5.0` (2026-07-04) were written up here — and `0.5.0` tagged — but
+> neither was ever uploaded. The last artifact published to PyPI before this
+> release was `0.5.0a2` (2026-06-23). Their changes ship here rather than
+> remaining as dated headings for releases nobody could install.
+
+### Added
+
+#### VRAM estimation from disk size
+
+- **Undeclared models are sized from their on-disk size** instead of falling
+  straight through to a flat constant. `_estimate_vram` now resolves in order:
+  a declared `models[<name>].vram_gb` → the `/api/tags` disk size scaled by
+  `gpu.disk_size_vram_factor` (default 1.25) → the flat
+  `gpu.default_vram_estimate_gb`. A declared entry always wins, so explicit
+  config is never overridden by the heuristic, and
+  `gpu.estimate_from_disk_size: false` restores the previous behaviour. The
+  `/api/tags` refresh happens only when a model is absent from the registry
+  **and** its size is not cached, leaving the admission path and the residency
+  poll untouched.
+- **Estimate drift is reported.** `size_vram` from `/api/ps` was read every
+  poll and discarded; it is now compared against what the ledger booked and
+  reported once per model, gated behind both a percentage floor (25%) and an
+  absolute one (1 GB) so ordinary variance stays quiet. The message names the
+  direction — over-booked and under-booked are not the same failure — and, for
+  an undeclared model, names the config entry that would fix it.
+- Both paths fail open: a failed `/api/tags` fetch degrades to the flat
+  estimate and never affects admission.
+
+#### Swap-velocity circuit breaker (`SwapBrake`)
+
+- **`SwapBrake` core** (`circuitbreaker.py`/scheduler) — a per-swap go/no-go gate combining a **minimum-spacing floor** between loads, a **token bucket** bounding load burst depth, and a **closed/open/half-open state machine** with a single half-open probe. The brake now owns the swap go/no-go decision; the legacy cooldown still enforces and publishes the swap-rate gauge. Addresses the 2026-06-26 swap-storm lockup, where a hard GPU lockup was traced to swap **velocity** (an unbounded burst of back-to-back model loads), not steady-state VRAM over-commit: BASTION previously gated swap *state* (does it fit?) but never swap *rate* (how fast are we loading?).
+- **Pin-aware infeasible latch (F4)** — BASTION **never evicts an externally pinned model** (a caller's `keep_alive=-1` / lease). When a queued model can only be satisfied by evicting a pin, the *candidate* is latched **infeasible**, the proxy returns **503**, and the brake sheds it — instead of fighting the caller's pin with `keep_alive=0` (the exact behaviour that fed the storm). A behavioural evict↔reload oscillation detector provides a version-independent fingerprint of an externally pinned working set.
+- **Single load chokepoint** — both `/broker/preload` routes now funnel through the scheduler-owned **load serializer** with the brake's authoritative `acquire()` + `record_load()` running *inside* it, closing the TOCTOU window where a direct `keep_alive:-1` load could bypass the brake.
+- **`POST /broker/swap-brake`** — auto-expiring admin override to force-open/force-close the brake; brake snapshot (state, tokens, infeasible latch, pinned set) is exposed on **`GET /broker/status`**.
+- **GPU power gauges** — `check_gpu_safe` now publishes power draw + cap; the calibrated GPU profile is mapped onto `swap_brake` with **only-tighten** semantics and a staleness guard, so a measured profile can lower but never raise the safe burst depth.
+- **Config** — `SwapBrakeConfig` + `PinDetectionConfig` nested under `SchedulerConfig`; `GPUConfig` hardware-gate + power knobs; documented in `config/broker.example.yaml`.
+- **Observability** — additive Prometheus gauges/counters for the brake (spacing waits, token level, shed/infeasible counts, swap-rate); `BrokerStatus` brake/pin/hardware fields; `LoadedModel.expires_at` + `size_vram` for pin detection and VRAM-ledger accuracy (the measured-vs-allocated Δ overhead).
+- **Stress calibrator** — `stress.py` emits `safe_burst_depth`; admission throttle hook lets the rate limiter shed brake-rejected hot-retriers rather than CPU busy-loop.
+
+### Changed
+
+- Scheduler swap timing moved to a **monotonic clock**; cold-swap VRAM reservation fails **closed** on a transient `nvidia-smi` miss (blind on the dangerous path = stop), degrading to the velocity brake only after K consecutive misses.
+
 ### Fixed
+- **`:latest`-normalised model names resolve against the registry.** Ollama
+  reports `foo` and `foo:latest` interchangeably; the VRAM estimator matched
+  only the literal string, so a model declared one way and reported the other
+  silently took the default estimate instead of its configured size.
+- **The VRAM ledger's help overlay no longer swallows its own key bindings.**
+  The overlay captured the keys it was documenting, so the one screen that
+  tells you which keys exist was the one screen where they did not work.
+- **A negative measured-vs-booked delta is labelled over-booking, not
+  unledgered bytes.** The sign flips the meaning: bytes resident that the
+  ledger never booked, versus reservations larger than what is physically
+  there. One caption for both directions described the second case wrongly.
+- **Every VRAM percentage names its denominator.** The ledger panel, the GPU
+  panel, and the alert panel each divide by something different; all three are
+  correct and they routinely disagree, so an unqualified `%` read as a
+  contradiction between panels.
+- **The ledger's bar names its numerator too.** It was labelled `Usage` while
+  showing ledger *bookings*, so a model resident but never booked — loaded
+  outside the scheduler, or still awaiting `reconcile()` import — left the bar
+  reading 0% against a visibly busy GPU. It is now `Booked`, and the
+  unledgered remainder is shaded on the bar so the ledger's narrower view
+  cannot be mistaken for an idle card. `Safety` also renders in GB like every
+  other byte row, instead of being the panel's lone MB value.
+- **The demo load generator reads `loaded_models` as objects**, not strings.
 - **Failed dispatches are no longer forwarded to Ollama.** A grant event set
   by the dispatch-error cleanup path carried no marker, so the waiting proxy
   handler treated the failure as a real grant and forwarded anyway (same
@@ -64,31 +177,10 @@ honestly (n=1) in the README and `docs/crash-prevention.md`.
   `docs/configuration.md` — `server.host` default and `server.trusted_hosts`
   documented; `systemd/README.md` — user-service setup is the recommended
   path.
-
-## [0.5.0a3] - 2026-06-27
-
-_Pre-release (alpha). Adds the swap-velocity circuit breaker — the crash-class fix for the 2026-06-26 swap-storm lockup, where a hard GPU lockup was traced to swap **velocity** (an unbounded burst of back-to-back model loads), not steady-state VRAM over-commit. BASTION previously gated swap *state* (does it fit?) but never swap *rate* (how fast are we loading?). Excluded from `pip install bastion-broker` by default (PEP 440 pre-release); stable `0.5.0` still follows after live-host validation. Design: `docs/design/specs/2026-06-26-swap-velocity-circuit-breaker-design.md`._
-
-### Added
-
-#### Swap-velocity circuit breaker (`SwapBrake`)
-
-- **`SwapBrake` core** (`circuitbreaker.py`/scheduler) — a per-swap go/no-go gate combining a **minimum-spacing floor** between loads, a **token bucket** bounding load burst depth, and a **closed/open/half-open state machine** with a single half-open probe. The brake now owns the swap go/no-go decision; the legacy cooldown still enforces and publishes the swap-rate gauge.
-- **Pin-aware infeasible latch (F4)** — BASTION **never evicts an externally pinned model** (a caller's `keep_alive=-1` / lease). When a queued model can only be satisfied by evicting a pin, the *candidate* is latched **infeasible**, the proxy returns **503**, and the brake sheds it — instead of fighting the caller's pin with `keep_alive=0` (the exact behaviour that fed the storm). A behavioural evict↔reload oscillation detector provides a version-independent fingerprint of an externally pinned working set.
-- **Single load chokepoint** — both `/broker/preload` routes now funnel through the scheduler-owned **load serializer** with the brake's authoritative `acquire()` + `record_load()` running *inside* it, closing the TOCTOU window where a direct `keep_alive:-1` load could bypass the brake.
-- **`POST /broker/swap-brake`** — auto-expiring admin override to force-open/force-close the brake; brake snapshot (state, tokens, infeasible latch, pinned set) is exposed on **`GET /broker/status`**.
-- **GPU power gauges** — `check_gpu_safe` now publishes power draw + cap; the calibrated GPU profile is mapped onto `swap_brake` with **only-tighten** semantics and a staleness guard, so a measured profile can lower but never raise the safe burst depth.
-- **Config** — `SwapBrakeConfig` + `PinDetectionConfig` nested under `SchedulerConfig`; `GPUConfig` hardware-gate + power knobs; documented in `config/broker.example.yaml`.
-- **Observability** — additive Prometheus gauges/counters for the brake (spacing waits, token level, shed/infeasible counts, swap-rate); `BrokerStatus` brake/pin/hardware fields; `LoadedModel.expires_at` + `size_vram` for pin detection and VRAM-ledger accuracy (the measured-vs-allocated Δ overhead).
-- **Stress calibrator** — `stress.py` emits `safe_burst_depth`; admission throttle hook lets the rate limiter shed brake-rejected hot-retriers rather than CPU busy-loop.
-
-### Changed
-
-- Scheduler swap timing moved to a **monotonic clock**; cold-swap VRAM reservation fails **closed** on a transient `nvidia-smi` miss (blind on the dangerous path = stop), degrading to the velocity brake only after K consecutive misses.
-
-### Documentation
-
 - `docs/design/specs/2026-06-26-swap-velocity-circuit-breaker-design.md` — full F1–F6 design spec, including the §9 post-implementation review follow-ups (F1–F5 + preload wedge) and §9.2 nice-to-haves (NH1–NH6).
+- A stale `LoadedModel` comment is corrected, and the gap between what the
+  ledger books and what `nvidia-smi` measures is explained where the ledger is
+  defined rather than only where it is rendered.
 - RTX-5090 crash numerics scrubbed from shipped docstrings/comments (consumer-GPU-forensics framing) with a provenance guard test.
 
 ## [0.5.0a2] - 2026-06-23

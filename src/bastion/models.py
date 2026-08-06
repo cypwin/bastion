@@ -82,7 +82,10 @@ class GPUConfig(BaseModel):
     # BOTH thresholds is reported once per model: it means the registry entry
     # (or the estimate behind it) is wrong, which under-books VRAM in the
     # dangerous direction or wastes budget in the harmless one.
-    vram_drift_warn_pct: float = 25.0
+    # 15% rather than 25%: a 7.5 GB entry whose model actually occupies 5.8 GB
+    # drifts 22.7% and sat silently under the old threshold for as long as the
+    # entry was stale, over-booking 1.7 GB of budget with nothing to show for it.
+    vram_drift_warn_pct: float = 15.0
     vram_drift_warn_min_gb: float = 1.0
     nvidia_smi_timeout_seconds: int = 5  # nvidia-smi subprocess timeout
     # F5 — physical-VRAM hardware gate (best-effort cross-check, NOT the crash boundary).
@@ -549,6 +552,11 @@ class LoadedModel(BaseModel):
     # deriving ``vram_gb``.
     expires_at: str | None = None  # RFC3339 keep_alive expiry; far-future ⇒ keep_alive=-1 pin
     size_vram: int = 0  # actual GPU-resident bytes Ollama measured; preferred over disk size_bytes
+    # The size broker.yaml DECLARES for this model (``models[name].vram_gb``),
+    # or None when it is undeclared. Carried next to the measured ``size_vram``
+    # so declared-vs-actual drift is a figure on the dashboard rather than a
+    # once-per-process log line nobody is watching when it fires.
+    declared_vram_gb: float | None = None
 
 
 class ResidencyState(BaseModel):

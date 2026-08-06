@@ -112,12 +112,12 @@ curl http://localhost:11434/broker/status
 **Response:**
 ```json
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "uptime_seconds": 3600.0,
   "queue_depth": 2,
   "queue_by_model": {"model-a": 1, "model-b": 1},
   "loaded_models": [
-    {"name": "model-a", "size_bytes": 5905580032, "vram_gb": 5.5}
+    {"name": "model-a", "size_bytes": 5905580032, "vram_gb": 5.5, "declared_vram_gb": 6.0}
   ],
   "gpu": {
     "temperature_c": 45,
@@ -144,6 +144,8 @@ curl http://localhost:11434/broker/status
 ```
 
 `vram_state` is `"ok"` when `loaded_models` reflects a live `/api/ps` read, `"unknown"` when Ollama was unreachable — in that case `loaded_models` is an empty placeholder, not a verified empty.
+
+`vram_gb` is what Ollama measured for the resident model; `declared_vram_gb` is what `models[<name>].vram_gb` claims in `broker.yaml`, or `null` for an undeclared model. A persistent gap between the two means the config entry is stale — the ledger trues itself up to the measured value once the model is resident, but admission decisions taken *before* it loads still use the declared figure.
 
 #### `GET /broker/queue`
 
@@ -379,7 +381,7 @@ curl http://localhost:11434/broker/version
 **Response:**
 ```json
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "git_sha": "a93d40ad94f30523c9c92337decaaee3de32c83a",
   "boot_time_unix": 1780300800.0,
   "boot_time_iso": "2026-06-11T20:00:00+00:00"
@@ -638,7 +640,7 @@ curl http://localhost:11434/.well-known/agent-card.json
 {
   "name": "BASTION GPU Inference Broker",
   "description": "GPU inference broker with scheduling, batching, and model management",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "serviceEndpoint": "http://localhost:11434/a2a",
   "protocolVersion": "0.1",
   "capabilities": {"streaming": true, "pushNotifications": false},

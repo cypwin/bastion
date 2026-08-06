@@ -486,7 +486,18 @@ class BastionDashboard(App):
         ))
 
         vram_panel = self.query_one("#vram-ledger", VRAMLedgerPanel)
-        vram_panel.update(vram_panel.render_data(vram_ledger))
+        # Ollama's own residency total, so the panel can separate "we booked the
+        # wrong size" from "something outside Ollama is holding VRAM". Left None
+        # during an /api/ps outage: loaded_models is [] then, and summing it to
+        # 0.0 would render as "nothing resident" rather than "we cannot tell".
+        ollama_resident_gb = (
+            sum(m.get("vram_gb", 0.0) or 0.0 for m in data.get("loaded_models", []))
+            if data.get("vram_state") != "unknown"
+            else None
+        )
+        vram_panel.update(vram_panel.render_data(
+            vram_ledger, ollama_resident_gb=ollama_resident_gb
+        ))
 
         # Update right-col panels
         temp_panel = self.query_one("#temperatures", TemperaturePanel)

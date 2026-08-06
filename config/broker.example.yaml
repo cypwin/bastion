@@ -36,6 +36,19 @@ gpu:
   headroom_gb: 6           # Reserved for OS, display, CUDA overhead
   max_temperature_c: 83    # Block model loads above this temperature
 
+  # VRAM held on the card by processes that are not Ollama — the desktop
+  # compositor, and any other CUDA workload sharing the GPU (speech, vision,
+  # or training jobs). Ollama's /api/ps cannot see these bytes, so without a
+  # reserve the budget counts them as free. The dashboard's VRAM Ledger panel
+  # reports the live figure on its "Δ outside" row — size this from that.
+  non_ollama_reserve_gb: 0.0
+
+  # Report a model whose measured VRAM diverges from its declared vram_gb by
+  # more than BOTH thresholds. A stale entry silently distorts every admission
+  # decision taken before the model becomes resident.
+  vram_drift_warn_pct: 15.0
+  vram_drift_warn_min_gb: 1.0
+
 # ── Scheduling algorithm ────────────────────────────────────────────
 scheduler:
   cooldown_seconds: 2.0    # Pause between model transitions
@@ -87,7 +100,7 @@ priorities:
 #     tags: ["general"]
 #   "nomic-embed-text":
 #     vram_gb: 0.4
-#     always_allowed: true   # Never counts toward VRAM budget
+#     always_allowed: true   # Never refused, never evicted (still counted)
 #     tags: ["embedding"]
 models: {}
 

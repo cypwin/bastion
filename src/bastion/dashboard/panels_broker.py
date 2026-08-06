@@ -1,7 +1,7 @@
 """Queue, scheduler, circuit breaker, watchdog, and alert panels."""
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from rich.table import Table
@@ -241,7 +241,12 @@ class WatchdogPanel(BastionPanel):
         last_check = watchdog_data.get("last_check")
         if last_check is not None:
             try:
-                dt = datetime.fromtimestamp(last_check, tz=UTC)
+                # Local time, like every other clock on this dashboard (the
+                # request trace, alerts, the status bar). Rendering this one row
+                # in UTC put it an offset behind its neighbours on the same
+                # screen, which reads as a stalled watchdog rather than as a
+                # different timezone.
+                dt = datetime.fromtimestamp(last_check)
                 table.add_row("Checked", dt.strftime("%H:%M:%S"))
             except (ValueError, OSError, TypeError):
                 pass

@@ -21,7 +21,12 @@ import pytest
 from rich.table import Table
 from textual.app import App, ComposeResult
 
-from bastion.dashboard.panels_gpu import GPUPanel, ModelsPanel, VRAMLedgerPanel
+from bastion.dashboard.panels_gpu import (
+    GPUPanel,
+    ModelsPanel,
+    VRAMLedgerPanel,
+    declared_cell,
+)
 from bastion.dashboard.widgets import BastionPanel
 
 # ---------------------------------------------------------------------------
@@ -295,6 +300,66 @@ async def test_models_panel_missing_optional_fields() -> None:
 
 
 # ---------------------------------------------------------------------------
+# ModelsPanel — declared (broker.yaml) vs measured (/api/ps) drift
+# ---------------------------------------------------------------------------
+
+
+def test_declared_cell_flags_over_declaration() -> None:
+    """Measured below declared: the ledger books budget nothing will use."""
+    cell = declared_cell(7.5, 5.8)
+    assert "7.5GB" in str(cell)
+    assert "-1.7" in str(cell)
+    assert cell.style == "magenta"
+
+
+def test_declared_cell_flags_under_declaration_louder() -> None:
+    """Measured above declared is the dangerous direction — admission
+
+    is working from a smaller number than the card actually gives up.
+    """
+    cell = declared_cell(5.0, 6.4)
+    assert "+1.4" in str(cell)
+    assert cell.style == "red"
+
+
+def test_declared_cell_stays_quiet_within_rounding() -> None:
+    """A hair of difference is float noise, not drift worth colouring."""
+    cell = declared_cell(5.8, 5.83)
+    assert str(cell) == "5.8GB"
+    assert cell.style == "dim"
+
+
+def test_declared_cell_marks_undeclared_models_as_estimates() -> None:
+    """No registry entry means the budget figure was guessed, not declared."""
+    cell = declared_cell(None, 12.0)
+    assert "est" in str(cell)
+
+
+@pytest.mark.asyncio
+async def test_models_panel_surfaces_declared_vs_measured() -> None:
+    """The drift must be a figure on the panel, not a once-per-process log line.
+
+    This is the case that hid in production: a 7.5 GB registry entry for a model
+    that actually takes 5.8 GB, over-booking 1.7 GB of budget silently.
+    """
+    panel = ModelsPanel()
+    app = _Harness(panel)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        data = {
+            "loaded_models": [
+                {"name": "qwen3-embedding:8b", "vram_gb": 5.8, "declared_vram_gb": 7.5},
+                {"name": "mystery:70b", "vram_gb": 12.0},
+            ],
+            "current_model": "qwen3-embedding:8b",
+        }
+        tbl = app.panel.render_data(data)
+        declared = [str(c) for c in tbl.columns[2]._cells]  # type: ignore[attr-defined]
+        assert "7.5GB -1.7" in declared[0]
+        assert "est" in declared[1]
+
+
+# ---------------------------------------------------------------------------
 # VRAMLedgerPanel tests
 # ---------------------------------------------------------------------------
 
@@ -313,18 +378,18 @@ async def test_vram_ledger_panel_empty_renders_no_data() -> None:
 @pytest.mark.asyncio
 async def test_vram_ledger_panel_full_payload() -> None:
     """Full payload with reservations renders Total / Safety / Allocated /
-    Reserved / Available / Reserv# / Usage rows plus per-reservation lines."""
+    Reserved / Available / Reserv# / Booked rows plus per-reservation lines."""
     panel = VRAMLedgerPanel()
     app = _Harness(panel)
     async with app.run_test() as pilot:
         await pilot.pause()
         tbl = app.panel.render_data(_ledger_full())
-        # 6 metric rows + Usage bar row + 2 reservation rows = 9
+        # 6 metric rows + Booked bar row + 2 reservation rows = 9
         assert tbl.row_count == 9
         cells_left = tbl.columns[0]._cells  # type: ignore[attr-defined]
         joined = " ".join(str(c) for c in cells_left)
         assert "Total" in joined
-        assert "Usage" in joined
+        assert "Booked" in joined
         assert "granite4.1" in joined or "granite4" in joined
 
 
@@ -371,10 +436,10 @@ async def test_vram_ledger_panel_near_budget() -> None:
             ],
         }
         tbl = app.panel.render_data(ledger)
-        # Should render usage bar; assert "Usage" appears.
+        # Should render the booked bar; assert "Booked" appears.
         cells = tbl.columns[0]._cells  # type: ignore[attr-defined]
         joined = " ".join(str(c) for c in cells)
-        assert "Usage" in joined
+        assert "Booked" in joined
 
 
 @pytest.mark.asyncio

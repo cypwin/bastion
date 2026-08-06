@@ -19,6 +19,7 @@ asserted (brittle to theme changes).
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -372,6 +373,24 @@ class TestWatchdogPanel:
         }
         table = panel.render_data(data)
         assert isinstance(table, Table)
+
+    def test_last_check_renders_in_local_time(self) -> None:
+        """Every other clock on this dashboard is local; this row must agree.
+
+        Rendered in UTC, the watchdog sat a full timezone offset behind the
+        request trace and the status bar on the same screen — which reads as a
+        stalled watchdog rather than as a different timezone.
+        """
+        panel = _make(WatchdogPanel)
+        ts = 1_700_000_000.0
+        data = {
+            "ollama_state": "healthy",
+            "gpu_state": "responsive",
+            "last_check": ts,
+        }
+        table = panel.render_data(data)
+        cells = [str(c) for c in table.columns[1]._cells]  # type: ignore[attr-defined]
+        assert datetime.fromtimestamp(ts).strftime("%H:%M:%S") in cells
 
 
 # ---------------------------------------------------------------------------

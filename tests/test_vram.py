@@ -210,7 +210,103 @@ class TestNoSwapBrakeImport:
         )
 
 
+class TestDeclaredVramGb:
+    """Each loaded model carries the size broker.yaml claims for it.
+
+    Without this the dashboard can only show the measured size, and a stale
+    registry entry — which skews every admission decision taken while the model
+    is resident — surfaces only in a log line emitted once per process.
+    """
+
+    @pytest.mark.asyncio
+    async def test_declared_size_is_attached_for_registry_models(self, vram_config):
+        tracker = VRAMTracker(vram_config)
+        mock_resp = httpx.Response(
+            200,
+            json={"models": [
+                {"name": "qwen3:14b", "size": 0,
+                 "size_vram": int(7.6 * 1024 ** 3), "details": {}},
+            ]},
+            request=httpx.Request("GET", "http://mock"),
+        )
+        with patch.object(tracker._http, "get", new_callable=AsyncMock, return_value=mock_resp):
+            models = await tracker.get_loaded_models()
+
+        assert models[0].declared_vram_gb == 9.3          # what the yaml claims
+        assert 7.5 < models[0].vram_gb < 7.7              # what Ollama measured
+
+    @pytest.mark.asyncio
+    async def test_undeclared_model_has_no_declared_size(self, vram_config):
+        """None, not 0.0 — there is no yaml figure to disagree with."""
+        tracker = VRAMTracker(vram_config)
+        mock_resp = httpx.Response(
+            200,
+            json={"models": [
+                {"name": "surprise:70b", "size": 0,
+                 "size_vram": int(3.0 * 1024 ** 3), "details": {}},
+            ]},
+            request=httpx.Request("GET", "http://mock"),
+        )
+        with patch.object(tracker._http, "get", new_callable=AsyncMock, return_value=mock_resp):
+            models = await tracker.get_loaded_models()
+
+        assert models[0].declared_vram_gb is None
+
+    @pytest.mark.asyncio
+    async def test_declared_size_resolves_through_latest_tag(self, vram_config):
+        """/api/ps reports 'nomic-embed-text:latest'; the registry key is bare."""
+        tracker = VRAMTracker(vram_config)
+        mock_resp = httpx.Response(
+            200,
+            json={"models": [
+                {"name": "nomic-embed-text:latest", "size": 0,
+                 "size_vram": int(0.4 * 1024 ** 3), "details": {}},
+            ]},
+            request=httpx.Request("GET", "http://mock"),
+        )
+        with patch.object(tracker._http, "get", new_callable=AsyncMock, return_value=mock_resp):
+            models = await tracker.get_loaded_models()
+
+        assert models[0].declared_vram_gb == 0.4
+
+
 class TestCanLoadModel:
+    @pytest.mark.asyncio
+    async def test_resident_always_allowed_model_counts_against_the_budget(self):
+        """always_allowed means "never refuse THIS model", not "costs nothing".
+
+        Omitting a resident always_allowed model from the loaded total
+        under-counts real residency, so admission works from a smaller number
+        than the card is actually giving up — the over-commit direction.
+        """
+        config = BrokerConfig(
+            gpu=GPUConfig(total_vram_gb=16.0, headroom_gb=4.0),  # max 12 GB
+            models={
+                "embed:8b": ModelInfo(vram_gb=5.8, always_allowed=True),
+                "chat:14b": ModelInfo(vram_gb=9.3),
+            },
+        )
+        tracker = VRAMTracker(config)
+        mock_resp = httpx.Response(
+            200,
+            json={"models": [
+                {"name": "embed:8b", "size": 0,
+                 "size_vram": int(5.8 * 1024 ** 3), "details": {}},
+            ]},
+            request=httpx.Request("GET", "http://mock"),
+        )
+        with patch.object(tracker._http, "get", new_callable=AsyncMock, return_value=mock_resp), \
+             patch(
+                 "bastion.vram.query_gpu_status",
+                 AsyncMock(return_value=GPUStatus(temperature_c=50)),
+             ), \
+             patch("bastion.vram.get_vram_free_gb", AsyncMock(return_value=None)):
+            # 5.8 resident + 9.3 requested = 15.1 GB against a 12 GB budget.
+            can, reason = await tracker.can_load_model("chat:14b")
+
+        assert can is False
+        assert "VRAM budget" in reason
+
     @pytest.mark.asyncio
     async def test_always_allowed(self, vram_config):
         tracker = VRAMTracker(vram_config)

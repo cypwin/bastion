@@ -84,8 +84,36 @@ class GPUPanel(BastionPanel):
         return table
 
 
+# Below this, a declared/measured gap is rounding rather than drift worth
+# drawing the eye to.
+DECLARED_DRIFT_MIN_GB = 0.1
+
+
+def declared_cell(declared_gb: float | None, measured_gb: float) -> Text:
+    """Render a model's broker.yaml size beside what Ollama actually measured.
+
+    An undeclared model shows ``(est)``: its budget figure came from the on-disk
+    size or ``default_vram_estimate_gb``, not from a registry entry, so there is
+    no declared value to disagree with. A declared model shows its yaml figure,
+    annotated with the signed gap once the two diverge enough to matter.
+
+    The sign carries the whole meaning. Measured ABOVE declared is the dangerous
+    direction — the ledger books less than the card gives up, so admission can
+    approve a load that does not fit. Measured BELOW declared only wastes
+    budget, holding back VRAM that other models could have used.
+    """
+    if declared_gb is None:
+        return Text("(est)", style="dim")
+    delta = measured_gb - declared_gb
+    if abs(delta) < DECLARED_DRIFT_MIN_GB:
+        return Text(f"{declared_gb:.1f}GB", style="dim")
+    sign = "+" if delta > 0 else "-"
+    style = "red" if delta > 0 else "magenta"
+    return Text(f"{declared_gb:.1f}GB {sign}{abs(delta):.1f}", style=style)
+
+
 class ModelsPanel(BastionPanel):
-    """Currently loaded models in Ollama."""
+    """Currently loaded models in Ollama, with declared-vs-measured drift."""
 
     def render_data(self, data: dict[str, Any]) -> Table:
         loaded = data.get("loaded_models", [])
@@ -94,20 +122,29 @@ class ModelsPanel(BastionPanel):
         table = Table(title="Models Loaded", expand=True, show_edge=False, pad_edge=False)
         table.add_column("Model", ratio=3)
         table.add_column("VRAM", ratio=1, justify="right")
+        # What broker.yaml claims this model costs. Without it the panel shows
+        # the measured size alone, and a stale registry entry — which skews
+        # every admission decision made while the model is resident — is
+        # visible only in a log line emitted once per process.
+        table.add_column("Declared", ratio=1, justify="right")
 
         if not loaded:
-            table.add_row(Text("(none)", style="dim"), "")
+            table.add_row(Text("(none)", style="dim"), "", "")
         else:
             for m in loaded:
                 name = m.get("name", "?")
                 vram = m.get("vram_gb", 0.0)
                 prefix = "* " if current and name.startswith(current.split(":")[0]) else "  "
                 style = "bold cyan" if prefix.startswith("*") else ""
-                table.add_row(Text(f"{prefix}{name}", style=style), f"{vram:.1f}GB")
+                table.add_row(
+                    Text(f"{prefix}{name}", style=style),
+                    f"{vram:.1f}GB",
+                    declared_cell(m.get("declared_vram_gb"), vram),
+                )
 
         if current:
-            table.add_row("", "")
-            table.add_row(Text(f"Active: {current}", style="bold"), "")
+            table.add_row("", "", "")
+            table.add_row(Text(f"Active: {current}", style="bold"), "", "")
 
         return table
 
@@ -133,7 +170,10 @@ class VRAMLedgerPanel(BastionPanel):
         return None
 
     def render_data(
-        self, ledger: dict[str, Any], measured_used_mb: float | None = None
+        self,
+        ledger: dict[str, Any],
+        measured_used_mb: float | None = None,
+        ollama_resident_gb: float | None = None,
     ) -> Table:
         table = Table(title="VRAM Ledger", expand=True, show_edge=False, pad_edge=False)
         table.add_column("key", style="bold", width=12)
@@ -151,7 +191,9 @@ class VRAMLedgerPanel(BastionPanel):
         active_res = ledger.get("active_reservations", 0)
 
         table.add_row("Total", format_bytes_gb(total))
-        table.add_row("Safety", format_bytes_mb(safety))
+        # GB like every other byte row here — a lone MB value among GB values
+        # reads as a different quantity rather than a different unit.
+        table.add_row("Safety", format_bytes_gb(safety))
         table.add_row("Allocated", Text(format_bytes_gb(allocated), style="cyan"))
         table.add_row("Reserved", Text(format_bytes_gb(reserved), style="yellow"))
         table.add_row("Available", Text(format_bytes_gb(available), style="green bold"))
@@ -160,14 +202,65 @@ class VRAMLedgerPanel(BastionPanel):
         # Measured (nvidia-smi) vs reserved (ledger) — makes the gap explicit.
         if measured_used_mb is None:
             measured_used_mb = self._measured_used_mb_from_app()
-        if measured_used_mb is not None:
-            measured_bytes = int(measured_used_mb * 1024 * 1024)
+        measured_bytes = (
+            int(measured_used_mb * 1024 * 1024) if measured_used_mb is not None else None
+        )
+        booked = (allocated or 0) + (reserved or 0)
+        ollama_bytes = (
+            int(ollama_resident_gb * (1024 ** 3))
+            if ollama_resident_gb is not None
+            else None
+        )
+        if measured_bytes is not None:
             table.add_row(
                 "Measured",
                 Text(f"{format_bytes_gb(measured_bytes)} (all GPU procs)", style="cyan"),
             )
-            tracked = (allocated or 0) + (reserved or 0)
-            delta = measured_bytes - tracked
+
+        if measured_bytes is not None and ollama_bytes is not None:
+            # Split the gap into its two INDEPENDENT halves rather than showing
+            # the net. They have unrelated causes and opposite signs, so a
+            # single measured-minus-booked figure lets them cancel: a ledger
+            # over-booking by 1.7GB against 1.5GB of non-Ollama VRAM nets to
+            # -0.2GB, which reads as a rounding artifact instead of as two real
+            # errors either of which could grow without the total moving.
+            table.add_row(
+                "Ollama",
+                Text(f"{format_bytes_gb(ollama_bytes)} (resident models)", style="cyan"),
+            )
+            # Ledger vs Ollama: is what we booked what the models actually took?
+            # Under-booked is the dangerous direction — admission is working
+            # from a smaller number than the card is really giving up.
+            book_delta = booked - ollama_bytes
+            if book_delta >= 0:
+                b_sign, b_caption, b_style = "+", "over-booked vs Ollama", "magenta"
+            else:
+                b_sign, b_caption, b_style = "-", "UNDER-booked vs Ollama", "red bold"
+            table.add_row(
+                "Δ booking",
+                Text(
+                    f"{b_sign}{format_bytes_gb(abs(book_delta))} ({b_caption})",
+                    style=b_style,
+                ),
+            )
+            # Ollama vs hardware: VRAM on the card that Ollama does not account
+            # for at all — compositor, CUDA contexts, other GPU workloads. The
+            # ledger cannot see these bytes; gpu.non_ollama_reserve_gb is the
+            # knob that buys headroom for them.
+            outside = measured_bytes - ollama_bytes
+            table.add_row(
+                "Δ outside",
+                Text(
+                    f"{'+' if outside >= 0 else '-'}"
+                    f"{format_bytes_gb(abs(outside))} (non-Ollama procs)",
+                    style="yellow",
+                ),
+            )
+        elif measured_bytes is not None:
+            # No residency figure (Ollama unreachable, or a caller that does not
+            # supply one) — fall back to the net gap rather than inventing a
+            # zero, which would read as "nothing resident" during an outage.
+            delta = measured_bytes - booked
             # The sign flips the meaning, so the caption has to flip with it.
             # Positive: VRAM physically resident that the ledger never booked
             # (compositor, CUDA context, KV-cache growth after admission).
@@ -188,20 +281,31 @@ class VRAMLedgerPanel(BastionPanel):
 
         # Show utilization bar (safety margin shown separately, not counted here)
         if total and total > 0:
-            used = (allocated or 0) + (reserved or 0)
-            pct = used / total * 100
+            pct = booked / total * 100
             bar_width = 20
             filled = int(min(pct, 100) / 100 * bar_width)
-            empty = bar_width - filled
+            # A model that is resident but never booked \u2014 loaded outside the
+            # scheduler, or still awaiting reconcile() import \u2014 leaves this bar
+            # near-empty while the GPU is visibly busy, which reads as a broken
+            # gauge rather than as the ledger's narrower view. Shade the
+            # unledgered remainder so the two cannot be confused for each other.
+            ghost = 0
+            if measured_bytes is not None and measured_bytes > booked:
+                ghost_pct = (measured_bytes - booked) / total * 100
+                ghost = int(min(ghost_pct, max(0.0, 100 - pct)) / 100 * bar_width)
+            empty = max(0, bar_width - filled - ghost)
             color = usage_color(pct)
             bar = Text()
             bar.append("\u2588" * filled, style=color)
+            bar.append("\u2592" * ghost, style="yellow")
             bar.append("\u2591" * empty, style="dim")
-            # Name the denominator: this row is ledger-vs-hardware-total, while
-            # the alert panel reports measured-vs-budget. Both are correct and
-            # they do not agree, so an unlabelled "%" reads as a contradiction.
+            # Name both the numerator and the denominator: this row is
+            # ledger-booked-vs-hardware-total, while the GPU panel reports
+            # measured-vs-total and the alert panel measured-vs-budget. All
+            # three are correct and they do not agree, so an unqualified
+            # "Usage %" reads as a contradiction.
             bar.append(f" {pct:.0f}% of {format_bytes_gb(total)}", style=color)
-            table.add_row("Usage", bar)
+            table.add_row("Booked", bar)
 
         # Show individual reservations
         reservations = ledger.get("reservations", [])

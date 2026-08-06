@@ -4,8 +4,9 @@ Covers the 2026-06 admission-gate honesty work:
   - _hardware_admits() helper (fail-open / reject / admit)
   - VRAMManager.reserve() rejects on insufficient hardware free VRAM
   - ResidencyCache.get_resident_loaded_models() accessor
-  - reconcile() imports resident-but-untracked models (skipping always_allowed
-    and mid-reservation models) while still removing stale allocations
+  - reconcile() imports resident-but-untracked models (skipping mid-reservation
+    models) while still removing stale allocations, and trues existing bookings
+    up to the size Ollama measured
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import pytest
 from bastion.models import BrokerConfig, GPUConfig, LoadedModel, ModelInfo
 from bastion.vram import (
     HARDWARE_MARGIN_GB,
+    VRAM_TRUE_UP_MIN_BYTES,
     ResidencyCache,
     VRAMManager,
     VRAMTracker,
@@ -166,13 +168,20 @@ class TestReconcileImport:
         assert res.reservation_id in manager._reservations
 
     @pytest.mark.asyncio
-    async def test_skips_always_allowed(self, manager):
+    async def test_imports_always_allowed(self, manager):
+        """always_allowed governs admission, not accounting.
+
+        The flag means "never refuse to load this model". Excluding it from the
+        ledger made it mean "this model occupies no VRAM", which under-counted
+        real residency — the over-commit direction. A resident model holds its
+        bytes whatever its flag says.
+        """
         manager._tracker.residency_cache.get_resident_loaded_models = AsyncMock(
             return_value=[_lm("embed:v1", 7.0)]
         )
         await manager.reconcile({"embed:v1"})
-        assert "embed:v1" not in manager._model_allocations
-        assert manager.allocated_bytes == 0
+        assert manager._model_allocations.get("embed:v1") == 7 * GB
+        assert manager.allocated_bytes == 7 * GB
 
     @pytest.mark.asyncio
     async def test_still_removes_stale_and_imports(self, manager):
@@ -209,6 +218,88 @@ class TestReconcileImport:
 
 
 # ---------------------------------------------------------------------------
+# reconcile() — true-up of a tracked booking against Ollama's measured size
+# ---------------------------------------------------------------------------
+
+class TestReconcileTrueUp:
+    """The swap path books the DECLARED size; Ollama later reports the real one.
+
+    Holding the estimate for the lifetime of the residency distorts every
+    admission decision made in the meantime, in whichever direction the registry
+    entry happens to be wrong.
+    """
+
+    async def _commit(self, manager, model: str, gb: float):
+        res = await manager.reserve(model, int(gb * GB))
+        await manager.commit(res)
+        return res
+
+    @pytest.mark.asyncio
+    async def test_trues_down_when_model_is_smaller_than_declared(self, manager):
+        """A stale registry entry that over-books must not hold the budget."""
+        await self._commit(manager, "tracked:7b", 5.0)
+        manager._tracker.residency_cache.get_resident_loaded_models = AsyncMock(
+            return_value=[_lm("tracked:7b", 3.0)]
+        )
+        await manager.reconcile({"tracked:7b"})
+        assert manager._model_allocations["tracked:7b"] == 3 * GB
+        assert manager.allocated_bytes == 3 * GB
+
+    @pytest.mark.asyncio
+    async def test_trues_up_when_model_is_larger_than_declared(self, manager):
+        """The dangerous direction: the card gave up more than we booked."""
+        await self._commit(manager, "tracked:7b", 5.0)
+        manager._tracker.residency_cache.get_resident_loaded_models = AsyncMock(
+            return_value=[_lm("tracked:7b", 8.0)]
+        )
+        await manager.reconcile({"tracked:7b"})
+        assert manager._model_allocations["tracked:7b"] == 8 * GB
+        assert manager.allocated_bytes == 8 * GB
+
+    @pytest.mark.asyncio
+    async def test_sub_threshold_difference_is_left_alone(self, manager):
+        """Rounding noise must not churn the ledger or the audit log."""
+        await self._commit(manager, "tracked:7b", 5.0)
+        noise_gb = (VRAM_TRUE_UP_MIN_BYTES / GB) / 2
+        manager._tracker.residency_cache.get_resident_loaded_models = AsyncMock(
+            return_value=[_lm("tracked:7b", 5.0 + noise_gb)]
+        )
+        await manager.reconcile({"tracked:7b"})
+        assert manager._model_allocations["tracked:7b"] == 5 * GB
+        assert manager.allocated_bytes == 5 * GB
+
+    @pytest.mark.asyncio
+    async def test_mid_reservation_model_is_not_trued_up(self, manager):
+        """commit() owns the accounting until it lands; reconcile stays clear."""
+        res = await manager.reserve("tracked:7b", 5 * GB)  # reserved, not committed
+        manager._tracker.residency_cache.get_resident_loaded_models = AsyncMock(
+            return_value=[_lm("tracked:7b", 3.0)]
+        )
+        await manager.reconcile({"tracked:7b"})
+        assert manager.reserved_bytes == 5 * GB
+        assert manager.allocated_bytes == 0
+        assert res.reservation_id in manager._reservations
+
+    @pytest.mark.asyncio
+    async def test_release_after_true_up_does_not_drift_the_total(self, manager):
+        """release() must free what is BOOKED, not what was originally reserved.
+
+        Subtracting the larger original from the total while the per-model entry
+        floors at zero would leave _allocated permanently below the truth.
+        """
+        res = await self._commit(manager, "tracked:7b", 5.0)
+        manager._tracker.residency_cache.get_resident_loaded_models = AsyncMock(
+            return_value=[_lm("tracked:7b", 3.0)]
+        )
+        await manager.reconcile({"tracked:7b"})
+        assert manager.allocated_bytes == 3 * GB
+
+        await manager.release(res)  # reservation still carries the 5 GB figure
+        assert manager.allocated_bytes == 0
+        assert "tracked:7b" not in manager._model_allocations
+
+
+# ---------------------------------------------------------------------------
 # registry_lookup — tag-aware /api/ps name → registry resolution (S130)
 # ---------------------------------------------------------------------------
 
@@ -239,13 +330,18 @@ class TestRegistryLookup:
         assert registry_lookup(self._MODELS, "embedder:7b") is None
 
 
-class TestReconcileTagAwareExclusion:
+class TestReconcileTagAwareAlwaysAllowed:
     @pytest.mark.asyncio
-    async def test_always_allowed_excluded_under_latest_tag(self, tracker):
+    async def test_always_allowed_imported_and_removed_under_latest_tag(self, tracker):
         """The shipped-config case: registry says 'embedder' (always_allowed),
-        /api/ps reports 'embedder:latest' — the model must NOT be imported
-        into the budget (and then never removable, since the name stays in
-        the loaded set)."""
+        /api/ps reports 'embedder:latest'.
+
+        The model is booked while resident — it really is holding those bytes —
+        and released the moment it leaves the loaded set. The round trip is the
+        point: booking something that could never be removed would wedge the
+        budget permanently, which is why this case is pinned under the tag it
+        actually arrives with rather than the registry key.
+        """
         tracker.config.models["embedder"] = ModelInfo(
             vram_gb=0.4, always_allowed=True
         )
@@ -254,6 +350,11 @@ class TestReconcileTagAwareExclusion:
             return_value=[_lm("embedder:latest", 0.4)]
         )
         await manager.reconcile({"embedder:latest"})
+        assert manager._model_allocations.get("embedder:latest") == int(0.4 * GB)
+
+        # Unloaded -> the booking must come straight back out.
+        freed = await manager.reconcile(set())
+        assert freed == int(0.4 * GB)
         assert "embedder:latest" not in manager._model_allocations
         assert manager.allocated_bytes == 0
 

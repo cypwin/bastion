@@ -35,6 +35,12 @@ logger = logging.getLogger(__name__)
 # F5); this constant is only the fallback when no config is available.
 HARDWARE_MARGIN_GB = 2.0
 
+# A per-model booking is rewritten to Ollama's measured size only when the two
+# diverge by more than this. Ollama reports a stable ``size_vram`` for the life
+# of a load, so this threshold exists to keep rounding noise out of the ledger
+# and the audit log — not to tolerate real drift.
+VRAM_TRUE_UP_MIN_BYTES = 64 * 1024 * 1024  # 64 MB
+
 # A hardware free-VRAM reading is treated as stale/implausible (a "miss") when it
 # claims LESS free than the ledger believes is in use, beyond this tolerance —
 # the classic sensor-not-caught-up-after-unload signature (F5).
@@ -459,6 +465,7 @@ class VRAMTracker:
                     details=m.get("details", {}),
                     expires_at=expires_at,
                     size_vram=size_vram,
+                    declared_vram_gb=known.vram_gb if known else None,
                 ))
             # Rebuild the pinned set every successful poll (F4).
             self._pinned = pinned
@@ -551,15 +558,13 @@ class VRAMTracker:
         if model_name in loaded_names:
             return True, "Model already loaded"
 
-        # Compute proposed total VRAM (tag-aware: /api/ps may report
-        # ':latest'-tagged names for untagged registry keys)
-        loaded_vram = sum(
-            m.vram_gb for m in loaded
-            if not (
-                (info := registry_lookup(self.config.models, m.name))
-                and info.always_allowed
-            )
-        )
+        # Compute proposed total VRAM. EVERY resident model counts, including
+        # always_allowed ones: that flag means "never refuse to load THIS
+        # model", not "this model occupies no VRAM". Excluding a resident
+        # always_allowed model here under-counted real residency — the
+        # over-commit direction BASTION exists to prevent — because the GPU is
+        # holding those bytes whether or not the budget admits it.
+        loaded_vram = sum(m.vram_gb for m in loaded)
         # B — only fetch /api/tags when we are actually about to guess, and only
         # when this model's size is not already cached. Declared models (the
         # common path) never reach here, so admission latency and the residency
@@ -1052,11 +1057,16 @@ class VRAMManager:
         async with self._lock:
             if reservation.reservation_id not in self._reservations:
                 if reservation.committed:
-                    # Release committed allocation
-                    self._allocated = max(0, self._allocated - reservation.vram_bytes)
-                    # Update per-model tracking
+                    # Release committed allocation. Free what this model is
+                    # ACTUALLY booked at, not what the reservation originally
+                    # asked for: reconcile() may have trued the booking down to
+                    # Ollama's measured size since commit, and subtracting the
+                    # larger original from the total while the per-model entry
+                    # floors at zero would drift _allocated below the truth.
                     model_alloc = self._model_allocations.get(reservation.model, 0)
-                    model_alloc = max(0, model_alloc - reservation.vram_bytes)
+                    freed_bytes = min(reservation.vram_bytes, model_alloc)
+                    self._allocated = max(0, self._allocated - freed_bytes)
+                    model_alloc = max(0, model_alloc - freed_bytes)
                     if model_alloc > 0:
                         self._model_allocations[reservation.model] = model_alloc
                     else:
@@ -1064,7 +1074,7 @@ class VRAMManager:
                     logger.info(
                         "VRAM deallocated: %s model=%s bytes=%dMB",
                         reservation.reservation_id, reservation.model,
-                        reservation.vram_bytes // (1024*1024),
+                        freed_bytes // (1024*1024),
                     )
                 return
             self._reserved -= reservation.vram_bytes
@@ -1167,34 +1177,64 @@ class VRAMManager:
                 )
 
             # Import: account for resident models not tracked via a BASTION swap.
+            # True-up: correct a tracked model's booking to the size Ollama
+            # actually measured, so a stale registry entry stops distorting the
+            # budget for as long as the model stays resident.
             imported: list[str] = []
             imported_total = 0
+            trued_up: list[dict[str, Any]] = []
             for name in loaded_model_names:
-                if name in self._model_allocations:
-                    continue  # already tracked
                 if name in reserved_models:
                     continue  # mid-reservation — commit() will account for it
-                # Tag-aware: /api/ps says 'nomic-embed-text:latest' while the
-                # registry key is untagged — an exact .get() would miss the
-                # always_allowed exclusion and import the model into the
-                # budget permanently (removal can't fire: the name IS loaded).
-                known = registry_lookup(self._tracker.config.models, name)
-                if known and known.always_allowed:
-                    continue  # excluded from budget accounting (design D2)
                 vram_gb = sizes.get(name)
                 if vram_gb is None:
-                    continue  # no size info — cannot import responsibly
-                import_bytes = int(vram_gb * (1024 ** 3))
-                if import_bytes <= 0:
+                    continue  # no size info — cannot book responsibly
+                measured_bytes = int(vram_gb * (1024 ** 3))
+                if measured_bytes <= 0:
                     continue
-                self._model_allocations[name] = import_bytes
-                self._allocated += import_bytes
-                imported.append(name)
-                imported_total += import_bytes
-                logger.warning(
-                    "VRAM reconciliation: imported untracked resident '%s' "
-                    "(%dMB) — present in Ollama /api/ps but not in ledger",
-                    name, import_bytes // (1024 * 1024),
+
+                tracked = self._model_allocations.get(name)
+                if tracked is None:
+                    # always_allowed models are imported like any other. The
+                    # flag governs ADMISSION ("never refuse to load this
+                    # model"), not accounting: a resident model holds its bytes
+                    # regardless of its flag, and a ledger that omits them
+                    # under-counts real residency — the over-commit direction.
+                    self._model_allocations[name] = measured_bytes
+                    self._allocated += measured_bytes
+                    imported.append(name)
+                    imported_total += measured_bytes
+                    logger.warning(
+                        "VRAM reconciliation: imported untracked resident '%s' "
+                        "(%dMB) — present in Ollama /api/ps but not in ledger",
+                        name, measured_bytes // (1024 * 1024),
+                    )
+                    continue
+
+                # Tracked already: reconcile the booking against measurement.
+                # The swap path books the DECLARED registry size because the
+                # model is not resident yet and nothing better exists; once
+                # Ollama reports what it really took, that estimate has been
+                # superseded and holding onto it just wastes (or under-books)
+                # budget for the lifetime of the residency.
+                drift = measured_bytes - tracked
+                if abs(drift) < VRAM_TRUE_UP_MIN_BYTES:
+                    continue
+                self._model_allocations[name] = measured_bytes
+                self._allocated = max(0, self._allocated + drift)
+                trued_up.append({
+                    "model": name,
+                    "booked_bytes": tracked,
+                    "measured_bytes": measured_bytes,
+                    "drift_bytes": drift,
+                })
+                logger.info(
+                    "VRAM reconciliation: trued up '%s' %dMB -> %dMB "
+                    "(%s by %dMB vs Ollama's measured size)",
+                    name, tracked // (1024 * 1024),
+                    measured_bytes // (1024 * 1024),
+                    "under-booked" if drift > 0 else "over-booked",
+                    abs(drift) // (1024 * 1024),
                 )
 
             if freed_total:
@@ -1217,6 +1257,14 @@ class VRAMManager:
                     "imported_bytes": imported_total,
                     "allocated_after": self._allocated,
                     "loaded_models": list(loaded_model_names),
+                })
+            if trued_up:
+                # Audit only — the Prometheus metric set is schema-frozen, so a
+                # correction this rare rides the audit trail rather than adding
+                # a new series.
+                audit.emit("vram_trueup", {
+                    "models": trued_up,
+                    "allocated_after": self._allocated,
                 })
             return freed_total
 
