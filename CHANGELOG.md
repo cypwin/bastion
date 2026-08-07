@@ -5,54 +5,7 @@ All notable changes to BASTION are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Added
-
-- **Declared-vs-measured VRAM is a figure on the dashboard**, not just a log
-  line. `LoadedModel` now carries `declared_vram_gb` (the `models[].vram_gb`
-  from config, `null` when undeclared), and the **Models Loaded** panel gains a
-  `Declared` column showing the config figure with the signed gap against what
-  Ollama actually measured. Under-declared is coloured louder than
-  over-declared: it is the direction that lets admission approve a load the card
-  cannot hold.
-- **The ledger trues bookings up to measured size.** The swap path books the
-  declared size because nothing better exists before a model is resident; once
-  `/api/ps` reports the real `size_vram`, `reconcile()` rewrites the booking to
-  match (audited as `vram_trueup`, ignored below a 64 MB noise floor). A stale
-  registry entry no longer distorts the budget for the whole residency.
-- `gpu.non_ollama_reserve_gb`, `gpu.vram_drift_warn_pct` and
-  `gpu.vram_drift_warn_min_gb` are documented in `docs/configuration.md`.
-
-### Changed
-
-- **`always_allowed` now governs admission only, not accounting.** Such models
-  are still never refused and never evicted, but they are counted in the VRAM
-  ledger while resident — `reconcile()` imports them, and `can_load_model()`
-  includes them in the loaded total. Excluding them made the flag mean "this
-  model occupies no VRAM", which under-counted real residency in the
-  over-commit direction. Expect a permanently smaller budget for other models
-  in exchange for an honest one.
-- `gpu.vram_drift_warn_pct` default lowered 25% → 15%. A registry entry
-  over-declaring by 1.7 GB on a 7.5 GB model drifts 22.7% and sat silently under
-  the old threshold.
-
-### Fixed
-
-- **The VRAM Ledger panel no longer lets opposite-sign errors cancel.** The
-  single `Δ overhead` row (measured − booked) is replaced by `Ollama`,
-  `Δ booking` (booked vs Ollama) and `Δ outside` (hardware vs Ollama). A ledger
-  over-booking by 1.7 GB against 1.5 GB of VRAM held outside Ollama netted to
-  −0.2 GB, which read as a rounding artifact rather than two unrelated errors.
-  The net figure is retained as a fallback when residency is unknown.
-- **The watchdog's `Checked` row rendered in UTC** while every other clock on
-  the dashboard rendered local time, making a healthy watchdog look a full
-  timezone offset stale next to the request trace.
-- `release()` of a committed reservation now frees what the model is actually
-  booked at rather than what was originally reserved, so a booking trued down
-  since commit cannot drift `allocated` below the truth.
-
-## [0.6.0] - 2026-08-06
+## [0.6.0] - 2026-08-07
 
 First stable release. Consolidates the ADR-006 authentication model, the
 swap-velocity circuit breaker, and the DNS-rebinding guard onto a loopback-by-
@@ -82,12 +35,33 @@ honestly (n=1) in the README and `docs/crash-prevention.md`.
   poll untouched.
 - **Estimate drift is reported.** `size_vram` from `/api/ps` was read every
   poll and discarded; it is now compared against what the ledger booked and
-  reported once per model, gated behind both a percentage floor (25%) and an
-  absolute one (1 GB) so ordinary variance stays quiet. The message names the
+  reported once per model, gated behind both a percentage floor
+  (`gpu.vram_drift_warn_pct`, 15%) and an absolute one
+  (`gpu.vram_drift_warn_min_gb`, 1 GB) so ordinary variance stays quiet. A
+  registry entry over-declaring by 1.7 GB on a 7.5 GB model drifts 22.7%, so a
+  looser percentage floor would have sat silently through exactly the case the
+  check exists for. The message names the
   direction — over-booked and under-booked are not the same failure — and, for
   an undeclared model, names the config entry that would fix it.
 - Both paths fail open: a failed `/api/tags` fetch degrades to the flat
   estimate and never affects admission.
+- **The ledger trues bookings up to measured size.** The swap path books the
+  declared size because nothing better exists before a model is resident; once
+  `/api/ps` reports the real `size_vram`, `reconcile()` rewrites the booking to
+  match (audited as `vram_trueup`, ignored below a 64 MB noise floor). A stale
+  registry entry no longer distorts the budget for the whole residency.
+- `gpu.non_ollama_reserve_gb`, `gpu.vram_drift_warn_pct` and
+  `gpu.vram_drift_warn_min_gb` are documented in `docs/configuration.md`.
+
+#### Dashboard: declared vs measured VRAM
+
+- **Declared-vs-measured VRAM is a figure on the dashboard**, not just a log
+  line. `LoadedModel` now carries `declared_vram_gb` (the `models[].vram_gb`
+  from config, `null` when undeclared), and the **Models Loaded** panel gains a
+  `Declared` column showing the config figure with the signed gap against what
+  Ollama actually measured. Under-declared is coloured louder than
+  over-declared: it is the direction that lets admission approve a load the card
+  cannot hold.
 
 #### Swap-velocity circuit breaker (`SwapBrake`)
 
@@ -97,19 +71,38 @@ honestly (n=1) in the README and `docs/crash-prevention.md`.
 - **`POST /broker/swap-brake`** — auto-expiring admin override to force-open/force-close the brake; brake snapshot (state, tokens, infeasible latch, pinned set) is exposed on **`GET /broker/status`**.
 - **GPU power gauges** — `check_gpu_safe` now publishes power draw + cap; the calibrated GPU profile is mapped onto `swap_brake` with **only-tighten** semantics and a staleness guard, so a measured profile can lower but never raise the safe burst depth.
 - **Config** — `SwapBrakeConfig` + `PinDetectionConfig` nested under `SchedulerConfig`; `GPUConfig` hardware-gate + power knobs; documented in `config/broker.example.yaml`.
-- **Observability** — additive Prometheus gauges/counters for the brake (spacing waits, token level, shed/infeasible counts, swap-rate); `BrokerStatus` brake/pin/hardware fields; `LoadedModel.expires_at` + `size_vram` for pin detection and VRAM-ledger accuracy (the measured-vs-allocated Δ overhead).
+- **Observability** — additive Prometheus gauges/counters for the brake (spacing waits, token level, shed/infeasible counts, swap-rate); `BrokerStatus` brake/pin/hardware fields; `LoadedModel.expires_at` + `size_vram` for pin detection and for the measured-vs-booked reconciliation the VRAM ledger reports.
 - **Stress calibrator** — `stress.py` emits `safe_burst_depth`; admission throttle hook lets the rate limiter shed brake-rejected hot-retriers rather than CPU busy-loop.
 
 ### Changed
 
 - Scheduler swap timing moved to a **monotonic clock**; cold-swap VRAM reservation fails **closed** on a transient `nvidia-smi` miss (blind on the dangerous path = stop), degrading to the velocity brake only after K consecutive misses.
+- **`always_allowed` governs admission only, not accounting.** Such models are
+  still never refused and never evicted, but they are counted in the VRAM
+  ledger while resident — `reconcile()` imports them, and `can_load_model()`
+  includes them in the loaded total. Excluding them made the flag mean "this
+  model occupies no VRAM", which under-counted real residency in the
+  over-commit direction. Expect a permanently smaller budget for other models
+  in exchange for an honest one.
 
 ### Fixed
+- **The VRAM Ledger panel does not let opposite-sign errors cancel.** It
+  reports `Ollama`, `Δ booking` (booked vs Ollama) and `Δ outside` (hardware vs
+  Ollama) rather than one net measured − booked figure: a ledger over-booking
+  by 1.7 GB against 1.5 GB of VRAM held outside Ollama nets to −0.2 GB, which
+  reads as a rounding artifact rather than as two unrelated errors. The net
+  figure is retained only as a fallback when residency is unknown.
+- **The watchdog's `Checked` row rendered in UTC** while every other clock on
+  the dashboard rendered local time, making a healthy watchdog look a full
+  timezone offset stale next to the request trace.
+- `release()` of a committed reservation now frees what the model is actually
+  booked at rather than what was originally reserved, so a booking trued down
+  since commit cannot drift `allocated` below the truth.
 - **`:latest`-normalised model names resolve against the registry.** Ollama
   reports `foo` and `foo:latest` interchangeably; the VRAM estimator matched
   only the literal string, so a model declared one way and reported the other
   silently took the default estimate instead of its configured size.
-- **The VRAM ledger's help overlay no longer swallows its own key bindings.**
+- **The dashboard's help overlay no longer swallows its own key bindings.**
   The overlay captured the keys it was documenting, so the one screen that
   tells you which keys exist was the one screen where they did not work.
 - **A negative measured-vs-booked delta is labelled over-booking, not

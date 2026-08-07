@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> None:
         print(
             "\nWARNING: swap-burst drives repeated large-model transitions.\n"
             "Sustained high-velocity swapping is the class of event that has\n"
-            "hard-locked this machine before. The 0.5.0 swap brake is designed\n"
+            "hard-locked this machine before. The 0.6.0 swap brake is designed\n"
             "to catch it, but it is newly shipped. Keep --swaps modest and\n"
             "watch temperatures."
         )

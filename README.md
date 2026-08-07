@@ -146,9 +146,56 @@ ollama run llama3.1:8b "Hello, world!"     # transparent proxy
 
 ## Demo
 
-> A recorded TUI walkthrough (VHS/asciinema) is in progress and will land here
-> before launch. Until then, run `bastion-dashboard` against a live broker to
-> see the real-time panels. No screenshot is committed rather than a staged one.
+`bastion-dashboard` against a live broker on a single RTX 5090, under synthetic
+load from [`scripts/demo/generate_load.py`](scripts/demo/generate_load.py) --
+four simulated agents (an interactive CLI session, a research agent, a batch
+ingest, a nightly reindex) contending for one card across three models. Every
+still below is a real capture; nothing here is mocked up.
+
+![BASTION dashboard, standard two-column layout](https://raw.githubusercontent.com/cypwin/bastion/main/docs/demo/dashboard-standard.png)
+
+Three models are resident at 2.2 + 2.8 + 4.8 GB, and each matches the size
+declared for it in config -- so the `Declared` column stays dim. A loud signed
+figure there is the thing to look for: it means admission is approving loads
+against a number the card will not honour.
+
+The queue is 13 deep and stalled at `at_max_concurrent`; the thrashing detector
+has `WARNED` two of the four agents on their swap ratio -- how often consecutive
+requests from that caller ask for a different model.
+
+The VRAM ledger keeps its two error terms apart rather than netting them out.
+`Δ booking` compares what the ledger booked against what Ollama reports
+resident; `Δ outside` compares the hardware total against that same figure. The
++3.6 GB outside is CUDA contexts, cuBLAS workspaces and the desktop compositor
+-- bytes Ollama's `size_vram` never counts. Budgeting as if they were zero is
+how a logical ledger talks itself past a physical limit, which is what
+`gpu.non_ollama_reserve_gb` exists to prevent.
+
+<details>
+<summary>Other layouts -- <code>[1]</code> compact, <code>[3]</code> full, <code>[h]</code> help</summary>
+
+<br>
+
+`[3]` full -- adds the scheduler, watchdog, circuit breaker and a live request
+trace with per-request source and priority tier:
+
+![BASTION dashboard, full three-column layout](https://raw.githubusercontent.com/cypwin/bastion/main/docs/demo/dashboard-full.png)
+
+`[1]` compact -- one column (temps, GPU, models, queue, ledger) for a narrow
+pane:
+
+![BASTION dashboard, compact one-column layout](https://raw.githubusercontent.com/cypwin/bastion/main/docs/demo/dashboard-compact.png)
+
+`[h]` help -- the full key map, including fan control, GPU process kill,
+preload/unload and drain:
+
+![BASTION dashboard help overlay](https://raw.githubusercontent.com/cypwin/bastion/main/docs/demo/dashboard-help.png)
+
+</details>
+
+Reproduce the stills on your own broker with
+[`scripts/demo/capture_screenshots.py`](scripts/demo/README.md) -- it refuses to
+run when nothing answers on the proxy port, by design.
 
 ## Key Features
 
@@ -260,7 +307,9 @@ Report vulnerabilities via [GitHub Private Security Advisory](https://github.com
 - **NVIDIA/Linux only.** GPU safety features depend on `nvidia-smi`. AMD, Apple
   Silicon, Intel Arc, and CPU-only run degraded or unsupported.
 - **Single developer.** No SLA, no third-party security audit, best-effort
-  support. Alpha (`0.5.0a`); API and config may still change.
+  support. First stable release (`0.6.0`) -- breaking changes to the config
+  schema and admin API will come with a major-version bump, but that policy is
+  new and untested.
 - **No published benchmark yet.** Throughput and the before/after stability
   A/B are planned, not shipped -- do not read performance claims into this repo.
 

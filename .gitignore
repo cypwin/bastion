@@ -75,6 +75,18 @@ TO_ADD_TO_DASHBOARD_BUTTONS_OPTION_TO_OPEN_NEW_TMUX.txt
 LATEST_BASTION.md
 interview-aid-chunk-bastion.md
 
+# Raw screen captures dropped into docs/demo/ while iterating on the TUI.
+# Deliberately-named demo assets (dashboard-*.png/svg, *.gif, *.cast) still
+# commit normally — only the camera-roll dumps are ignored, so a `git add -A`
+# cannot sweep megabytes of unnamed stills into the history.
+docs/demo/Screenshot*.png
+
+# Git worktree pointer files. Under the bwrap sandbox these are bind-mounted to
+# /dev/null and surface as character-special files; they do not exist outside
+# it. Mirrors the matching sdist exclude in pyproject.toml.
+config.lock
+config.worktree
+
 # Session-scoped artifacts (transient plans, council runs, visual companions)
 tmp/
 tmp_*.md

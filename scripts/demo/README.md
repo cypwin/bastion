@@ -1,7 +1,15 @@
 # Demo capture
 
-The README's Demo section needs a legible looping GIF of the TUI dashboard.
-This directory holds the recording recipe so it renders the same way every time.
+The README's Demo section ships stills as of 0.6.0 —
+`docs/demo/dashboard-{standard,full,compact,help}.png`, captured against a live
+broker under `generate_load.py`. A looping GIF is still the better artifact for
+showing a swap actually happening. This directory holds both recipes so either
+renders the same way every time.
+
+Raw captures dropped in `docs/demo/` as `Screenshot*.png` are gitignored, so
+iterating on the TUI cannot sweep megabytes of unnamed stills into history;
+rename a capture deliberately (`dashboard-*.png`) to commit it, and check the
+bottom edge for other windows bleeding through before you do.
 
 ## What ships
 
@@ -94,7 +102,7 @@ many to auto-pick (default 3).
 the VRAM budget — pick two that each fit alone but not together, or nothing
 swaps. It is gated behind a confirmation prompt because sustained
 high-velocity swapping is the class of event that has hard-locked this box
-before; the 0.5.0 swap brake is the mitigation, but it is newly shipped. Keep
+before; the 0.6.0 swap brake is the mitigation, but it is newly shipped. Keep
 `--swaps` modest.
 
 The strongest frame is arguably the brake *engaging*: heavy contention, swaps

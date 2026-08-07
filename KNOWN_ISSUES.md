@@ -60,7 +60,7 @@ _(none open — see "Resolved in v0.4.1" below)_
 - **Surfaced by:** a high-concurrency batch run (2026-06-11); filed
   S131 (2026-06-12).
 
-### `_dispatch_error_cleanup` sets grant events without distinguishing failure from grant (RESOLVED, v0.5.0 unreleased)
+### `_dispatch_error_cleanup` sets grant events without distinguishing failure from grant (RESOLVED, shipped in v0.6.0)
 
 - **Location:** `src/bastion/server.py` (`_dispatch_error_cleanup`)
 - **Problem:** Same bug class as the swept-request issue resolved in v0.5
@@ -87,7 +87,7 @@ _(none open — see "Resolved in v0.4.1" below)_
 
 ## Minor
 
-### Unauthenticated admin surface discloses build/config metadata (RESOLVED by ADR-006, v0.5.0 unreleased)
+### Unauthenticated admin surface discloses build/config metadata (RESOLVED by ADR-006, shipped in v0.6.0)
 
 - **Location:** `GET /broker/version` (git SHA, boot time), `GET /broker/catalog`
   (`registry_source` config path — home directory redacted to `~` since S130).

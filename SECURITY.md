@@ -115,11 +115,11 @@ Be honest about what this policy can and cannot promise:
   audited BASTION, and no formal penetration test has been performed.
 - **No signed releases yet.** PyPI Trusted Publishing + PEP 740 attestations
   are planned; verify provenance from the GitHub release and PyPI file page.
-- **Alpha software.** Auth, config, and endpoint surfaces may still change
-  between `0.5.0a` releases.
+- **Young project.** Auth, config, and endpoint surfaces may still change;
+  breaking changes arrive with a major-version bump.
 
 ## Policy currency
 
-This policy was last reviewed on **2026-07-04** for BASTION `0.5.0a`. It is
+This policy was last reviewed on **2026-08-06** for BASTION `0.6.0`. It is
 maintained in the repository and updated as the project evolves; the version
 in `main` is authoritative.

@@ -55,10 +55,10 @@ with SyncBastionClient() as client:
 
 This package versions independently of `bastion-broker` and tracks BASTION's
 **HTTP API**, not the broker's release number. It is developed against
-`bastion-broker >= 0.5.0`. Across breaking API changes, pin both together:
+`bastion-broker >= 0.6.0`. Across breaking API changes, pin both together:
 
 ```
-bastion-broker==0.5.*
+bastion-broker==0.6.*
 bastion-client==0.2.*
 ```
 
