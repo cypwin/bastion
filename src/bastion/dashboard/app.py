@@ -119,6 +119,7 @@ class BastionDashboard(App):
         interval: float = 2.0,
         api_key: str | None = None,
         layout_mode: str = "standard",
+        auto_fan: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -162,8 +163,14 @@ class BastionDashboard(App):
         self._last_process_snapshot: dict[str, Any] | None = None
         self._backoff_until: float = 0.0
 
-        # Auto-fan state
-        self._auto_fan_enabled: bool = False
+        # Auto-fan state. Defaults ON: the capability is already behind
+        # deliberate system setup — fan_control_available() requires a source
+        # install with scripts/, nvidia-settings + X11, and either sudo
+        # NOPASSWD or Coolbits — so anyone who can be affected has already
+        # opted in at the OS level, and _check_auto_fan() is a no-op for
+        # everyone else. Defaulting OFF meant the thermal protection sat idle
+        # until someone found [f]. --no-auto-fan turns it off for a session.
+        self._auto_fan_enabled: bool = auto_fan
         self._auto_fan_state: str = "idle"  # idle | cooling
         self._auto_fan_speed: str | None = None  # applied curve speed, None = BIOS auto
 

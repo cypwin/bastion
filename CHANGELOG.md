@@ -76,6 +76,14 @@ honestly (n=1) in the README and `docs/crash-prevention.md`.
 
 ### Changed
 
+- **The dashboard's CPU-triggered fan curve defaults on.** It previously
+  started disabled, so the thermal protection sat idle until someone found
+  `[f]`. The capability is already gated behind deliberate system setup —
+  `fan_control_available()` requires a source install with `scripts/`,
+  nvidia-settings, X11, and either sudo NOPASSWD or Coolbits — so anyone it can
+  affect has opted in at the OS level, and `_check_auto_fan()` returns
+  immediately for everyone else. `bastion-dashboard --no-auto-fan` starts a
+  session with it off; `[f]` still toggles it at any time.
 - Scheduler swap timing moved to a **monotonic clock**; cold-swap VRAM reservation fails **closed** on a transient `nvidia-smi` miss (blind on the dangerous path = stop), degrading to the velocity brake only after K consecutive misses.
 - **`always_allowed` governs admission only, not accounting.** Such models are
   still never refused and never evicted, but they are counted in the VRAM

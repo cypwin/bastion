@@ -374,7 +374,10 @@ async def test_action_fan_control_toggle_auto_flips_flag() -> None:
     """toggle-auto must flip _auto_fan_enabled and not call set_fan_speed."""
     with patch("bastion.dashboard.app.set_fan_speed") as set_fan:
         async with _mounted_dashboard() as (app, _pilot, runner):
-            assert app._auto_fan_enabled is False
+            # Pin the starting state rather than inheriting the constructor
+            # default — this covers the toggle, not what it starts at. The
+            # default is pinned in test_dashboard_auto_fan_default.py.
+            app._auto_fan_enabled = False
             runner.next_value = "toggle-auto"
             app.action_fan_control()
             assert app._auto_fan_enabled is True

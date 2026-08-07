@@ -77,6 +77,15 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="Samples kept in history deques (default: 120)",
     )
+    parser.add_argument(
+        "--no-auto-fan",
+        dest="auto_fan",
+        action="store_false",
+        help="Start with the CPU-triggered GPU fan curve disabled. It is on by "
+        "default, and is a no-op unless fan control is actually available "
+        "(source install + nvidia-settings + X11 + sudo NOPASSWD or Coolbits). "
+        "Toggle it any time with [f].",
+    )
 
     args = parser.parse_args(argv)
 
@@ -98,6 +107,7 @@ def main(argv: list[str] | None = None) -> None:
         interval=args.interval,
         api_key=args.api_key,
         layout_mode=args.layout,
+        auto_fan=args.auto_fan,
     )
     app.run()
 
