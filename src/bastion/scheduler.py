@@ -352,6 +352,22 @@ class Scheduler:
 
         Returns True if any request was dispatched.
         """
+        # Reconcile BEFORE either bail-out below. Ollama's keep_alive timers
+        # expire *after* the work that loaded the models drains away, so the
+        # ticks that most need to release a stale booking are exactly the ones
+        # with nothing to dispatch. Reconciling only on ticks that have work
+        # left a phantom allocation standing for the entire idle period —
+        # invisible from the queue, but every caller that reads the budget
+        # outside a tick (/broker/status, /broker/preload, A2A lease admission)
+        # saw the understated figure and could refuse a load there was room for.
+        # An unsafe GPU must not starve it either: accounting is not gated on
+        # thermal state. The residency cache TTL bounds the cost to one
+        # /api/ps per second however fast the loop spins.
+        if self.vram_manager is not None:
+            await self.vram_manager.reconcile(
+                await self.vram.residency_cache.get_resident_models()
+            )
+
         if self.queue.is_empty:
             return False
 
@@ -367,13 +383,14 @@ class Scheduler:
         dispatched_any = False
         max_concurrent = self.config.scheduler.max_concurrent_dispatches
         current_inflight = self._inflight_count_fn()
+        # Re-read residency for the dispatch decision rather than reusing the
+        # value reconciled with at the top of the tick: check_gpu_safe() shells
+        # out to nvidia-smi and is allowed up to 5s, which is well past the
+        # residency cache TTL. Dispatching on a pre-nvidia-smi snapshot would
+        # decide co-residency from data the swap window may have invalidated.
+        # Within the TTL this is a free cache hit, so it costs an extra
+        # /api/ps only when the reading it replaces was genuinely stale.
         resident_models = await self.vram.residency_cache.get_resident_models()
-
-        # Reconcile VRAMManager ledger with actual Ollama state.
-        # Catches Ollama auto-unloads (keep_alive timeout) and failed loads
-        # that left stale allocations blocking the VRAM budget.
-        if self.vram_manager is not None:
-            await self.vram_manager.reconcile(resident_models)
 
         # State unknown (Ollama unreachable). Reconcile above was a no-op so
         # the ledger is preserved. Bail out of this tick rather than make
