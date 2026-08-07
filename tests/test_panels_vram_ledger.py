@@ -331,3 +331,86 @@ async def test_falls_back_to_net_delta_without_a_residency_figure() -> None:
         assert "Δ overhead" in text
         assert "-2.0GB" in text
         assert "non-Ollama procs" not in text
+
+
+# ---------------------------------------------------------------------------
+# Δ booking tolerance — derived from the ledger's true-up policy
+# ---------------------------------------------------------------------------
+
+
+class TestBookingTrueUpTolerance:
+    """reconcile() leaves any per-model booking within VRAM_TRUE_UP_MIN_BYTES
+    of Ollama's measured size uncorrected. With N models resident the ledger
+    total can legitimately sit up to N x that from Ollama's total, so the panel
+    must not report that band as an error it is the ledger's policy to allow.
+    """
+
+    @staticmethod
+    def _ledger(models: dict[str, float], allocated_gb: float) -> dict:
+        GIB = 1024 ** 3
+        return {
+            "total_bytes": int(32 * GIB),
+            "safety_margin_bytes": int(3.2 * GIB),
+            "allocated_bytes": int(allocated_gb * GIB),
+            "reserved_bytes": 0,
+            "available_bytes": int(17.5 * GIB),
+            "active_reservations": 0,
+            "model_allocations": {
+                name: int(gb * GIB) for name, gb in models.items()
+            },
+        }
+
+    def _booking_row(self, ledger: dict, ollama_gb: float, measured_mb: float) -> str:
+        """Rendered panel text. The Δ booking captions are unique to that row,
+        so matching against the whole table cannot collide with another."""
+        panel = VRAMLedgerPanel()
+        table = panel.render_data(
+            ledger, measured_used_mb=measured_mb, ollama_resident_gb=ollama_gb
+        )
+        return _all_text(table)
+
+    def test_sub_tolerance_gap_across_three_models_is_not_flagged(self) -> None:
+        """The demo capture: 2.2 + 2.8 + 4.8 booked against 9.9 resident.
+
+        0.1 GB under three models' 64 MB each — inside policy, so it must not
+        render as a red UNDER-booking.
+        """
+        ledger = self._ledger(
+            {"granite4.1:3b": 2.2, "nuextract:latest": 2.8, "llama3.1:8b": 4.8},
+            allocated_gb=9.8,
+        )
+        row = self._booking_row(ledger, ollama_gb=9.9, measured_mb=13.6 * 1024)
+        assert "UNDER-booked" not in row
+        # The real figure is still shown — rounding it away would be its own
+        # dishonesty; only the styling and the caption change.
+        assert "-0.1GB (within true-up tolerance)" in row
+
+    def test_gap_beyond_the_derived_tolerance_is_still_flagged(self) -> None:
+        """One model, 0.5 GB under — well past 64 MB. Still an error."""
+        ledger = self._ledger({"llama3.1:8b": 4.8}, allocated_gb=4.8)
+        row = self._booking_row(ledger, ollama_gb=5.3, measured_mb=7.0 * 1024)
+        assert "UNDER-booked" in row
+
+    def test_tolerance_scales_with_resident_model_count(self) -> None:
+        """A gap tolerated at four models is an error at one.
+
+        Guards the derivation itself: a flat floor would treat both the same.
+        """
+        gap_gb = 0.2  # > 1x64MB, < 4x64MB
+
+        one = self._ledger({"a": 4.0}, allocated_gb=4.0)
+        assert "UNDER-booked" in self._booking_row(
+            one, ollama_gb=4.0 + gap_gb, measured_mb=6.0 * 1024
+        )
+
+        four = self._ledger(
+            {"a": 4.0, "b": 4.0, "c": 4.0, "d": 4.0}, allocated_gb=16.0
+        )
+        assert "UNDER-booked" not in self._booking_row(
+            four, ollama_gb=16.0 + gap_gb, measured_mb=18.0 * 1024
+        )
+
+    def test_exact_agreement_still_reads_as_a_match(self) -> None:
+        ledger = self._ledger({"a": 4.0, "b": 4.0}, allocated_gb=8.0)
+        row = self._booking_row(ledger, ollama_gb=8.0, measured_mb=9.5 * 1024)
+        assert "matches Ollama" in row

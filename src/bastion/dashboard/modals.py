@@ -338,6 +338,15 @@ class FanControlModal(ModalScreen[str]):
     #fan-row-low Button, #fan-row-high Button, #fan-row-actions Button {
         margin: 0 1;
     }
+
+    /* Label defaults to width: auto, which sizes the widget to its text and
+       lets the dialog clip the overflow. The auto-trigger detail runs to 74
+       cells against 54 of content, so it lost its tail mid-word — including
+       the GPU-safe floor and the speed actually applied. Full width makes it
+       wrap instead. */
+    #fan-auto-detail {
+        width: 100%;
+    }
     """
 
     def compose(self) -> ComposeResult:
@@ -373,7 +382,10 @@ class FanControlModal(ModalScreen[str]):
                     yield Button("100%", id="fan-100", variant="error")
                     yield Button("Auto", id="fan-auto", variant="success")
                 yield Label("")
-                yield Label(f"Auto-trigger: {auto_status}{auto_detail}")
+                yield Label(
+                    f"Auto-trigger: {auto_status}{auto_detail}",
+                    id="fan-auto-detail",
+                )
                 with Horizontal(id="fan-row-actions"):
                     yield Button(
                         f"Auto-trigger: {auto_status}",

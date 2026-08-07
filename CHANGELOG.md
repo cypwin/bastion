@@ -86,6 +86,31 @@ honestly (n=1) in the README and `docs/crash-prevention.md`.
   in exchange for an honest one.
 
 ### Fixed
+- **The ledger is reconciled on idle ticks, not only on ticks with work.**
+  `_process_tick` returned on `queue.is_empty` before reaching `reconcile()`,
+  and Ollama's `keep_alive` timers expire *after* the work that loaded the
+  models drains — so the ticks that most needed to release a stale booking
+  were exactly the ones that skipped it. An idle broker held a phantom
+  allocation (observed: 15.6 GB of a 32 GB card with nothing resident) until
+  the next request arrived and quietly healed it. Every caller reading the
+  budget outside a tick — `/broker/status`, `/broker/preload`, A2A lease
+  admission — saw the understated figure and could refuse a load there was
+  room for. Reconciliation now runs before both bail-outs, so a persistently
+  unsafe GPU cannot starve it either; the residency cache TTL still bounds it
+  to one `/api/ps` per second.
+- **`Δ booking` derives its tolerance from the ledger's own true-up policy.**
+  `reconcile()` deliberately leaves a per-model booking within
+  `VRAM_TRUE_UP_MIN_BYTES` (64 MB) of Ollama's measured size alone, so with N
+  models resident the total can sit up to N × that away while every individual
+  booking is correct by design. The panel compared against a flat 50 MB floor —
+  smaller than a single model's tolerance — and captioned the difference as a
+  red `UNDER-booked`, accusing the ledger of following its own policy. The real
+  figure is still shown; only the caption and styling change.
+- **The fan modal's auto-trigger line wraps instead of clipping.** At 74 cells
+  against 54 of dialog content, and with `Label` defaulting to `width: auto`,
+  the line ended mid-word at `GPU-s` — hiding both the GPU-safe floor and the
+  speed actually applied. The screen documenting the thresholds was the one
+  screen that would not show them.
 - **The VRAM Ledger panel does not let opposite-sign errors cancel.** It
   reports `Ollama`, `Δ booking` (booked vs Ollama) and `Δ outside` (hardware vs
   Ollama) rather than one net measured − booked figure: a ledger over-booking

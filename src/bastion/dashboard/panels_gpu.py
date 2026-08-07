@@ -17,6 +17,7 @@ from bastion.dashboard.helpers import (
     vram_bar,
 )
 from bastion.dashboard.widgets import BastionPanel
+from bastion.vram import VRAM_TRUE_UP_MIN_BYTES
 
 
 class GPUPanel(BastionPanel):
@@ -106,15 +107,30 @@ def delta_text(
     negative_style: str,
     zero: str,
     zero_style: str,
+    tolerance: int = 0,
+    tolerated: str | None = None,
+    tolerated_style: str = "dim",
 ) -> Text:
     """Render a signed ledger delta with a caption that matches its sign.
 
-    Three-way rather than two-way: a delta of zero is agreement between two
-    figures, which is a different statement from a small discrepancy in either
-    direction, and the caption has to say so.
+    Three-way rather than two-way on sign: a delta of zero is agreement between
+    two figures, which is a different statement from a small discrepancy in
+    either direction, and the caption has to say so.
+
+    ``tolerance`` adds a fourth state for a gap the ledger has deliberately
+    chosen not to close. The real figure is still shown — rounding it away
+    would be its own dishonesty — but it is styled as unremarkable rather than
+    as an error, because it is the documented behaviour of the component the
+    row is reporting on.
     """
     if abs(delta) < LEDGER_DELTA_NOISE_BYTES:
         return Text(f"{format_bytes_gb(0)} ({zero})", style=zero_style)
+    if tolerated is not None and abs(delta) < tolerance:
+        sign = "+" if delta > 0 else "-"
+        return Text(
+            f"{sign}{format_bytes_gb(abs(delta))} ({tolerated})",
+            style=tolerated_style,
+        )
     if delta > 0:
         return Text(f"+{format_bytes_gb(delta)} ({positive})", style=positive_style)
     return Text(f"-{format_bytes_gb(abs(delta))} ({negative})", style=negative_style)
@@ -262,11 +278,23 @@ class VRAMLedgerPanel(BastionPanel):
             # Ledger vs Ollama: is what we booked what the models actually took?
             # Under-booked is the dangerous direction — admission is working
             # from a smaller number than the card is really giving up.
+            #
+            # Tolerance is derived from the ledger's own true-up policy rather
+            # than picked: reconcile() leaves any per-model booking within
+            # VRAM_TRUE_UP_MIN_BYTES of Ollama's measured size alone, so with N
+            # models resident the total can sit up to N × that away while every
+            # individual booking is correct BY DESIGN. A flat floor smaller than
+            # one model's tolerance made a three-model residency report a red
+            # UNDER-booking for a gap the ledger had deliberately declined to
+            # close — the panel accusing the ledger of the ledger's own policy.
+            booked_models = ledger.get("model_allocations") or {}
             table.add_row("Δ booking", delta_text(
                 booked - ollama_bytes,
                 positive="over-booked vs Ollama", positive_style="magenta",
                 negative="UNDER-booked vs Ollama", negative_style="red bold",
                 zero="matches Ollama", zero_style="green",
+                tolerance=max(1, len(booked_models)) * VRAM_TRUE_UP_MIN_BYTES,
+                tolerated="within true-up tolerance",
             ))
             # Ollama vs hardware: VRAM on the card that Ollama does not account
             # for at all — compositor, CUDA contexts, other GPU workloads. The
