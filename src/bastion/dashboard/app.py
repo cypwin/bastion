@@ -182,21 +182,29 @@ class BastionDashboard(App):
         yield SafetyLimitsBar(id="safety-bar")
         with Horizontal(id="main"):
             with VerticalScroll(id="left-col"):
+                # Temperatures leads: compact mode renders ONLY this column, so
+                # this is the sole thermal readout at that size. It also owns
+                # the GPU temperature outright — GPUPanel deliberately no longer
+                # prints the number, to avoid showing it twice on one screen.
+                yield TemperaturePanel(id="temperatures")
                 yield GPUPanel(id="gpu")
                 yield ModelsPanel(id="models")
                 yield QueuePanel(id="queue")
                 yield VRAMLedgerPanel(id="vram-ledger")
             with VerticalScroll(id="right-col"):
-                yield TemperaturePanel(id="temperatures")
                 yield MemoryPanel(id="memory")
                 yield NetworkPanel(id="network")
                 yield CPUPanel(id="cpu")
+                # Thrashing sits beside Alerts: both answer "what is wrong right
+                # now", and reading them together beats hunting across columns.
+                # It is also the one variable-height panel here (a row per
+                # tracked agent), and this column has the vertical slack for it.
+                yield ThrashingPanel(id="thrashing")
                 yield AlertPanel(id="alerts")
             with VerticalScroll(id="third-col"):
                 yield SchedulerPanel(id="scheduler")
                 yield WatchdogPanel(id="watchdog")
                 yield CircuitBreakerPanel(id="circuit-breaker")
-                yield ThrashingPanel(id="thrashing")
                 yield TracePanel(id="trace")
                 # Secondary toggle group (spec 7.1): five panels rendered as a
                 # 3+2 two-column sub-grid so the column does not grow too tall.
@@ -243,8 +251,12 @@ class BastionDashboard(App):
         secondary_ids = {
             "a2a-tasks", "leases", "audit-stream", "processes", "correlation",
         }
-        # Always visible in full mode (trace is request history — essential)
-        non_secondary_ids = {"scheduler", "watchdog", "circuit-breaker", "thrashing", "trace"}
+        # Always visible in full mode (trace is request history — essential).
+        # third-col members ONLY: the secondary toggle swaps these out for the
+        # secondary grid, which lives in that column. Listing a panel that sits
+        # in another column would blank it there whenever [t] is pressed —
+        # 'thrashing' moved to right-col and is deliberately absent.
+        non_secondary_ids = {"scheduler", "watchdog", "circuit-breaker", "trace"}
 
         if self._layout_mode == "compact":
             right_col.display = False
@@ -464,6 +476,16 @@ class BastionDashboard(App):
         )
 
         # Update left-col panels
+        temp_panel = self.query_one("#temperatures", TemperaturePanel)
+        temp_panel.update(
+            temp_panel.render_data(
+                cpu_temp=int(cpu_temp) if cpu_temp is not None else None,
+                nvme_temps=nvme_temps,
+                gpu_temp=temp,
+                gpu_ceiling_c=data.get("max_temperature_c", 85),
+            )
+        )
+
         gpu_panel = self.query_one("#gpu", GPUPanel)
         vram_total_mb = data.get("gpu", {}).get("vram_total_mb")
         gpu_ceiling = data.get("max_temperature_c", 85)
@@ -500,17 +522,6 @@ class BastionDashboard(App):
         ))
 
         # Update right-col panels
-        temp_panel = self.query_one("#temperatures", TemperaturePanel)
-        gpu_ceiling = data.get("max_temperature_c", 85)
-        temp_panel.update(
-            temp_panel.render_data(
-                cpu_temp=int(cpu_temp) if cpu_temp is not None else None,
-                nvme_temps=nvme_temps,
-                gpu_temp=temp,
-                gpu_ceiling_c=gpu_ceiling,
-            )
-        )
-
         mem_panel = self.query_one("#memory", MemoryPanel)
         mem_panel.update(mem_panel.render_data(mem_data))
 
@@ -541,6 +552,16 @@ class BastionDashboard(App):
             )
         )
 
+        thrashing_panel = self.query_one("#thrashing", ThrashingPanel)
+        thrashing_panel.update(thrashing_panel.render_data(
+            thrashing,
+            halt_total=counters.get("thrashing_halt_total") if isinstance(counters, dict) else None,
+            reset_epoch=counters.get("reset_epoch") if isinstance(counters, dict) else None,
+        ))
+
+        alert_panel = self.query_one("#alerts", AlertPanel)
+        alert_panel.update(alert_panel.render_data(alerts))
+
         # Update third-col panels
         sched_panel = self.query_one("#scheduler", SchedulerPanel)
         sched_panel.update(sched_panel.render_data(
@@ -557,16 +578,6 @@ class BastionDashboard(App):
 
         cb_panel = self.query_one("#circuit-breaker", CircuitBreakerPanel)
         cb_panel.update(cb_panel.render_data(health_data))
-
-        thrashing_panel = self.query_one("#thrashing", ThrashingPanel)
-        thrashing_panel.update(thrashing_panel.render_data(
-            thrashing,
-            halt_total=counters.get("thrashing_halt_total") if isinstance(counters, dict) else None,
-            reset_epoch=counters.get("reset_epoch") if isinstance(counters, dict) else None,
-        ))
-
-        alert_panel = self.query_one("#alerts", AlertPanel)
-        alert_panel.update(alert_panel.render_data(alerts))
 
         trace_panel = self.query_one("#trace", TracePanel)
         trace_panel.update(trace_panel.render_data(recent))

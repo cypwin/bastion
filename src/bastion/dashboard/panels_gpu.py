@@ -41,8 +41,10 @@ class GPUPanel(BastionPanel):
         table.add_column("key", style="bold", width=8)
         table.add_column("value")
 
-        temp_str = f"{temp}\u00b0C" if temp is not None else "n/a"
-        table.add_row("Temp", Text(temp_str, style=temp_color(temp)))
+        # No numeric Temp row: TemperaturePanel sits directly above this one and
+        # owns the GPU temperature, so printing it here showed the same reading
+        # twice on a single screen. The sparkline below stays \u2014 trend is not
+        # duplicated anywhere, and it reads as history for the figure above.
         table.add_row("VRAM", vram_bar(used, total))
         if pct is not None:
             table.add_row("Usage", Text(f"{pct:.1f}%", style=usage_color(pct)))
@@ -87,6 +89,35 @@ class GPUPanel(BastionPanel):
 # Below this, a declared/measured gap is rounding rather than drift worth
 # drawing the eye to.
 DECLARED_DRIFT_MIN_GB = 0.1
+
+# A ledger delta smaller than this renders as "0.0GB" at one decimal place.
+# Captioning that as over- or under-booking accuses the ledger of an error the
+# reader cannot see in the number — at idle, with nothing resident, every delta
+# is exactly zero and the row would permanently read "over-booked".
+LEDGER_DELTA_NOISE_BYTES = int(0.05 * (1024 ** 3))
+
+
+def delta_text(
+    delta: int,
+    *,
+    positive: str,
+    positive_style: str,
+    negative: str,
+    negative_style: str,
+    zero: str,
+    zero_style: str,
+) -> Text:
+    """Render a signed ledger delta with a caption that matches its sign.
+
+    Three-way rather than two-way: a delta of zero is agreement between two
+    figures, which is a different statement from a small discrepancy in either
+    direction, and the caption has to say so.
+    """
+    if abs(delta) < LEDGER_DELTA_NOISE_BYTES:
+        return Text(f"{format_bytes_gb(0)} ({zero})", style=zero_style)
+    if delta > 0:
+        return Text(f"+{format_bytes_gb(delta)} ({positive})", style=positive_style)
+    return Text(f"-{format_bytes_gb(abs(delta))} ({negative})", style=negative_style)
 
 
 def declared_cell(declared_gb: float | None, measured_gb: float) -> Text:
@@ -231,31 +262,24 @@ class VRAMLedgerPanel(BastionPanel):
             # Ledger vs Ollama: is what we booked what the models actually took?
             # Under-booked is the dangerous direction — admission is working
             # from a smaller number than the card is really giving up.
-            book_delta = booked - ollama_bytes
-            if book_delta >= 0:
-                b_sign, b_caption, b_style = "+", "over-booked vs Ollama", "magenta"
-            else:
-                b_sign, b_caption, b_style = "-", "UNDER-booked vs Ollama", "red bold"
-            table.add_row(
-                "Δ booking",
-                Text(
-                    f"{b_sign}{format_bytes_gb(abs(book_delta))} ({b_caption})",
-                    style=b_style,
-                ),
-            )
+            table.add_row("Δ booking", delta_text(
+                booked - ollama_bytes,
+                positive="over-booked vs Ollama", positive_style="magenta",
+                negative="UNDER-booked vs Ollama", negative_style="red bold",
+                zero="matches Ollama", zero_style="green",
+            ))
             # Ollama vs hardware: VRAM on the card that Ollama does not account
             # for at all — compositor, CUDA contexts, other GPU workloads. The
             # ledger cannot see these bytes; gpu.non_ollama_reserve_gb is the
-            # knob that buys headroom for them.
-            outside = measured_bytes - ollama_bytes
-            table.add_row(
-                "Δ outside",
-                Text(
-                    f"{'+' if outside >= 0 else '-'}"
-                    f"{format_bytes_gb(abs(outside))} (non-Ollama procs)",
-                    style="yellow",
-                ),
-            )
+            # knob that buys headroom for them. A negative value means Ollama
+            # claims more resident than the card reports, which is sensor lag
+            # rather than anything the operator can act on.
+            table.add_row("Δ outside", delta_text(
+                measured_bytes - ollama_bytes,
+                positive="non-Ollama procs", positive_style="yellow",
+                negative="Ollama over-reports", negative_style="dim",
+                zero="nothing outside Ollama", zero_style="dim",
+            ))
         elif measured_bytes is not None:
             # No residency figure (Ollama unreachable, or a caller that does not
             # supply one) — fall back to the net gap rather than inventing a

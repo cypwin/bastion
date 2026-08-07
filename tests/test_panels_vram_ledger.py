@@ -270,6 +270,33 @@ async def test_cancelling_errors_are_no_longer_hidden() -> None:
 
 
 @pytest.mark.asyncio
+async def test_zero_delta_reads_as_agreement_not_over_booking() -> None:
+    """An idle broker must not permanently accuse itself of over-booking.
+
+    With nothing resident, booked − Ollama is exactly zero. Rendered through a
+    two-way sign test that treats ">= 0" as over-booked, the row read
+    "+0.0GB (over-booked vs Ollama)" forever — an error the reader cannot see
+    in the number, because there isn't one.
+    """
+    ledger = _ledger()
+    ledger["allocated_bytes"] = 0
+    ledger["reserved_bytes"] = 0
+    panel = VRAMLedgerPanel()
+    app = _Harness(panel)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        # Nothing loaded; 1.4 GB of compositor/CUDA context on the card.
+        tbl = app.panel.render_data(
+            ledger, measured_used_mb=1.4 * 1024, ollama_resident_gb=0.0
+        )
+        text = _all_text(tbl)
+        assert "0.0GB (matches Ollama)" in text
+        assert "over-booked" not in text
+        # ...while the genuinely non-zero half still reports normally.
+        assert "+1.4GB (non-Ollama procs)" in text
+
+
+@pytest.mark.asyncio
 async def test_under_booking_is_flagged_loudly() -> None:
     """Booking less than Ollama holds is the over-commit direction."""
     ledger = _ledger()

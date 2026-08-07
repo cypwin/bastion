@@ -439,6 +439,29 @@ class TestThrashingPanel:
         # State + Halts + Since + Agents-empty = 4
         assert table.row_count == 4
 
+    def test_reset_epoch_converts_utc_to_local(self) -> None:
+        """`reset_epoch` is ISO-8601 UTC and must be converted, not sliced.
+
+        Slicing out the HH:MM:SS substring printed UTC verbatim beside the
+        local-time clocks elsewhere on the same screen, so a broker started
+        seconds ago showed a "Since" hours in the past.
+        """
+        panel = _make(ThrashingPanel)
+        iso = "2026-08-06T18:28:47.123456+00:00"
+        table = panel.render_data({"detector_state": "OK", "agents": []}, reset_epoch=iso)
+        cells = [str(c) for c in table.columns[1]._cells]  # type: ignore[attr-defined]
+        expected = datetime.fromisoformat(iso).astimezone().strftime("%H:%M:%S")
+        assert expected in cells
+
+    def test_reset_epoch_tolerates_unparseable_value(self) -> None:
+        """Display-only: a bad value degrades to the raw slice, never raises."""
+        panel = _make(ThrashingPanel)
+        table = panel.render_data(
+            {"detector_state": "OK", "agents": []},
+            reset_epoch="definitely-not-a-timestamp",
+        )
+        assert isinstance(table, Table)
+
     def test_render_short_reset_epoch(self) -> None:
         """A reset_epoch shorter than 19 chars is rendered verbatim."""
         panel = _make(ThrashingPanel)

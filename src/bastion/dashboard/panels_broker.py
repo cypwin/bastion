@@ -1,7 +1,7 @@
 """Queue, scheduler, circuit breaker, watchdog, and alert panels."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from rich.table import Table
@@ -15,6 +15,24 @@ from bastion.dashboard.helpers import (
     state_color,
 )
 from bastion.dashboard.widgets import BastionPanel
+
+
+def _local_hms(iso_timestamp: str) -> str:
+    """``HH:MM:SS`` in LOCAL time from an ISO-8601 timestamp.
+
+    Every clock on this dashboard reads local; a raw UTC substring sitting
+    among them reads as a stale component rather than as a different timezone.
+
+    Falls back to the raw ``HH:MM:SS`` slice when the value will not parse — an
+    unconverted label beats a crashed panel, and this is display-only.
+    """
+    try:
+        dt = datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return iso_timestamp[11:19] if len(iso_timestamp) >= 19 else iso_timestamp
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone().strftime("%H:%M:%S")
 
 
 class QueuePanel(BastionPanel):
@@ -286,9 +304,11 @@ class ThrashingPanel(BastionPanel):
             table.add_row("Halts", Text(str(halt_total), style=halt_style))
 
         if reset_epoch:
-            # Show only HH:MM:SS suffix; epoch is helpful but full ISO is noisy
-            label = reset_epoch[11:19] if len(reset_epoch) >= 19 else reset_epoch
-            table.add_row("Since", Text(label, style="dim"))
+            # reset_epoch is ISO-8601 UTC. Slicing out the HH:MM:SS substring
+            # printed that UTC time verbatim beside the local-time clocks
+            # elsewhere on the dashboard, so a broker started seconds ago
+            # appeared to have been up for hours. Parse and convert instead.
+            table.add_row("Since", Text(_local_hms(reset_epoch), style="dim"))
 
         agents = thrashing_data.get("agents", [])
         if not agents:

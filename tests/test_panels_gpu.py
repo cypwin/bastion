@@ -121,9 +121,10 @@ async def test_gpu_panel_empty_data_does_not_raise() -> None:
         await pilot.pause()
         tbl = app.panel.render_data({})
         assert isinstance(tbl, Table)
-        # Even with no data, the header rows for Temp/VRAM/Usage/Power/Safety
-        # must be present (some show "n/a").
-        assert tbl.row_count >= 4
+        # Even with no data the VRAM/Power/Safety rows must be present (some
+        # show "n/a"). Temp is deliberately absent — TemperaturePanel owns the
+        # GPU reading, and printing it here too showed it twice on one screen.
+        assert tbl.row_count >= 3
 
 
 @pytest.mark.asyncio
@@ -217,8 +218,31 @@ async def test_gpu_panel_with_app_history_sparklines() -> None:
             vram_total_mb=32000,
             gpu_ceiling_c=85,
         )
-        # Without history rows we expect ~5 rows; with both vram+temp +6.
-        assert tbl.row_count >= 7
+        # Without history rows we expect ~4 rows; with both vram+temp +6.
+        assert tbl.row_count >= 6
+
+
+@pytest.mark.asyncio
+async def test_gpu_panel_omits_numeric_temp_row() -> None:
+    """The GPU temperature must appear exactly once on screen.
+
+    TemperaturePanel sits directly above this panel and reports GPU temp in its
+    component table. GPUPanel printing it again put the same reading twice on
+    one screen. The *sparkline* stays — trend is not duplicated anywhere.
+    """
+    panel = GPUPanel()
+    app = _Harness(panel)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        tbl = app.panel.render_data(_gpu_hot_payload())
+        labels = [str(c) for c in tbl.columns[0]._cells]  # type: ignore[attr-defined]
+        assert "Temp" not in labels          # no bare numeric row...
+        assert "VRAM" in labels              # ...while its neighbours survive
+        assert "Power" in labels
+        assert "Safety" in labels
+        # The hot payload's 90°C must not be rendered by this panel at all.
+        cells = [str(c) for col in tbl.columns for c in col._cells]  # type: ignore[attr-defined]
+        assert not any("90" in c for c in cells)
 
 
 # ---------------------------------------------------------------------------
