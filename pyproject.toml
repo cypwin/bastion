@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "bastion-broker"
 version = "0.6.0"
-description = "Batch Affinity Scheduler for Throttled Inference on Ollama Networks"
+description = "A single-GPU safety broker for Ollama — serializes model loads and budgets VRAM to prevent crashes on a shared GPU. Not a serving engine."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
