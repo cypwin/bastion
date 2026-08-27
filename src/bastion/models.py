@@ -119,6 +119,13 @@ class ProxyConfig(BaseModel):
             "/api/delete", "/api/copy", "/api/create", "/api/blobs",
         }
     )
+    # Local model-import uploads are exempt from ``max_request_body_bytes``.
+    # /api/blobs/* PUTs carry the multi-GB GGUF blob (streamed straight through,
+    # never buffered); /api/create references it. Without the exemption an import
+    # forces a full broker pause. These paths are local, trusted, and infrequent.
+    body_limit_exempt_paths: set[str] = Field(
+        default_factory=lambda: {"/api/blobs", "/api/create"}
+    )
 
 
 class SwapBrakeConfig(BaseModel):

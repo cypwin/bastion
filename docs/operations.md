@@ -169,6 +169,15 @@ Do not unload a model that has active requests -- check `/broker/status` first.
 3. Add the model entry to your `broker.yaml`
 4. Either restart BASTION or preload the model
 
+> **Importing a local GGUF (`ollama create`) through the broker.** Blob uploads
+> to `/api/blobs/*` are exempt from the request-body cap and streamed straight
+> through, so `ollama create` of a multi-GB model works without pausing BASTION
+> — provided your client talks to the broker on `:11434`. Talking to Ollama
+> **directly on `:11435` will not work**: that port is broker-only by design
+> (an nftables rule RSTs connections from normal shells — see
+> [Troubleshooting: Port 11435 blocked](troubleshooting.md#port-11435-blocked-nftables)),
+> so "just import against Ollama directly" silently fails.
+
 ### Removing a Model
 
 1. Unload the model: `POST /broker/unload`

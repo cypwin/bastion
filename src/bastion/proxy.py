@@ -94,6 +94,7 @@ class OllamaProxy:
         self._scheduled_endpoints = proxy_cfg.scheduled_endpoints
         self._passthrough_endpoints = proxy_cfg.passthrough_endpoints
         self._max_body_bytes = proxy_cfg.max_request_body_bytes
+        self._body_limit_exempt_paths = proxy_cfg.body_limit_exempt_paths
         self._start_time = time.time()
         self._requests_served = 0
         self._model_swaps = 0
@@ -129,11 +130,20 @@ class OllamaProxy:
         """
         path = request.url.path
 
+        # Local model-import uploads (/api/blobs/* PUTs) carry multi-GB GGUF
+        # blobs. Stream them straight to Ollama instead of buffering: reading
+        # the whole body would both trip the body cap below AND spike memory by
+        # gigabytes on the very process meant to keep the host alive. Imports
+        # must not require pausing the broker.
+        if request.method.upper() == "PUT" and self._is_body_exempt(path):
+            return await self._stream_upload_passthrough(request, path)
+
         # Read the request body once
         body = await request.body()
 
-        # Request body size validation
-        if len(body) > self._max_body_bytes:
+        # Request body size validation. Local import/control paths that
+        # legitimately carry large bodies (model create/import) are exempt.
+        if len(body) > self._max_body_bytes and not self._is_body_exempt(path):
             return JSONResponse(
                 {"error": f"Request body too large ({len(body)} bytes, "
                  f"max {self._max_body_bytes})"},
@@ -145,6 +155,10 @@ class OllamaProxy:
             return await self._handle_scheduled(request, path, body)
         else:
             return await self._handle_passthrough(request, path, body)
+
+    def _is_body_exempt(self, path: str) -> bool:
+        """True if ``path`` is a local model-import upload exempt from the body cap."""
+        return any(path.startswith(p) for p in self._body_limit_exempt_paths)
 
     async def _handle_scheduled(
         self, request: Request, path: str, body: bytes,
@@ -623,6 +637,63 @@ class OllamaProxy:
                     await cb.record_failure()
                 error_json = json.dumps({"error": str(e)}).encode() + b"\n"
                 yield error_json
+            finally:
+                self._requests_served += 1
+
+        return StreamingResponse(
+            generate(),
+            media_type="application/x-ndjson",
+        )
+
+    async def _stream_upload_passthrough(
+        self, request: Request, path: str,
+    ) -> StreamingResponse | JSONResponse:
+        """Forward a large model-import upload without buffering its body.
+
+        Local model imports PUT multi-GB GGUF blobs to ``/api/blobs/*``. The
+        default passthrough path reads the whole body into memory, which trips
+        the request-body cap AND spikes RSS by gigabytes on the process whose
+        job is to keep the host alive. This path instead streams the request
+        body straight to Ollama (``request.stream()`` → chunked transfer) and
+        streams the response straight back. The ``Content-Length`` header is
+        dropped by ``_forward_headers`` so httpx frames the upload as chunked.
+        """
+        # Drain mode mirrors _handle_passthrough: only endpoints in the operator
+        # management set stay open. Blob sub-paths (/api/blobs/sha256:…) are not
+        # in that set, so imports are refused mid-drain — consistent with today.
+        if (
+            self._is_draining_fn is not None
+            and self._is_draining_fn()
+            and path not in self._passthrough_endpoints
+        ):
+            return JSONResponse(
+                {"error": "Broker is draining - try again later"},
+                status_code=503,
+            )
+
+        target_url = f"{self._backend_url}{path}"
+        method = request.method.upper()
+        headers = self._forward_headers(request)
+        cb = self.circuit_breaker
+
+        async def generate():
+            try:
+                async with self._http.stream(
+                    method, target_url,
+                    content=request.stream(),
+                    headers=headers,
+                ) as resp:
+                    async for chunk in resp.aiter_bytes():
+                        yield chunk
+                if cb:
+                    await cb.record_success()
+            except Exception as e:
+                logger.error("Streaming upload to %s failed: %s", target_url, e)
+                if cb:
+                    await cb.record_failure()
+                yield json.dumps(
+                    {"error": f"Ollama backend unavailable: {e}"}
+                ).encode() + b"\n"
             finally:
                 self._requests_served += 1
 
