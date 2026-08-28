@@ -18,7 +18,7 @@ broker_status, broker_latency, broker_catalog, broker_intents,
 broker_counters, broker_restart, broker_reset_epoch
 ```
 
-The broker HTTP API evolves. `/broker/status` already added `total_dispatched`, `swap_rate_level`, `stall_*` fields between v0.3 and v0.4. `/broker/counters` shipped `reset_epoch` in WT-C-A-05 (commit `03968ad`). Future endpoints will land. MCP tool schemas describe the wire shape of these endpoints back to AI clients. The question: **when the broker API changes, how do MCP clients know?**
+The broker HTTP API evolves. `/broker/status` already added `total_dispatched`, `swap_rate_level`, `stall_*` fields between v0.3 and v0.4. `/broker/counters` shipped `reset_epoch` in a prior release. Future endpoints will land. MCP tool schemas describe the wire shape of these endpoints back to AI clients. The question: **when the broker API changes, how do MCP clients know?**
 
 Three credible mechanisms:
 
@@ -34,7 +34,7 @@ Two real failure modes shape the decision:
 
 1. **Schema field rename:** `swap_rate_level` becomes `swap_rate_category`. Existing AI clients break silently if they string-match the value but break loudly if they extract a field by name. Either way, the client author needs a signal.
 
-2. **Endpoint deletion:** Hypothetical retirement of `/broker/recent` in favor of `/broker/latency` (which doesn't exist yet — WT-C-A-06). MCP clients still pointing at `broker_recent` should fail loudly, not silently.
+2. **Endpoint deletion:** Hypothetical retirement of `/broker/recent` in favor of `/broker/latency` (a candidate endpoint). MCP clients still pointing at `broker_recent` should fail loudly, not silently.
 
 ## Decision
 

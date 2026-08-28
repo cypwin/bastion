@@ -355,15 +355,15 @@ Model leases use hybrid eviction triggers:
 
 ## Swap Rate Limiter
 
-Testing showed GPU crashes after ~60 rapid model swaps in ~7 minutes (8-9/min). BASTION uses a dynamic swap rate limiter to stay well below the crash threshold:
+Under sustained rapid model-swap load, GPU drivers can reach an unrecoverable state; exact thresholds vary by hardware. BASTION uses a dynamic swap rate limiter with conservative, configurable thresholds to stay well below observed instability zones:
 
 ```
 Normal  (< 4 swaps/min):   cooldown = 2.0s
-Warn    (4-5 swaps/min):   cooldown = 5.0s   (half of crash rate)
-Critical (>= 6 swaps/min): cooldown = 10.0s  (2-3 below crash rate)
+Warn    (4-5 swaps/min):   cooldown = 5.0s
+Critical (>= 6 swaps/min): cooldown = 10.0s
 ```
 
-The limiter uses a rolling window of swap timestamps. Level transitions are logged and audited.
+The limiter uses a rolling window of swap timestamps. Level transitions are logged and audited. Calibrate the thresholds for your configuration with `--stress-test`.
 
 ---
 

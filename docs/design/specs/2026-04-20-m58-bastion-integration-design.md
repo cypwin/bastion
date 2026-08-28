@@ -1,18 +1,17 @@
-# M58 BASTION Integration — Complexity Routing & Thrashing Detection
+# BASTION Integration — Complexity Routing & Thrashing Detection
 
 > **Date:** 2026-04-20
 > **Status:** Approved
-> **Source:** internal design handoff
-> **Scope:** BASTION-side implementation for M58 Smart Local Offloading
+> **Scope:** BASTION-side implementation for smart local offloading
 
 ---
 
 ## 1. Problem Statement
 
-The M58 design introduces smart offloading — routing sub-tasks (summarization,
+This design introduces smart offloading — routing sub-tasks (summarization,
 classification, advisory composition) to local LLMs via BASTION instead of
-consuming Claude API tokens. The client-side is complete (D0-D5 implemented).
-BASTION needs to:
+consuming Claude API tokens. The client-side implementation is already
+complete. BASTION needs to:
 
 1. Route requests to the right model based on task complexity
 2. Reject tasks that should go to Claude, not local models
@@ -29,7 +28,7 @@ BASTION needs to:
 | Override notification | Response headers only (`X-Model-Requested`, `X-Model-Routed`, `X-Routing-Reason`) | Non-breaking, works for streaming and non-streaming |
 | Token count headers | Non-streaming only; streaming captured in audit log | Trailing HTTP headers have poor client support |
 | Thrashing response | Configurable: warn-only (default) or strict (halt) | Safe for dev, protective for production |
-| Thrashing thresholds | Data-informed from RTX 5090 crash investigation | Aligned with existing global swap rate thresholds |
+| Thrashing thresholds | Data-informed from underlying GPU crash investigation | Aligned with existing global swap rate thresholds |
 | Batch/keep_alive handling | No extra work — existing protections sufficient | Ollama respects keep_alive, BASTION protects in-flight models |
 
 ## 3. Feature 1: Complexity-Based Model Routing
@@ -176,7 +175,9 @@ Emitted when the thrashing detector issues a warn or halt verdict:
 
 ### 6.1 Motivation
 
-The RTX 5090 crash investigation established empirical thresholds:
+GPU crash investigation established indicative swap-rate thresholds (based on
+limited testing; exact values vary by hardware — calibrate with
+`--stress-test`):
 
 | Swap Rate | Observed Behavior |
 |-----------|-------------------|
@@ -185,9 +186,10 @@ The RTX 5090 crash investigation established empirical thresholds:
 | 6-8 swaps/min | Danger zone — nvidia-smi timeouts |
 | > 8 swaps/min | **Crash zone — system reboots within 4-6 min** |
 
-Root cause crash: 175 model swaps in 7 minutes (25/min) from unbatched jury
-evaluation. D0 fixed this on the client side, but BASTION should also detect
-and prevent poorly-batched access patterns from any client.
+Testing revealed that poorly-batched model-selection patterns from a client
+can destabilize the GPU under load. Client-side fixes address this on the
+calling side, but BASTION should also detect and prevent poorly-batched
+access patterns from any client.
 
 ### 6.2 Architecture
 
@@ -320,7 +322,7 @@ remaining cooloff time.
 - Audit log: `EVENT_REQUEST_COMPLETE` contains new fields
 - Thrashing + scheduler: rapid alternating model requests → warn/halt emitted
 
-## 10. Verification Checklist (from M58 Handoff)
+## 10. Verification Checklist
 
 - [ ] BASTION routes `X-Task-Complexity: simple` to configured fast model
 - [ ] BASTION routes `X-Task-Complexity: moderate` to configured quality model

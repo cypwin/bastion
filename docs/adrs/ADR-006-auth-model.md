@@ -40,7 +40,7 @@ Concretely:
 
 4. **Token presented as `Authorization: Bearer <token>`.** The existing `verify_admin`/`verify_a2a` helpers gain a third path (after FastAPI's existing query-param + cookie fallbacks): inspect the `Authorization` header and accept a token whose constant-time-compared digest matches the on-disk token's digest.
 
-5. **Call-7 systemd unit replaces sudo path.** Drop the `sudo -n systemctl restart` shell-out. The replacement: a `bastion-restart.service` systemd unit that the running broker can invoke via the system-bus DBus interface, OR an in-process `os.execvp(sys.argv)` self-restart triggered by a signed control request on `POST /broker/control/restart`. Selection between the two is a v0.5 implementation decision; either is acceptable; the sudo path is not.
+5. **Systemd integration replaces sudo path.** Drop the `sudo -n systemctl restart` shell-out. The replacement: a `bastion-restart.service` systemd unit that the running broker can invoke via the system-bus DBus interface, OR an in-process `os.execvp(sys.argv)` self-restart triggered by a signed control request on `POST /broker/control/restart`. Selection between the two is a v0.5 implementation decision; either is acceptable; the sudo path is not.
 
 6. **Rate limit on auth failures.** `verify_admin` already returns 401 on bad tokens; add a per-IP rolling-window counter that escalates to 30s lockout after 5 consecutive failures. Operators can disable via `auth.lockout.enabled: false`.
 
@@ -52,7 +52,7 @@ Concretely:
 
 - Single-operator workstation installs see no auth friction — loopback exemption preserves the current "double-click and go" UX.
 - Non-loopback exposure becomes a deliberate, auth-gated decision rather than a default.
-- Call-7 systemd-unit replacement closes the "sudo for restart" hole permanently. The dashboard no longer needs sudo grants.
+- The systemd-unit replacement closes the "sudo for restart" hole permanently. The dashboard no longer needs sudo grants.
 - MCP adapter (ADR-007) authenticates with the same token; no parallel auth scheme to maintain.
 - `bastion init` becomes the canonical first-run command; documented in `docs/getting-started.md` and `docs/security.md`.
 
@@ -95,7 +95,7 @@ Code surfaces touched in v0.5:
 
 Token format: `bst_` prefix + 256-bit base64url (no padding). Length 47 chars total. Constant-time compare via `hmac.compare_digest`.
 
-Call-7 implementation decision (2026-07-02): the in-process self-restart
+Implementation decision (2026-07-02): the in-process self-restart
 was selected over the DBus/systemd-unit variant. `POST /broker/control/restart`
 (202, audited, admin-gated) SIGTERMs the process after the response is
 flushed; uvicorn drains gracefully; `__main__` then re-execs the original

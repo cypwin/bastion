@@ -5,6 +5,7 @@
 
 ## Goal
 
+<!-- doc-lint: allow ON_MY_MACHINE common software idiom in quotes, not host provenance -->
 Take BASTION from "works on my machine" to "a stranger can install it from PyPI,
 validate their hardware, and run it safely" — without rushing, across multiple sessions.
 
@@ -54,9 +55,9 @@ working repo for internal reference but are excluded from the public release.
 | File/Directory | Reason |
 |----------------|--------|
 | `docs/audit/*` (25+ files) | Internal analyst reports — development artifacts, not user-facing |
-| `M58_BASTION_HANDOFF.md` | Session handoff — internal development history |
+| Internal handoff notes | Session handoff — internal development history |
 | `reference/` | Crash investigation raw data — internal forensics |
-| `ROADMAP.md` | References internal sessions S1-S14; replaced by clean public roadmap in README |
+| `ROADMAP.md` | Replaced by clean public roadmap in README |
 
 These directories should be `.gitignore`'d in the public repo (not archived):
 
@@ -67,8 +68,8 @@ These directories should be `.gitignore`'d in the public repo (not archived):
 
 ### Content Principles
 
-- **No session tags** (S1, M58, etc.) in any public-facing text
-- **No references to specific hardware** ("my RTX 5090") — use generic GPU language
+- **No internal session or milestone tags** in any public-facing text
+- **No references to specific personal hardware** — use generic GPU language
 - **No internal jargon without explanation** — define "affinity queue," "VRAM ledger," etc. on first use
 - **Every doc is self-contained** — a user can land on any page and orient themselves
 - **Actionable over explanatory** — "run this command" over "the architecture suggests"
@@ -328,11 +329,6 @@ The three streams are independent and can be tackled across sessions:
 
 Stream 2 and 3 could also be combined into one session since they share the GPU
 profile infrastructure. Stream 1 is fully independent.
-
-Within each session, agent teams can parallelize:
-- Stream 1: one agent per document, review agent for consistency
-- Stream 2: implementation agent + test agent
-- Stream 3: implementation agent + test agent (reuses Stream 2 GPU profiles)
 
 ## What This Does NOT Cover
 

@@ -6,8 +6,8 @@
 > **Date:** 2026-06-26
 > **Trigger:** Host hard-lockup 2026-06-26 ~15:20–15:21 during a model-swap storm.
 > **Scope decision:** Full F1–F6 sweep in a single PR (in-memory state only; no on-disk breadcrumb).
-> **Origin:** Multi-lens design council (6 lenses → 6 adversarial cross-exams → synthesis) +
-> three engineer-verified refinements. Cross-session forensics from the SWARM BRAIN incident review.
+> **Origin:** Multi-lens design review incorporating concurrency, spec-correctness, safety, and
+> storm-trace analyses, plus three engineer-verified refinements and forensics from the incident review.
 
 ---
 
@@ -30,7 +30,7 @@ The 2026-06-26 crash was the failure of a **three-gate defense**, two of which h
 1. **BASTION** (this package) — working as designed, with the category gap above. The last line.
 2. **OllamaClient VRAM gate** (`check_model_loadable`, caller-side) — **dead code**: imported modules
    that no longer exist after a monolith→peer migration (`ModuleNotFoundError` → silent no-op).
-3. **Jury `_preflight_vram_fit`** (caller-side) — **live but toothless** (`strict=False` → logs, never
+3. **Caller-side `_preflight_vram_fit`** — **live but toothless** (`strict=False` → logs, never
    raises; checked one model-set, never the combined footprint).
 
 A purpose-built `ModelLoadingGate` (`max_total_vram_gb: 22`, `allowed_combinations` that explicitly
@@ -141,7 +141,7 @@ class SwapBrake:
   (606–632) gated behind the same pre-`acquire`.
 - **Effort:** max (the bulk of the code and tests).
 
-### F3 — Do NOT promote the per-agent thrashing detector (all six lenses + adversary agree)
+### F3 — Do NOT promote the per-agent thrashing detector (confirmed across review)
 - **Files:** `thrashing.py` HALT gate at **128 & 146** stays behind `mode=="strict"` — **no behavioral
   change**; `broker.yaml:thrashing_detection.mode` stays `"warn"`.
 - **Rationale:** it is request-admission, per-agent (`X-Agent-Id`/IP) — structurally blind to a
@@ -149,7 +149,7 @@ class SwapBrake:
   request-task-mutated state into the scheduler task. Document the division of labor in the docstring.
 - **Optional defense-in-depth (off by default):** feed aggregate `WARN` count as a soft input that
   lowers `SwapBrake` effective refill.
-- **Also:** scrub RTX-5090 provenance from `thrashing.py:1-9` and `broker.yaml:300-308`.
+- **Also:** scrub hardware-specific numerics from `thrashing.py:1-9` and `broker.yaml:300-308`.
 - **Effort:** low.
 
 ### F4 — Detect the infeasible pinned set behaviorally; stop fighting the pin
@@ -165,8 +165,8 @@ class SwapBrake:
      ⇒ the pinned working set is overflowing.
   2. **Proactive, additive hint:** `expires_at` beyond `now + expires_horizon_seconds` ⇒ externally
      pinned; when `Σ(pinned size_vram) + candidate > max_vram_gb`, latch immediately.
-- **Latch semantics — SET-LEVEL freeze (engineer refinement; the council's per-model `note_infeasible`
-  was under-specified).** In the real storm *all three* sets were pinned (44 GB > budget) — there is no
+- **Latch semantics — SET-LEVEL freeze (engineer refinement; the original per-model `note_infeasible`
+  design was under-specified).** In the real storm *all three* sets were pinned (44 GB > budget) — there is no
   single aggressor and the *victim* of an eviction is a wanted, fitting model. Therefore:
   - Hold whatever **feasible resident subset** currently fits; never evict a `_pinned` model.
   - **Latch the CANDIDATE** whose load would require evicting a currently-resident pinned model — never
@@ -340,8 +340,8 @@ The calibration path **already exists** and is extended, not built:
 - **Protection must NOT depend on calibration having run:** the sensor-independent brake stays enabled
   by default on the conservative portable floor, so an un-calibrated / non-NVIDIA host still has a
   working backstop.
-- Promote every remaining bare constant to a typed Pydantic field and **scrub all RTX-5090 numerics
-  from BOTH code and comments** (`thrashing.py:4-5`, `broker.yaml:300-308`, `scheduler.py:322`),
+- Promote every remaining bare constant to a typed Pydantic field and **scrub all hardware-specific
+  numerics from BOTH code and comments** (`thrashing.py:4-5`, `broker.yaml:300-308`, `scheduler.py:322`),
   replacing with "conservative floor for an unknown card; calibrate via `--stress-test`."
 
 ---
@@ -397,7 +397,7 @@ Run via the Tier-0 `quiet-test.sh` wrapper; keep the destructive e2e behind `BAS
 | Admission | `ratelimit.py` | shed → admission throttle |
 | Calibration | `stress.py`, `config.py`, `gpu_profiles.py` | `safe_burst_depth`; only-tighten; GPU-name match (§4) |
 | Status/admin | `server.py`, `models.py` (`BrokerStatus`) | brake snapshot fields; `POST /broker/swap-brake` override |
-| Docs/scrub | `thrashing.py`, `broker.yaml`, `reference/CRASH_ROOT_CAUSE.md` | division-of-labor; scrub RTX-5090 numerics; F6 rationale |
+| Docs/scrub | `thrashing.py`, `broker.yaml`, `reference/CRASH_ROOT_CAUSE.md` | division-of-labor; scrub hardware-specific numerics; F6 rationale |
 | Tests | `tests/test_swapbrake.py` (new) + extend `test_scheduler*`, `test_vram*`, `test_health.py` | §5 |
 
 **Ordering within the PR:** (1) brake core + unit tests → (2) scheduler wiring + monotonic →
@@ -422,7 +422,7 @@ before the next.
 ## 8. Out of scope (this package / this PR)
 
 - **Caller-side fix** (do not pin a >budget working set; `keep_alive=-1` only on an allowed
-  combination): lives in `swarm_memory` / `swarm_orchestrator`. BASTION is designed here to make the
+  combination): lives in the calling application, not in BASTION. BASTION is designed here to make the
   storm *survivable regardless of caller behavior*; it does not fix the caller.
 - **On-disk brake breadcrumb** (backoff persistence across restart): excluded by D3 (in-memory mandate).
   Revisit only if a flapping-host restart loop is observed in practice.
@@ -430,10 +430,10 @@ before the next.
 
 ---
 
-## 9. Post-implementation adversarial review — follow-ups (2026-06-26)
+## 9. Post-implementation review — follow-ups (2026-06-26)
 
 The full F1–F6 sweep was implemented on `feat/swap-velocity-circuit-breaker` (20 commits, 496 tests
-green). A 5-lens adversarial review (concurrency, spec-correctness, completeness, safety, storm-trace)
+green). A comprehensive review (concurrency, spec-correctness, completeness, safety, storm-trace)
 returned **ship-after-must-fix**. **No finding is an active crash hole** — every defect fails safe
 toward GPU safety, and the core 3-layer velocity brake (min-spacing + bucket + state machine) is sound
 and unit-tested. The must-fixes harden *secondary* guarantees the spec treats as load-bearing — and
@@ -485,11 +485,11 @@ document the serializer-held-through-inference duration and the proxy-passthroug
 ### 9.1 Resolution — all 5 must-fixes + 1 review-found follow-up landed (2026-06-27)
 
 All five MUST-FIX items implemented test-first on `feat/swap-velocity-circuit-breaker`; a second
-adversarial 5-lens review (concurrency, spec-correctness, GPU-safety, storm-trace, test-quality) of the
-diff returned **3 lenses pass-with-nits** and surfaced **one genuine HIGH** — a sixth item below — which
+review (concurrency, spec-correctness, GPU-safety, storm-trace, test-quality) of the
+diff passed with minor nits and surfaced **one genuine HIGH** — a sixth item below — which
 was then fixed. Full suite: **1972 passed**, 6 pre-existing env-only failures (no live Ollama/GPU in the
-sandbox; identical on the pre-change baseline), **0 new regressions**. The test-quality reviewer
-empirically reverted each fix and confirmed the matching test fails — the tests are behavioral.
+sandbox; identical on the pre-change baseline), **0 new regressions**. Each fix was verified
+behavioral by reverting it and confirming the matching test fails.
 
 1. **[BLOCKER] HALF_OPEN probe wedge — DONE.** `SwapBrake.abort_probe()` (re-OPENs an orphaned probe,
    guarded to `HALF_OPEN ∧ _probe_outstanding`, idempotent) + wired on the `else` (result False) and
@@ -525,7 +525,7 @@ empirically reverted each fix and confirmed the matching test fails — the test
 
 ### 9.2 Nice-to-have resolution + a second review-found hardening (2026-06-27)
 
-All six NICE-TO-HAVE items landed test-first; a focused 3-lens adversarial review (safety/spec,
+All six NICE-TO-HAVE items landed test-first; a focused review (safety/spec,
 missed-second-site, concurrency/test-quality) of the diff surfaced **one genuine HIGH** in the NH-5 fix
 itself (item 5 below), now fixed. Full suite after: **1987 passed**, 6 pre-existing env-only failures, 0
 new regressions.

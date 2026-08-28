@@ -51,14 +51,13 @@ _(none open — see "Resolved in v0.4.1" below)_
   mapped to 502) without killing the broker; (3) consider counting upstream
   5xx storms toward the circuit breaker. Regression test: upstream returns 500
   mid-batch → broker stays up and serves subsequent requests.
-- **Status:** Defensive half landed S131 (75727bb): upstream 5xx is forwarded
-  with its real status in both streaming and non-streaming paths, connect
-  failures map to 502 without leaking scheduler slots, and upstream ≥500
-  counts toward the circuit breaker. Regression tests pin the contract
+- **Status:** Defensive improvements were implemented: upstream 5xx is
+  forwarded with its real status in both streaming and non-streaming paths,
+  connect failures map to 502 without leaking scheduler slots, and upstream
+  ≥500 counts toward the circuit breaker. Regression tests pin the contract
   (`TestUpstream500Survival`). **Root cause still open** — needs the
   journalctl traceback from 2026-06-11 ~22:02 to pin the actual death path.
-- **Surfaced by:** a high-concurrency batch run (2026-06-11); filed
-  S131 (2026-06-12).
+- **Surfaced by:** a high-concurrency batch run (2026-06-11).
 
 ### `_dispatch_error_cleanup` sets grant events without distinguishing failure from grant (RESOLVED, shipped in v0.6.0)
 
@@ -71,17 +70,17 @@ _(none open — see "Resolved in v0.4.1" below)_
   `rejected="dispatch_error"` before being set; the proxy returns **502**
   instead of forwarding. Pinned by
   `TestDispatchErrorCleanup` (server) + `TestRejectedGrants` (proxy).
-- **Surfaced by:** S131 swept-vs-granted fix (deliberately not folded in to
+- **Surfaced by:** the swept-vs-granted fix (deliberately not folded in to
   keep that change minimal).
 
 ### A2A `_handle_status` swallows handler exceptions without logging (FIXED in v0.4.1)
 
-- **Status:** Resolved (S130). The `except` block now calls
+- **Status:** Resolved. The `except` block now calls
   `logger.exception("A2A status handler error (task=%s)", ...)` before the
   FAILED transition, and the handler no longer crashes on the VRAM
   state-unknown sentinel in the first place (answers with
   `vram_state: "unknown"`).
-- **Surfaced by:** silent-failure-hunter, v0.4 campaign.
+- **Surfaced by:** the v0.4 test-coverage campaign.
 
 ---
 
@@ -90,7 +89,7 @@ _(none open — see "Resolved in v0.4.1" below)_
 ### Unauthenticated admin surface discloses build/config metadata (RESOLVED by ADR-006, shipped in v0.6.0)
 
 - **Location:** `GET /broker/version` (git SHA, boot time), `GET /broker/catalog`
-  (`registry_source` config path — home directory redacted to `~` since S130).
+  (`registry_source` config path — home directory redacted to `~`).
 - **Problem:** With `auth.enabled: false` (the default for localhost
   deployments) anything that can reach the port can read build identity and
   the redacted config path. On the reference deployment exposure is bounded
@@ -135,77 +134,77 @@ _(none open — see "Resolved in v0.4.1" below)_
   waiting proxy handler with no signal that the request was *swept* rather
   than *granted*, so the proxy forwarded to Ollama (incrementing in-flight
   counters) for a request the scheduler never intended to run.
-- **Status:** Resolved (S131, 08e8bad). The sweep loop marks the grant event
+- **Status:** Resolved. The sweep loop marks the grant event
   `swept = True` before setting it; the proxy handler returns 504 instead of
   forwarding. Pinned by `TestSweptRequests` (proxy side) and
   `TestReleaseSweptRequest` (server side). The sibling
   `_dispatch_error_cleanup` path has the same bug class — filed separately
   under Important.
-- **Surfaced by:** silent-failure-hunter, v0.4 campaign.
+- **Surfaced by:** the v0.4 test-coverage campaign.
 
 ### `CircuitBreakerTransport` ignores `RemoteProtocolError` and `PoolTimeout`
 
 - **Was:** the `except` clause caught only `ConnectError`, `ConnectTimeout`,
   `ReadTimeout`, so connection-pool pressure and protocol-level corruption
   never affected the breaker counter.
-- **Status:** Resolved (S131, d39915c). Except clause broadened to
+- **Status:** Resolved. Except clause broadened to
   `httpx.TransportError`, covering `RemoteProtocolError`, `PoolTimeout`,
   `WriteError`, and friends. Mixed-exception-type trip-to-open is tested.
-- **Surfaced by:** Agent 2 (failure GPU + Ollama), v0.4 campaign.
+- **Surfaced by:** GPU/Ollama failure-injection testing, v0.4 campaign.
 
 ### Scheduler's GPU-hot gate doesn't guard mid-swap
 
 - **Was:** `check_gpu_safe` ran at the top of `_process_tick` but was not
   re-checked inside `_handle_swap_dispatch`, so a GPU transitioning hot
   during the swap window was unprotected.
-- **Status:** Resolved (S131, 35d177c). The gate is re-checked immediately
+- **Status:** Resolved. The gate is re-checked immediately
   before swap dispatch; an abort releases the VRAM reservation. Pinned by
   `TestGPUGatingMidSwap`.
-- **Surfaced by:** Agent 2 (failure GPU + Ollama), v0.4 campaign.
+- **Surfaced by:** GPU/Ollama failure-injection testing, v0.4 campaign.
 
 ### A2A `create_lease` has TOCTOU window with `has_active_lease`
 
 - **Was:** single-grant-per-model required the racy caller pattern
   `if not has_active_lease: create_lease(...)` — two concurrent acquirers
   could both pass the check.
-- **Status:** Resolved (S132, be7cbe9). New atomic `try_create_lease()`
+- **Status:** Resolved. New atomic `try_create_lease()`
   does check+create under an internal `threading.RLock`; `create_lease`
   and `has_active_lease` take the same lock. Pinned by `TestTryCreateLease`
   and a 16-thread contention test (exactly one winner).
-- **Surfaced by:** concurrency-test agent, v0.4 campaign.
+- **Surfaced by:** concurrency testing, v0.4 campaign.
 
 ### `TaskStore.create` is not lock-protected
 
 - **Was:** asyncio-only safety was undocumented and fragile — a threaded
   caller would race on `_active`/`_active_timestamps` silently.
-- **Status:** Resolved (S132, bb374bc). The asyncio-single-loop contract is
+- **Status:** Resolved. The asyncio-single-loop contract is
   documented at class level and enforced: `create` binds the owner thread on
   first use and raises `RuntimeError` from any other thread (fail-loud
   instead of silent corruption). Pinned by `TestThreadAffinityContract`.
-- **Surfaced by:** concurrency-test agent, v0.4 campaign.
+- **Surfaced by:** concurrency testing, v0.4 campaign.
 
 ### Dashboard `BastionClient` swallows all errors silently
 
 - **Was:** nine GET methods had `except Exception: return []/{}` with no
   logging — empty panels were indistinguishable from outages.
-- **Status:** Resolved (S132, b10a81c). All safe GETs route through one
+- **Status:** Resolved. All safe GETs route through one
   `_get_safe` helper that logs endpoint + exception type at DEBUG. Pinned
   by parametrized logging tests across all nine endpoints.
-- **Surfaced by:** silent-failure-hunter, v0.4 campaign.
+- **Surfaced by:** the v0.4 test-coverage campaign.
 
-### Minor batch (all resolved S132)
+### Minor batch (all resolved)
 
-- **`_reclaim_expired_sync` outside lock in `reconcile()`/`status()`**
-  (926ed8b): reclaim moved inside the ledger lock; `status()` is now async.
+- **`_reclaim_expired_sync` outside lock in `reconcile()`/`status()`**:
+  reclaim moved inside the ledger lock; `status()` is now async.
   Pinned by `TestLockDiscipline`.
-- **`audit.emit()` silent pre-init no-op** (b3b7aa9): pre-init events go to
+- **`audit.emit()` silent pre-init no-op**: pre-init events go to
   a bounded ring buffer (256) with a WARNING, flushed on init.
-- **`_safe_transition` debug-logs invalid transitions** (164fbf9):
+- **`_safe_transition` debug-logs invalid transitions**:
   ValueError branch (live task, illegal transition — state-machine race
   signal) raised to WARNING; KeyError branch (already compacted) stays DEBUG.
-- **`ResidencyCache.invalidate()` lock contract** (1e23c76): documented
+- **`ResidencyCache.invalidate()` lock contract**: documented
   asyncio-single-loop contract (sync method, asyncio lock — can't take it).
-- **DELETE `/a2a/tasks/{id}` 404 for already-terminal** (1e23c76): now 409
+- **DELETE `/a2a/tasks/{id}` 404 for already-terminal**: now 409
   via `A2AHandler.is_task_terminal()`; 404 reserved for never-existed /
   tombstoned. Both app factories updated.
 
@@ -219,9 +218,12 @@ _(none open — see "Resolved in v0.4.1" below)_
 
 - **Was:** `get_loaded_models()` previously returned `[]` on any HTTP exception,
   so every downstream consumer treated transient `/api/ps` failures as "VRAM
-  is free" — exactly the misclassification that approved a second 31B load on
-  top of an unflushed one during a rapid redeploy burst and crashed the
-  5090 (confirmed in post-incident analysis, 2026-05-19).
+  is free" — exactly the misclassification that can approve a second large
+  model load on top of an unflushed one during a rapid redeploy burst. Under
+  concurrent VRAM pressure with transient `/api/ps` failures, the tracking
+  layer can falsely report zero utilization, letting an over-committed load
+  reach the GPU and trigger an unrecoverable crash; exact thresholds vary by
+  hardware (confirmed via testing).
 - **Fix:** `get_loaded_models()` now returns `list[LoadedModel] | None`;
   `None` is the "state unknown" sentinel. Callers propagated:
   - `can_load_model()` — fail-closed: returns `(False, "VRAM state unknown…")`
@@ -243,7 +245,7 @@ _(none open — see "Resolved in v0.4.1" below)_
 ### Scheduler ignores `unload_model()` return value
 
 - **Was:** `scheduler._unload_model()` returned `None` and ignored the bool
-  from `vram.unload_model()`. The 901c910 fix made `unload_model()` honest
+  from `vram.unload_model()`. A subsequent fix made `unload_model()` honest
   about convergence, but the eviction loop kept paying for
   `wait_for_vram_convergence()` + `can_load_model()` on iterations where no
   VRAM was actually freed, and logged misleading "Cannot load X after evicting

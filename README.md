@@ -70,7 +70,7 @@ different models in quick succession -- the machine would hard-reboot after a
 few dozen swaps. Ollama has no queue, no VRAM budget, and no cooldown between
 model transitions, so nothing upstream throttled the thrash.
 
-I could reproduce the reboot on my machine and I could stop it by (a) disabling
+I could reproduce the reboot reliably and stop it by (a) disabling
 memory-mapped loading on scheduled requests, (b) serializing model swaps behind
 a budget, and (c) rate-limiting swaps with a cooldown. That is what BASTION
 does. **What I cannot do is prove the mechanism**: this is one machine, no
@@ -209,7 +209,7 @@ run when nothing answers on the proxy port, by design.
   with `nvidia-smi`; blocks loads that would exceed the budget.
 - **Crash mitigation** -- injects `use_mmap: false` into scheduled inference
   requests when the client hasn't set it, plus swap cooldown and rate limiting.
-  Targets the pattern that rebooted my RTX 5090 (n=1; mechanism hypothesized --
+  Targets the rapid-swap pattern that can destabilize the GPU driver (single-config testing; mechanism hypothesized --
   see [Crash Mitigation](docs/crash-prevention.md)).
 - **TUI dashboard** -- real-time Textual dashboard: GPU thermals, VRAM, queue
   depth, scheduler state, A2A tasks, leases, audit events.

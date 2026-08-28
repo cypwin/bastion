@@ -9,7 +9,7 @@
 
 The Textual TUI dashboard is the only operator surface today. The design direction layers Vision D (MCP adapter) on top of Vision C (Grafana) and identifies that TUI deprecation, if it happens, comes through *usage erosion* not *strategic deprecation*. One design concern (2026-05-19) was:
 
-> *"None of the eight calls produces evidence from user research, issue trackers, or operator logs proving which pain is sharpest."*
+> *"None of these arguments produces evidence from user research, issue trackers, or operator logs proving which pain is sharpest."*
 
 From an operational view:
 
@@ -80,7 +80,7 @@ This ADR is reopened when any of:
 
 ## Alternatives Considered
 
-**No deprecation trigger — TUI is permanent (rejected — open-ended maintenance commitment).** Locks BASTION into supporting three surfaces forever. The design review noted "None of the calls produces evidence" — but the response is NOT "lock in everything"; it is "instrument and let evidence drive."
+**No deprecation trigger — TUI is permanent (rejected — open-ended maintenance commitment).** Locks BASTION into supporting three surfaces forever. The design review noted "None of these arguments produces evidence" — but the response is NOT "lock in everything"; it is "instrument and let evidence drive."
 
 **Telemetry-only trigger (rejected — single-signal fragility).** TUI sessions could drop because of a transient outage in the AI-client landscape, or because the operator population shifts to a different workflow temporarily. Pairing telemetry with maintenance-debt OR operator-survey signal confirms the trend isn't an artifact.
 

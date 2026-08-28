@@ -1,6 +1,6 @@
 # BASTION Security Policy — Design Spec
 
-> Tier 1 item #2 of production-readiness follow-up. Adds a top-level `SECURITY.md`
+> Adds a top-level `SECURITY.md`
 > so GitHub surfaces a vuln-reporting policy and researchers have a clear
 > disclosure path.
 
@@ -8,7 +8,7 @@
 
 Ship a `SECURITY.md` at the repo root that:
 
-1. Tells researchers *how* to report (GPSA primary, email fallback).
+1. Tells researchers *how* to report (GitHub Private Security Advisories).
 2. Tells them *what* we treat as a vulnerability vs. a bug.
 3. Tells them which versions get security fixes.
 4. Gives them enough legal comfort to report (safe harbor).
@@ -18,8 +18,7 @@ Ship a `SECURITY.md` at the repo root that:
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
-| Primary disclosure channel | GitHub Private Security Advisories | Enabled by default on public repos; integrates with CVE flow; no extra infra |
-| Fallback channel | ~~Email fallback~~ — **retired 2026-07-04** in favour of Advisory-only | The personal-email fallback leaked a private codename and exposed a scrapeable address; GitHub Private Advisory is now the sole channel |
+| Disclosure channel | GitHub Private Security Advisories | Enabled by default on public repos; integrates with CVE flow; no extra infra; sole channel, no separate fallback address published |
 | Supported versions | 0.4.x and 0.3.x | Mirrors existing `docs/security.md` table |
 | Response SLA | Best-effort, no hard numbers | Solo maintainer; hard SLAs become unkept promises |
 | Safe harbor | Yes (good-faith research on own instances) | Standard OSS practice; removes a real reporting barrier |
@@ -43,7 +42,7 @@ No changes to `docs/security.md` (its content is operator-facing hardening guida
 <table matching docs/security.md>
 
 ## Reporting a Vulnerability
-<GPSA link + email fallback + what to include>
+<GPSA link + what to include>
 
 ## Scope
 ### In Scope
@@ -81,7 +80,7 @@ No changes to `docs/security.md` (its content is operator-facing hardening guida
 
 ## Key Language Notes
 
-- **GPSA link:** `https://github.com/cypwin/bastion/security/advisories/new` (canonical repo URL per `pyproject.toml` and the `9d5f1da` unify-URLs commit).
+- **GPSA link:** `https://github.com/cypwin/bastion/security/advisories/new` (canonical repo URL).
 - **Response SLA wording:** "We aim to acknowledge reports within a few business days. BASTION is maintained by a single developer; please allow reasonable time for investigation."
 - **Safe harbor wording:** short, not a full legal license — "We will not pursue legal action against researchers who act in good faith, test only against their own instances, and do not access or exfiltrate data belonging to third parties."
 
@@ -92,7 +91,6 @@ This is a policy doc, not code. Verification is:
 1. **Renders correctly** on GitHub (headings, tables, code blocks).
 2. **GPSA link resolves** to the repo's advisory form after merge.
 3. **Security tab** on GitHub shows the policy after merge (GitHub auto-links `SECURITY.md`).
-4. **Email address** is deliverable (sanity check: send yourself a test from another account).
 
 No automated tests required; no pytest impact.
 
@@ -105,5 +103,4 @@ No automated tests required; no pytest impact.
 
 ## Risks
 
-- **Email scraping:** ~~the email fallback may be scraped by bots~~ — **moot as of 2026-07-04**: the email fallback was retired, so no address is published. GitHub Private Advisory is the sole channel.
 - **Unhandled reports:** A vulnerability report that falls through the cracks is worse than no policy. Mitigation: the best-effort language sets expectations honestly; GPSA also generates GitHub notifications that are harder to miss than email.

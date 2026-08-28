@@ -7,7 +7,7 @@
 
 ## Context
 
-The `BastionPanel` base class landed in v0.3 (commit `c203a88`) to scope panel CSS away from the global `Static` rule. Today's TUI panel subclasses (GPUPanel, ModelsPanel, TemperaturePanel, etc.) consume broker state via a `render_data(data: dict[str, Any])` method: the dashboard's polling loop fetches `/broker/status` every N seconds and pushes the resulting dict into each panel's `render_data` call. Panels are direct accessors — they read whatever the polling loop hands them.
+The `BastionPanel` base class landed in v0.3 to scope panel CSS away from the global `Static` rule. Today's TUI panel subclasses (GPUPanel, ModelsPanel, TemperaturePanel, etc.) consume broker state via a `render_data(data: dict[str, Any])` method: the dashboard's polling loop fetches `/broker/status` every N seconds and pushes the resulting dict into each panel's `render_data` call. Panels are direct accessors — they read whatever the polling loop hands them.
 
 The design review (2026-05-14) raised a sharper question:
 
@@ -30,7 +30,7 @@ Rationale, in priority order:
 1. **Vision C doesn't need (b).** Grafana consumes `/metrics` independently — it does not subscribe to in-process state. Adopting (b) for Vision C delivers no value.
 2. **Vision B's needs differ.** When (and if) Vision B (web dashboard with WebSocket narration) is greenlit in v0.4.1, it will need real-time state push — but the right abstraction there is the FastAPI WebSocket layer reading from broker state, not an internal pub/sub bus. The "subscriber pattern" framing conflates two concerns: (i) panels reacting to state changes (internal observation), (ii) external surfaces receiving state changes (WebSocket / SSE). The web work will design (ii) directly; retrofitting (i) onto the TUI in advance buys no leverage.
 3. **Vision E is not the v0.4 plan.** Optimizing the TUI's data contract for a vision we did not pick is speculative work — exactly the kind of "premature abstraction for hypothetical future requirements" that project guidelines warn against.
-4. **Cost of (b) now is non-trivial.** Every Phase C-C/D panel would need to be rewritten to subscribe. Phase C is mid-flight (BastionPanel base just landed, WT-C-A-01 token plumbing landed, 13+ worktrees queued). Introducing (b) mid-stream risks invalidating in-flight agent work.
+4. **Cost of (b) now is non-trivial.** Every Phase C-C/D panel would need to be rewritten to subscribe. Phase C is mid-flight (BastionPanel base just landed, token plumbing landed, more panels queued). Introducing (b) mid-stream risks invalidating in-flight agent work.
 5. **Direct accessor is correct for the operator population.** Solo-operator dashboards poll every N seconds. Sub-second state push is not on the requirements list and would surface its own complexity (debouncing, backpressure, dropped events).
 
 ## Consequences
