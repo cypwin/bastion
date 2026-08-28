@@ -116,7 +116,7 @@ Privacy: `tui_session_start` events stay local in BASTION's audit log. No teleme
 
 ## Addendum — 2026-06-19: observability expansion as the TUI-instrumentation baseline reference
 
-The 2026-06-19 **inference-correlated observatory** expansion (`docs/design/specs/2026-06-19-observability-expansion.md`, rev. 3; Phases 1–4) lands a large block of new TUI surface — three new panels (`ContentionPanel`, `ProcessAttributionPanel`, `CorrelationPanel`) plus extended rows on existing panels (GPU clocks/throttle/PCIe/mem-junction, RiskIndex bar, thermal-coupling, stall-reason enrichment). For the purposes of this ADR, that expansion is the **TUI-instrumentation baseline reference**: the population of TUI panels against which future `tui_session_start` telemetry (this ADR's signal *a*) is interpreted.
+The 2026-06-19 **inference-correlated observatory** expansion (the observability-expansion design spec, rev. 3; Phases 1–4) lands a large block of new TUI surface — three new panels (`ContentionPanel`, `ProcessAttributionPanel`, `CorrelationPanel`) plus extended rows on existing panels (GPU clocks/throttle/PCIe/mem-junction, RiskIndex bar, thermal-coupling, stall-reason enrichment). For the purposes of this ADR, that expansion is the **TUI-instrumentation baseline reference**: the population of TUI panels against which future `tui_session_start` telemetry (this ADR's signal *a*) is interpreted.
 
 Three points are fixed here so the deprecation-trigger evidence stays well-defined as the TUI grows:
 

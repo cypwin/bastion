@@ -3,7 +3,7 @@
 **Status:** Accepted (v0.3 scope)
 **Date:** 2026-05-14
 **Deciders:** BASTION maintainer
-**Related:** `docs/design/specs/2026-05-14-dashboard-v0.4-vision-c.md`
+**Related:** the dashboard v0.4 (Vision C) design spec
 
 ## Context
 

@@ -3,7 +3,7 @@
 **Status:** Accepted (deferral record; v0.5/v0.6 window — supersedes nothing, extends ADR-005)
 **Date:** 2026-06-19
 **Deciders:** Observability-expansion implementer with reference to the 2026-06-19 observatory spec (rev. 3) and the ADR-005 gating clause
-**Related:** ADR-005 (BastionPanel direct-accessor contract — the gating clause this ADR answers), ADR-007 (MCP tool schema versioning — the `_v<N>` convention `broker_snapshot_v1` follows), ADR-009 (TUI deprecation trigger — revisit trigger #3 aligns with ADR-005 gating event #1), `docs/design/specs/2026-06-19-observability-expansion.md` §5.6 + §9
+**Related:** ADR-005 (BastionPanel direct-accessor contract — the gating clause this ADR answers), ADR-007 (MCP tool schema versioning — the `_v<N>` convention `broker_snapshot_v1` follows), ADR-009 (TUI deprecation trigger — revisit trigger #3 aligns with ADR-005 gating event #1), the observability-expansion design spec §5.6 + §9
 
 ## Context
 
@@ -79,6 +79,6 @@ No product code follows from this ADR — it is a governance record, consistent 
 ## References
 
 - ADR-005 §"Gating event for revisiting" #1 — the "third operational surface" clause this ADR answers.
-- `docs/design/specs/2026-06-19-observability-expansion.md` §5.6 (MCP `broker_snapshot_v1` catalogue row) and §9 ("explicit governance record" / "the trigger must not be left in an implicitly-fired, unrecorded state").
+- the observability-expansion design spec §5.6 (MCP `broker_snapshot_v1` catalogue row) and §9 ("explicit governance record" / "the trigger must not be left in an implicitly-fired, unrecorded state").
 - ADR-007 — `_v<N>` suffix + committed JSON Schema + adapter-side validation; `broker_snapshot_v1` follows it exactly.
 - ADR-009 — TUI-deprecation revisit trigger #3 aligns with ADR-005 gating event #1 (both keyed to a non-TUI operational surface arriving).

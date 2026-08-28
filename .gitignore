@@ -87,6 +87,11 @@ docs/demo/Screenshot*.png
 config.lock
 config.worktree
 
+# Internal design specs — kept locally, never published. These document HOW
+# features were designed (dev rationale), not how to run BASTION; they carry no
+# product-runtime value and are not shipped. ADRs (docs/adrs/) stay tracked.
+docs/design/specs/
+
 # Session-scoped artifacts (transient plans, council runs, visual companions)
 tmp/
 tmp_*.md

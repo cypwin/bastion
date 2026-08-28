@@ -203,7 +203,7 @@ honestly (n=1) in the README and `docs/crash-prevention.md`.
   `docs/configuration.md` — `server.host` default and `server.trusted_hosts`
   documented; `systemd/README.md` — user-service setup is the recommended
   path.
-- `docs/design/specs/2026-06-26-swap-velocity-circuit-breaker-design.md` — full F1–F6 design spec, including the §9 post-implementation review follow-ups (F1–F5 + preload wedge) and §9.2 nice-to-haves (NH1–NH6).
+- the swap-velocity circuit-breaker design spec — full F1–F6 design spec, including the §9 post-implementation review follow-ups (F1–F5 + preload wedge) and §9.2 nice-to-haves (NH1–NH6).
 - A stale `LoadedModel` comment is corrected, and the gap between what the
   ledger books and what `nvidia-smi` measures is explained where the ledger is
   defined rather than only where it is rendered.
@@ -239,7 +239,7 @@ _Pre-release (alpha). Reserves the PyPI name and ships the inference-correlated 
 
 #### Inference-Correlated Observatory (observability expansion, Phases 1–4)
 
-Turns BASTION's single-chokepoint vantage point (proxy + scheduler + the only process that sees GPU, host, and token stream at once) into a correlated observatory. Design: `docs/design/specs/2026-06-19-observability-expansion.md` (rev. 3, hardware/model-portable). All signals degrade gracefully (`None`/`[]`) on non-NVIDIA / no-GPU / no-PSI / no-RAPL hosts; per-process data stays on TUI+JSON surfaces only (never a Prometheus label).
+Turns BASTION's single-chokepoint vantage point (proxy + scheduler + the only process that sees GPU, host, and token stream at once) into a correlated observatory. Design: the observability-expansion design spec (rev. 3, hardware/model-portable). All signals degrade gracefully (`None`/`[]`) on non-NVIDIA / no-GPU / no-PSI / no-RAPL hosts; per-process data stays on TUI+JSON surfaces only (never a Prometheus label).
 
 - **Unified `MachineSnapshot` data model** (`models.py`) — one canonical Pydantic v2 snapshot per tick joining broker, GPU (fast + slow path), host contention, per-process attribution, stream-tapped inference throughput, and correlation-engine outputs. All new fields are `Optional`/`None`-default (backward-compatible).
 - **`GET /broker/snapshot`** (`?history=N` capped at 60, `?include_ring=true`) plus a monotonic-anchored `_machine_snapshot_loop` (fast 2 s / slow 10–30 s two-cadence collection). Registered in **both** the public and admin app factories.
