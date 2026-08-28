@@ -42,17 +42,17 @@ class TestCliFlag:
 
         captured: dict[str, object] = {}
 
-        class _Stop(Exception):
+        class _StopError(Exception):
             pass
 
         def _fake_dashboard(**kwargs):
             captured.update(kwargs)
-            raise _Stop
+            raise _StopError
 
         with patch("bastion.dashboard.app.BastionDashboard", _fake_dashboard):
             try:
                 main(argv)
-            except _Stop:
+            except _StopError:
                 pass
             except argparse.ArgumentError:  # pragma: no cover
                 raise

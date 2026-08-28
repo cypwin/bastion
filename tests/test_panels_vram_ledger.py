@@ -347,16 +347,16 @@ class TestBookingTrueUpTolerance:
 
     @staticmethod
     def _ledger(models: dict[str, float], allocated_gb: float) -> dict:
-        GIB = 1024 ** 3
+        gib = 1024 ** 3
         return {
-            "total_bytes": int(32 * GIB),
-            "safety_margin_bytes": int(3.2 * GIB),
-            "allocated_bytes": int(allocated_gb * GIB),
+            "total_bytes": int(32 * gib),
+            "safety_margin_bytes": int(3.2 * gib),
+            "allocated_bytes": int(allocated_gb * gib),
             "reserved_bytes": 0,
-            "available_bytes": int(17.5 * GIB),
+            "available_bytes": int(17.5 * gib),
             "active_reservations": 0,
             "model_allocations": {
-                name: int(gb * GIB) for name, gb in models.items()
+                name: int(gb * gib) for name, gb in models.items()
             },
         }
 
