@@ -67,5 +67,10 @@ def test_shipped_config_starts_without_auth(cfg_name):
     not trigger the ADR-006 §3 non-loopback-bind refusal, or the broker dies on
     startup and the dashboard polls a dead broker — every panel renders empty."""
     repo_root = Path(__file__).resolve().parent.parent
-    config = load_config(repo_root / "config" / cfg_name)
+    cfg_path = repo_root / "config" / cfg_name
+    if not cfg_path.exists():
+        # broker.yaml is a gitignored local copy — absent in CI's fresh checkout.
+        # broker.example.yaml is the shipped template and always covers this.
+        pytest.skip(f"{cfg_name} not present (gitignored local config)")
+    config = load_config(cfg_path)
     assert public_bind_auth_error(config.auth, config.server.host) is None
