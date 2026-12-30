@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 from bastion.ratelimit import RateLimitConfig, RateLimitMiddleware
 
 
-def _make_app(config: RateLimitConfig) -> TestClient:
-    """Create a minimal FastAPI app with RateLimitMiddleware."""
+def _make_app(config: RateLimitConfig, caller: str = "testclient") -> TestClient:
+    """Create a minimal FastAPI app with RateLimitMiddleware, asked by *caller*."""
     app = FastAPI()
     app.add_middleware(RateLimitMiddleware, config=config)
 
@@ -17,7 +17,7 @@ def _make_app(config: RateLimitConfig) -> TestClient:
     async def tags() -> dict:
         return {"models": []}
 
-    return TestClient(app)
+    return TestClient(app, client=(caller, 50000))
 
 
 class TestRateLimitDisabled:
@@ -77,38 +77,24 @@ class TestRateLimitEnabled:
         assert retry_after >= 1
 
     def test_different_ips_get_separate_buckets(self) -> None:
-        # TestClient's socket peer is "testclient" — add it to trusted_proxies
-        # so that X-Forwarded-For is honored and each distinct XFF IP gets
-        # its own bucket.
+        config = RateLimitConfig(enabled=True, requests_per_minute=60, burst=2)
+        first = _make_app(config, caller="10.0.0.1")
+        second = TestClient(first.app, client=("10.0.0.2", 50000))
+
+        assert [first.get("/api/tags").status_code for _ in range(3)] == [200, 200, 429]
+        assert second.get("/api/tags").status_code == 200
+
+    def test_the_limiter_itself_never_reads_the_forwarding_header(self) -> None:
+        """Whom to believe is settled once, in the server under the app."""
         config = RateLimitConfig(
-            enabled=True,
-            requests_per_minute=60,
-            burst=2,
-            trusted_proxies=["testclient"],
+            enabled=True, requests_per_minute=60, burst=2, trusted_proxies=["10.0.0.1"],
         )
-        client = _make_app(config)
-
-        # Exhaust bucket for IP "10.0.0.1"
-        for _ in range(2):
-            resp = client.get(
-                "/api/tags",
-                headers={"X-Forwarded-For": "10.0.0.1"},
-            )
-            assert resp.status_code == 200
-
-        # "10.0.0.1" is now rate limited
-        resp = client.get(
-            "/api/tags",
-            headers={"X-Forwarded-For": "10.0.0.1"},
-        )
-        assert resp.status_code == 429
-
-        # "10.0.0.2" should still have a fresh bucket
-        resp = client.get(
-            "/api/tags",
-            headers={"X-Forwarded-For": "10.0.0.2"},
-        )
-        assert resp.status_code == 200
+        client = _make_app(config, caller="10.0.0.1")
+        answers = [
+            client.get("/api/tags", headers={"X-Forwarded-For": f"10.9.9.{n}"}).status_code
+            for n in range(3)
+        ]
+        assert answers == [200, 200, 429]
 
 
 class TestShedThrottle:
@@ -138,36 +124,3 @@ class TestShedThrottle:
         # check: its bucket is drained so consume() reports a wait > 0.
         bucket = mw._buckets[caller]
         assert bucket.consume() > 0.0
-
-
-def test_xff_ignored_when_no_trusted_proxies() -> None:
-    from starlette.requests import Request
-
-    from bastion.ratelimit import RateLimitConfig, RateLimitMiddleware
-
-    config = RateLimitConfig(enabled=True, trusted_proxies=[])
-    mw = RateLimitMiddleware(app=None, config=config)
-
-    scope = {
-        "type": "http",
-        "headers": [(b"x-forwarded-for", b"10.0.0.99")],
-        "client": ("192.168.1.50", 1234),
-    }
-    ip = mw._get_client_ip(Request(scope))
-    assert ip == "192.168.1.50"  # socket peer, not XFF
-
-
-def test_xff_used_when_peer_is_trusted_proxy() -> None:
-    from starlette.requests import Request
-
-    from bastion.ratelimit import RateLimitConfig, RateLimitMiddleware
-
-    config = RateLimitConfig(enabled=True, trusted_proxies=["192.168.1.50"])
-    mw = RateLimitMiddleware(app=None, config=config)
-    scope = {
-        "type": "http",
-        "headers": [(b"x-forwarded-for", b"10.0.0.99")],
-        "client": ("192.168.1.50", 1234),
-    }
-    ip = mw._get_client_ip(Request(scope))
-    assert ip == "10.0.0.99"  # XFF accepted because peer is trusted

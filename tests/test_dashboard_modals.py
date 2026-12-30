@@ -683,18 +683,29 @@ def test_fan_control_available_returns_bool() -> None:
     assert isinstance(fan_control_available(), bool)
 
 
-def test_set_fan_speed_when_wrapper_missing_returns_false() -> None:
+@pytest.fixture()
+def installed_helper(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Point the sudo path at a helper that exists, in the default sudo mode."""
+    helper = tmp_path / "gpu_fan_control_wrapper.py"
+    helper.write_text("# stand-in for the root-owned copy\n")
+    monkeypatch.setattr("bastion.dashboard.modals.FAN_HELPER_PATH", helper)
+    monkeypatch.delenv("BASTION_FAN_CONTROL", raising=False)
+    return helper
+
+
+def test_set_fan_speed_when_wrapper_missing_returns_false(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from bastion.dashboard.modals import set_fan_speed
 
-    with patch(
-        "bastion.dashboard.modals.fan_control_available", return_value=False
-    ):
-        ok, msg = set_fan_speed("70")
-        assert ok is False
-        assert "wrapper not found" in msg
+    for name in ("FAN_WRAPPER_PATH", "FAN_HELPER_PATH"):
+        monkeypatch.setattr(f"bastion.dashboard.modals.{name}", tmp_path / "missing.py")
+    ok, msg = set_fan_speed("70")
+    assert ok is False
+    assert "wrapper not found" in msg
 
 
-def test_set_fan_speed_subprocess_success() -> None:
+def test_set_fan_speed_subprocess_success(installed_helper: Any) -> None:
     from bastion.dashboard.modals import set_fan_speed
 
     class _Result:
@@ -712,7 +723,7 @@ def test_set_fan_speed_subprocess_success() -> None:
         assert msg == "ok"
 
 
-def test_set_fan_speed_subprocess_failure() -> None:
+def test_set_fan_speed_subprocess_failure(installed_helper: Any) -> None:
     from bastion.dashboard.modals import set_fan_speed
 
     class _Result:
@@ -730,7 +741,7 @@ def test_set_fan_speed_subprocess_failure() -> None:
         assert msg == "permission denied"
 
 
-def test_set_fan_speed_timeout_returns_false() -> None:
+def test_set_fan_speed_timeout_returns_false(installed_helper: Any) -> None:
     import subprocess
 
     from bastion.dashboard.modals import set_fan_speed
@@ -746,7 +757,7 @@ def test_set_fan_speed_timeout_returns_false() -> None:
         assert "timed out" in msg
 
 
-def test_set_fan_speed_generic_exception_returns_false() -> None:
+def test_set_fan_speed_generic_exception_returns_false(installed_helper: Any) -> None:
     from bastion.dashboard.modals import set_fan_speed
 
     with patch(
@@ -761,9 +772,10 @@ def test_set_fan_speed_generic_exception_returns_false() -> None:
 
 
 # ---------------------------------------------------------------------------
-# No-sudo fan control (Coolbits on X11): BASTION_FAN_CONTROL=direct drops the
-# sudo prefix so the dashboard controls fans as the logged-in session user.
-# Default stays ``sudo`` — portable, unchanged for existing NOPASSWD setups.
+# Privilege modes. Default ``sudo`` runs the root-owned helper that
+# scripts/install-fan-helper.sh installs. BASTION_FAN_CONTROL=direct drops sudo
+# and runs the repo wrapper as the session user — Coolbits on X11, which only
+# works where nvidia-settings still sets fans through the X server.
 # ---------------------------------------------------------------------------
 
 
@@ -773,17 +785,72 @@ class _OkResult:
     stderr = ""
 
 
-def test_set_fan_speed_default_prefixes_sudo(monkeypatch) -> None:
-    from bastion.dashboard.modals import set_fan_speed
+def test_set_fan_speed_default_runs_root_owned_helper_via_sudo_n(
+    installed_helper: Any,
+) -> None:
+    # Exactly the command the installer's sudoers rule allows. Never the repo
+    # script or the conda python: both are user-writable, so a passwordless
+    # rule for them would hand root to anything running as the user. -n makes
+    # a missing rule fail at once instead of prompting inside the TUI.
+    from bastion.dashboard.modals import FAN_HELPER_PYTHON, set_fan_speed
 
-    monkeypatch.delenv("BASTION_FAN_CONTROL", raising=False)
     with patch(
         "bastion.dashboard.modals.fan_control_available", return_value=True
     ), patch(
         "bastion.dashboard.modals.subprocess.run", return_value=_OkResult()
     ) as run:
         set_fan_speed("70")
-    assert run.call_args.args[0][0] == "sudo"
+    assert run.call_args.args[0] == [
+        "sudo", "-n", str(FAN_HELPER_PYTHON), "-I", str(installed_helper), "70",
+    ]
+
+
+def test_set_fan_speed_sudo_mode_without_helper_says_how_to_install(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bastion.dashboard.modals import set_fan_speed
+
+    monkeypatch.setattr(
+        "bastion.dashboard.modals.FAN_HELPER_PATH", tmp_path / "not-installed.py"
+    )
+    monkeypatch.delenv("BASTION_FAN_CONTROL", raising=False)
+    with patch(
+        "bastion.dashboard.modals.fan_control_available", return_value=True
+    ), patch("bastion.dashboard.modals.subprocess.run") as run:
+        ok, msg = set_fan_speed("70")
+    assert ok is False
+    assert "install-fan-helper.sh" in msg
+    run.assert_not_called()
+
+
+def test_set_fan_speed_sudo_password_refusal_says_how_to_install(
+    installed_helper: Any,
+) -> None:
+    from bastion.dashboard.modals import set_fan_speed
+
+    class _NoRule:
+        returncode = 1
+        stdout = ""
+        stderr = "sudo: a password is required\n"
+
+    with patch(
+        "bastion.dashboard.modals.fan_control_available", return_value=True
+    ), patch("bastion.dashboard.modals.subprocess.run", return_value=_NoRule()):
+        ok, msg = set_fan_speed("70")
+    assert ok is False
+    assert "install-fan-helper.sh" in msg
+
+
+def test_fan_control_available_with_only_the_installed_helper(
+    installed_helper: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pip install has no scripts/ directory, but the helper alone suffices.
+    from bastion.dashboard.modals import fan_control_available
+
+    monkeypatch.setattr(
+        "bastion.dashboard.modals.FAN_WRAPPER_PATH", tmp_path / "no-checkout.py"
+    )
+    assert fan_control_available() is True
 
 
 def test_set_fan_speed_direct_env_omits_sudo(monkeypatch) -> None:

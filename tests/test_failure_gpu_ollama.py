@@ -5,7 +5,7 @@ Pins the safety guarantees that justify BASTION's existence:
   A. GPU hot (>= max_temperature_c)   -> scheduler holds dispatch.
   B. GPU unavailable (nvidia-smi N/A) -> graceful degradation, no crash.
   C. Ollama down (connect refused)    -> circuit breaker opens after threshold.
-  D. Ollama 5xx                       -> counts toward breaker opening.
+  D. Ollama 5xx                       -> an answer; the breaker stays closed.
   E. Recovery                         -> half-open probe closes or reopens.
 
 These are integration-level tests covering the scheduler->dispatch path and
@@ -26,7 +26,6 @@ from bastion.circuitbreaker import (
     CircuitBreaker,
     CircuitBreakerTransport,
     CircuitOpenError,
-    OllamaBackendError,
 )
 from bastion.models import (
     BrokerConfig,
@@ -114,6 +113,7 @@ def _make_fake_fastapi_request(
     req.method = method
     req.body = AsyncMock(return_value=body)
     req.headers = headers or {"user-agent": "failure-mode-test/1.0"}
+    req.headers = {**req.headers, "content-length": str(len(body))}
     return req
 
 
@@ -221,7 +221,7 @@ class TestGPUHotHoldsDispatch:
         states = [_hot_status(), _hot_status(), _safe_status()]
         call_idx = {"i": 0}
 
-        async def _flip_status() -> GPUStatus:
+        async def _flip_status(timeout_seconds: float | None = None) -> GPUStatus:
             i = call_idx["i"]
             call_idx["i"] = min(i + 1, len(states) - 1)
             return states[i]
@@ -417,62 +417,31 @@ class TestOllamaConnectFailuresOpenCircuit:
 
 
 # ---------------------------------------------------------------------------
-# D. Ollama 5xx — counts toward CB opening
+# D. Ollama 5xx — an answer, not an outage
 # ---------------------------------------------------------------------------
 
 
-class TestOllama5xxCountsTowardOpen:
-    """Server errors from Ollama must trip the breaker just like network errors."""
+class TestOllama5xxDoesNotOpen:
+    """A server error shows that Ollama is there. All models share one breaker, so
+    one broken model must not shut out the programs that use the others."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status_code", [500, 502, 503, 504])
-    async def test_5xx_records_failure(self, status_code: int) -> None:
-        """Any 5xx response increments the consecutive failure counter."""
-        cb_cfg = CircuitBreakerConfig(
-            enabled=True, failure_threshold=5, recovery_timeout=1.0,
-        )
-        breaker = CircuitBreaker(cb_cfg)
-
-        req = httpx.Request("POST", "http://localhost:11435/api/generate")
-        resp = httpx.Response(status_code=status_code, request=req)
-        resp.stream = None  # type: ignore[assignment]
-
-        inner = AsyncMock()
-        inner.handle_async_request = AsyncMock(return_value=resp)
-        transport = CircuitBreakerTransport(breaker, inner=inner)
-
-        with pytest.raises(OllamaBackendError) as exc:
-            await transport.handle_async_request(req)
-        assert exc.value.status_code == status_code
-        assert breaker._consecutive_failures == 1
-
-    @pytest.mark.asyncio
-    async def test_5xx_threshold_opens_circuit(self) -> None:
-        """Repeated 5xx responses (>= threshold) trip the CB to OPEN."""
+    async def test_a_storm_of_5xx_keeps_the_circuit_closed(self, status_code: int) -> None:
+        """However many come, the next request still reaches Ollama."""
         cb_cfg = CircuitBreakerConfig(
             enabled=True, failure_threshold=3, recovery_timeout=1.0,
         )
         breaker = CircuitBreaker(cb_cfg)
+        transport = CircuitBreakerTransport(
+            breaker, inner=httpx.MockTransport(lambda _req: httpx.Response(status_code)),
+        )
 
         req = httpx.Request("POST", "http://localhost:11435/api/generate")
-        resp = httpx.Response(status_code=503, request=req)
-        resp.stream = None  # type: ignore[assignment]
-
-        inner = AsyncMock()
-        inner.handle_async_request = AsyncMock(return_value=resp)
-        transport = CircuitBreakerTransport(breaker, inner=inner)
-
-        for _ in range(3):
-            with pytest.raises(OllamaBackendError):
-                await transport.handle_async_request(req)
-        assert breaker.state == "open"
-
-        # Subsequent call fails fast (without calling inner) — verifies the
-        # 5xx-induced OPEN state is honored on the very next request.
-        inner.handle_async_request.reset_mock()
-        with pytest.raises(CircuitOpenError):
-            await transport.handle_async_request(req)
-        inner.handle_async_request.assert_not_called()
+        for _ in range(5):
+            assert (await transport.handle_async_request(req)).status_code == status_code
+        assert breaker.state == "closed"
+        assert breaker._consecutive_failures == 0
 
 
 # ---------------------------------------------------------------------------
@@ -549,7 +518,7 @@ class TestRecoveryFromOpen:
 
     @pytest.mark.asyncio
     async def test_recovery_round_trip_closed_open_half_open_closed(self) -> None:
-        """Full lifecycle: CLOSED -> OPEN (5xx threshold) -> HALF_OPEN
+        """Full lifecycle: CLOSED -> OPEN (failure threshold) -> HALF_OPEN
         (after timeout) -> CLOSED (probe success).
 
         This is the single end-to-end "did the recovery contract hold?"
@@ -561,12 +530,11 @@ class TestRecoveryFromOpen:
         breaker = CircuitBreaker(cb_cfg)
 
         req = httpx.Request("POST", "http://localhost:11435/api/generate")
-        fail_resp = httpx.Response(status_code=502, request=req)
-        fail_resp.stream = None  # type: ignore[assignment]
+        refused = httpx.ConnectError("refused")
         ok_resp = httpx.Response(status_code=200, request=req)
         ok_resp.stream = None  # type: ignore[assignment]
 
-        responses: list[httpx.Response | Exception] = [fail_resp, fail_resp, ok_resp]
+        responses: list[httpx.Response | Exception] = [refused, refused, ok_resp]
         idx = {"i": 0}
 
         async def _respond(_req: httpx.Request) -> httpx.Response:
@@ -581,9 +549,9 @@ class TestRecoveryFromOpen:
         inner.handle_async_request = AsyncMock(side_effect=_respond)
         transport = CircuitBreakerTransport(breaker, inner=inner)
 
-        # Phase 1: CLOSED -> OPEN via two 5xx
+        # Phase 1: CLOSED -> OPEN via two refused connections
         for _ in range(2):
-            with pytest.raises(OllamaBackendError):
+            with pytest.raises(httpx.ConnectError):
                 await transport.handle_async_request(req)
         assert breaker.state == "open"
 

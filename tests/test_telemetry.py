@@ -6,6 +6,8 @@ verify span creation/linking when OTel available (mock the SDK).
 
 from __future__ import annotations
 
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -186,3 +188,25 @@ class TestWithMockedOTel:
         """Reset module state."""
         telemetry._tracer = None
         telemetry._enabled = False
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["a collector", "no collector"])
+def test_a_dead_collector_does_not_hold_up_the_stop(
+    answers: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    given_up = threading.Event()
+    provider = MagicMock()
+    if not answers:
+        provider.shutdown.side_effect = lambda: given_up.wait(20)
+    monkeypatch.setattr(telemetry, "OTEL_AVAILABLE", True)
+    monkeypatch.setattr(telemetry, "_enabled", True)
+    monkeypatch.setattr(
+        telemetry, "trace", MagicMock(get_tracer_provider=lambda: provider), raising=False,
+    )
+    began = time.monotonic()
+    telemetry.shutdown_telemetry(timeout_seconds=0.1)
+    given_up.set()
+    assert time.monotonic() - began < 5
+    provider.shutdown.assert_called_once()
+    assert ("does not answer" in caplog.text) is not answers
+    assert not telemetry.is_enabled()

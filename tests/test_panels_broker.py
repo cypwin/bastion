@@ -101,8 +101,8 @@ class TestQueuePanel:
                 "state": "running",
             }
             table = panel.render_data(data)
-        # 2 model rows, 1 spacer, Total row, State row -> 5 rows minimum.
-        assert table.row_count >= 5
+        # 2 model rows, 1 spacer, Total row. The state is the top line's business.
+        assert table.row_count == 4
 
     async def test_render_with_queue_diag_inflight(self) -> None:
         """In-flight count from /broker/queue is surfaced."""
@@ -139,7 +139,7 @@ class TestQueuePanel:
         assert isinstance(table, Table)
 
     async def test_render_with_latency_histories(self) -> None:
-        """p50/p95 latency history rows are appended (red p95 branch hit)."""
+        """p50/p95 latency history rows are appended, in no alarm colour."""
         app = _QueueHarness()
         async with app.run_test():
             panel = app.query_one("#queue", QueuePanel)
@@ -148,9 +148,9 @@ class TestQueuePanel:
                 data,
                 queue_diag=None,
                 latency_p50_history=[0.1, 0.2, 0.3],
-                latency_p95_history=[1.0, 12.0, 15.0],  # >10 => red branch
+                latency_p95_history=[1.0, 12.0, 15.0],
             )
-        assert isinstance(table, Table)
+        assert {str(cell.style) for cell in list(table.columns[1].cells)[-2:]} == {"cyan"}
 
     async def test_render_with_queue_history_sparkline(self) -> None:
         """The ``self.app.queue_history`` sparkline branch fires."""
@@ -171,11 +171,11 @@ class TestSchedulerPanel:
     """SchedulerPanel renders uptime, served/swap counters, and rate sparklines."""
 
     def test_render_empty_data(self) -> None:
-        """Empty dict must render the four base rows (Uptime/Served/Swaps/State)."""
+        """Empty dict must render the five base rows (Code/Uptime/Served/Swaps/State)."""
         panel = _make(SchedulerPanel)
         table = panel.render_data({})
         assert isinstance(table, Table)
-        assert table.row_count == 4
+        assert table.row_count == 5
 
     def test_render_typical_payload(self) -> None:
         """A realistic scheduler status renders all base rows."""
@@ -187,7 +187,7 @@ class TestSchedulerPanel:
             "state": "running",
         }
         table = panel.render_data(data)
-        assert table.row_count == 4
+        assert table.row_count == 5
 
     def test_render_with_throughput_history(self) -> None:
         """Throughput sparkline is appended when history is provided."""
@@ -196,25 +196,22 @@ class TestSchedulerPanel:
             {"uptime_seconds": 60, "state": "running"},
             throughput_history=[1.0, 2.0, 3.0],
         )
-        assert table.row_count == 5
+        assert table.row_count == 6
 
-    def test_render_with_swap_rate_green(self) -> None:
-        """A low swap rate (<4/min) renders without raising."""
+    @pytest.mark.parametrize(("level", "color"), [
+        ("normal", "cyan"), ("warn", "yellow"), ("critical", "red bold"), (None, "cyan"),
+    ])
+    def test_the_broker_judges_the_swap_rate(self, level: str | None, color: str) -> None:
         panel = _make(SchedulerPanel)
-        table = panel.render_data({"state": "running"}, swap_rate_history=[0.5, 1.0, 2.0])
-        assert isinstance(table, Table)
+        table = panel.render_data({"swap_rate_level": level}, swap_rate_history=[7.0, 8.0, 9.0])
+        line = list(table.columns[1].cells)[-1]
+        assert "9.0/min" in line.plain
+        assert {str(span.style) for span in line.spans} == {color}
 
-    def test_render_with_swap_rate_yellow(self) -> None:
-        """A medium swap rate (4-6/min) renders without raising."""
-        panel = _make(SchedulerPanel)
-        table = panel.render_data({"state": "running"}, swap_rate_history=[4.5, 5.0, 5.5])
-        assert isinstance(table, Table)
-
-    def test_render_with_swap_rate_red(self) -> None:
-        """A high swap rate (>=6/min) renders without raising."""
-        panel = _make(SchedulerPanel)
-        table = panel.render_data({"state": "running"}, swap_rate_history=[7.0, 8.0, 9.0])
-        assert isinstance(table, Table)
+    def test_a_running_scheduler_is_not_painted_green(self) -> None:
+        """It runs also while the card can't be read."""
+        cells = list(_make(SchedulerPanel).render_data({"state": "running"}).columns[1].cells)
+        assert [cell.style for cell in cells if str(cell) == "running"] == [""]
 
     def test_render_with_both_histories(self) -> None:
         """Throughput + swap rate sparklines both render."""
@@ -225,7 +222,7 @@ class TestSchedulerPanel:
             swap_rate_history=[1.0, 2.0],
         )
         # 4 base rows + Thru + Swap = 6
-        assert table.row_count == 6
+        assert table.row_count == 7
 
 
 # ---------------------------------------------------------------------------
@@ -237,12 +234,11 @@ class TestCircuitBreakerPanel:
     """CircuitBreakerPanel renders state, healthy flag, reason, scheduler running."""
 
     def test_render_empty(self) -> None:
-        """Empty dict means circuit 'n/a' (disabled) and unhealthy default."""
+        """Empty dict means the broker gave no answer: one row that says so."""
         panel = _make(CircuitBreakerPanel)
         table = panel.render_data({})
         assert isinstance(table, Table)
-        # State + Health + Scheduler = 3 rows (no reason)
-        assert table.row_count == 3
+        assert table.row_count == 1
 
     def test_render_closed_healthy(self) -> None:
         """closed/healthy/scheduler_running renders all four rows."""
@@ -276,8 +272,7 @@ class TestCircuitBreakerPanel:
         })
         assert isinstance(table, Table)
 
-    def test_render_long_reason_truncated(self) -> None:
-        """A reason longer than 50 chars is truncated, not crashed."""
+    def test_a_long_reason_is_shown_whole(self) -> None:
         panel = _make(CircuitBreakerPanel)
         table = panel.render_data({
             "circuit": "open",
@@ -285,7 +280,7 @@ class TestCircuitBreakerPanel:
             "reason": "x" * 200,
             "scheduler_running": False,
         })
-        assert isinstance(table, Table)
+        assert "x" * 200 in [str(cell) for cell in table.columns[1].cells]
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +327,42 @@ class TestWatchdogPanel:
         table = panel.render_data(data)
         # Ollama + GPU + Ollama ms + GPU ms + Ollama fail + GPU timeout + Sched + Checked = 8
         assert table.row_count == 8
+
+    @staticmethod
+    def _rows(table: Table) -> dict[str, str]:
+        labels = [str(c) for c in table.columns[0]._cells]
+        values = [str(c) for c in table.columns[1]._cells]
+        return dict(zip(labels, values, strict=True))
+
+    def test_render_driver_mismatch_shows_cause(self) -> None:
+        """A failed query shows nvidia-smi's message and the drain reason, not a timeout."""
+        panel = _make(WatchdogPanel)
+        rows = self._rows(panel.render_data({
+            "ollama_state": "healthy",
+            "gpu_state": "driver_mismatch",
+            "gpu_error": "Failed to initialize NVML: Driver/library version mismatch",
+            "consecutive_gpu_failures": 3,
+            "scheduler_paused": True,
+            "unhealthy_reason": "NVIDIA driver updated without reboot",
+        }))
+        assert rows["GPU"] == "driver_mismatch"
+        assert "version mismatch" in rows["GPU error"]
+        assert rows["GPU fail"] == "3"
+        assert "GPU timeout" not in rows
+        assert rows["Sched"] == "PAUSED"
+        assert rows["Why"] == "NVIDIA driver updated without reboot"
+
+    def test_render_operator_override(self) -> None:
+        panel = _make(WatchdogPanel)
+        rows = self._rows(panel.render_data({
+            "ollama_state": "healthy",
+            "gpu_state": "driver_mismatch",
+            "scheduler_paused": False,
+            "operator_override": True,
+            "unhealthy_reason": "NVIDIA driver updated without reboot",
+        }))
+        assert rows["Sched"] == "operator override"
+        assert rows["Why"] == "NVIDIA driver updated without reboot"
 
     def test_render_latency_thresholds(self) -> None:
         """Yellow-band latencies render without raising."""
@@ -530,11 +561,14 @@ class TestAlertPanel:
     """AlertPanel renders severity-labeled alert rows."""
 
     def test_render_empty(self) -> None:
-        """No alerts -> single 'No active alerts' row."""
-        panel = _make(AlertPanel)
-        table = panel.render_data([])
-        assert isinstance(table, Table)
-        assert table.row_count == 1
+        """No alerts, no row: the box is hidden then."""
+        assert _make(AlertPanel).render_data([]).row_count == 0
+
+    def test_the_critical_ones_come_first(self) -> None:
+        table = _make(AlertPanel).render_data([
+            {"severity": "warn", "message": "a"}, {"severity": "critical", "message": "b"},
+        ])
+        assert [str(cell) for cell in table.columns[1].cells] == ["b", "a"]
 
     def test_render_single_info(self) -> None:
         """A single info alert renders one row."""
@@ -580,10 +614,8 @@ class TestAlertPanel:
 
     def test_thresholds_unchanged(self) -> None:
         """The alert threshold constants are part of the public contract."""
-        assert AlertPanel.VRAM_WARN_PCT == 85.0
-        assert AlertPanel.VRAM_CRIT_PCT == 95.0
-        assert AlertPanel.TEMP_WARN_C == 75
-        assert AlertPanel.TEMP_CRIT_C == 82
+        assert AlertPanel.VRAM_CRIT_PCT == 10.0
+        assert not hasattr(AlertPanel, "TEMP_CRIT_C"), "the heat limit is the broker's"
         assert AlertPanel.QUEUE_WARN == 10
         assert AlertPanel.QUEUE_CRIT == 50
 
@@ -599,11 +631,10 @@ class TestAlertPanelTimestamps:
         table = panel.render_data(
             [{"severity": "warn", "message": "VRAM at 85%", "time": raised}]
         )
-        expected = _dt.fromtimestamp(raised).strftime("%H:%M:%S")
-        first_cells = list(table.columns[0].cells)
-        assert first_cells == [expected]
+        expected = _dt.fromtimestamp(raised).strftime("since %H:%M:%S")
+        assert [str(cell) for cell in table.columns[2].cells] == [expected]
 
     def test_alert_without_time_renders_blank_cell(self) -> None:
         panel = _make(AlertPanel)
         table = panel.render_data([{"severity": "info", "message": "x"}])
-        assert list(table.columns[0].cells) == [""]
+        assert [str(cell) for cell in table.columns[2].cells] == [""]

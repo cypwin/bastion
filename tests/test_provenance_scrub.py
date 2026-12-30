@@ -1,11 +1,14 @@
 """Provenance-scrub guard (F3/D1).
 
-Asserts the tracked, user-facing GPU-tuning surfaces do NOT carry
+Asserts that the shipped code and the example config do NOT carry
 RTX-5090-specific *crash-numeric* provenance (e.g. ">8 swaps/min crash
 zone", "55-60 swaps", "crash investigation"). Those numbers were a single
 card's empirical artefact; baking them into shipped code/config as if they
 were universal misleads operators of other hardware. The portable framing
 is a conservative floor that each operator calibrates via ``--stress-test``.
+
+Nor may the code state a cause of the reboots as a fact. The cause is not known
+(``docs/crash-prevention.md``), so a comment can say what happened and what is limited.
 
 The swap-velocity circuit breaker (``swapbrake.py``) is the real system-wide
 backstop; the per-agent thrashing detector is request-admission scoped and
@@ -38,12 +41,20 @@ _FORBIDDEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r">\s*8\s*swaps?\s*/?\s*min", re.IGNORECASE),
     re.compile(r"\b55\s*[-–]\s*60\s*swaps", re.IGNORECASE),
     re.compile(r"\b8\s*swaps?\s*/\s*min", re.IGNORECASE),
+    # A cause, or a cure, stated as a fact.
+    re.compile(r"GPUs?\s+can\s+crash|crash(es|ing)?\s+the\s+GPU", re.IGNORECASE),
+    re.compile(r"crash[-\s]+(inducing|backstop|cycle|risk|boundary|failure)", re.IGNORECASE),
+    re.compile(r"\binrush\b|power\s+(event|transient)", re.IGNORECASE),
+)
+_SHIPPED = (
+    *sorted((_REPO_ROOT / "src" / "bastion").rglob("*.py")),
+    _REPO_ROOT / "config" / "broker.example.yaml",
 )
 
 
-@pytest.mark.parametrize("target", _TARGETS, ids=lambda p: p.name)
+@pytest.mark.parametrize("target", _SHIPPED, ids=lambda p: p.name)
 def test_no_5090_crash_numeric_provenance(target: Path) -> None:
-    """No tracked tuning surface carries RTX-5090 crash-numeric provenance."""
+    """No shipped file carries RTX-5090 crash numbers, or a cause of the reboots as a fact."""
     assert target.exists(), f"expected tracked file missing: {target}"
     text = target.read_text(encoding="utf-8")
     hits = [p.pattern for p in _FORBIDDEN_PATTERNS if p.search(text)]

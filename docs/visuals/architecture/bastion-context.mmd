@@ -1,55 +1,40 @@
-%% BASTION — context + component diagram (the organ's PRIMARY representation)
-%% BASTION is the ONE shipped organ: a single-GPU Ollama safety broker (PyPI bastion-broker,
-%% v0.6.0 committed but UNTAGGED). It owns :11434 as a transparent proxy in front of the real
-%% Ollama backend on :11435, serializing model swaps behind a VRAM budget + affinity scheduler.
-%% Couplings are HAND-AUTHORED from the estate-atlas §2 BASTION card + BASTION's ADRs (ADR-005-B,
-%% ADR-006, ADR-007) — BASTION's own docs are deliberately organ-agnostic, so every external
-%% seam is evidenced consumer-side (:11434 port-ownership), never from BASTION's own docs.
-%% HONESTY RULE: aspirational/deferred seams are DOTTED so the diagram never overstates maturity —
-%% the planned broker MCP adapter (broker_snapshot_v1, ADR-005-B "acknowledged, not yet fired")
-%% and the deferred bastion-client first publish are drawn dotted; built live seams are thick (==>).
+%% What talks to BASTION, and what happens inside it. The text version, with the reasons,
+%% is in docs/architecture.md. After a change here, render bastion-context.svg again.
 flowchart TB
-  subgraph BAS["BASTION · single-GPU Ollama safety broker (:11434)"]
+  accTitle: BASTION between its clients and Ollama
+  accDescr: Programs, agents and the operator reach BASTION on port 11434. Requests that need the card wait in one queue. A memory ledger and a watchdog guard it. BASTION forwards each granted request to Ollama on port 11435.
+
+  PROG[["Programs that use Ollama<br/>unchanged"]]
+  CLI[["bastion-client<br/>Python package"]]
+  AGENT[["Other agents<br/>A2A protocol"]]
+  OPER[["Operator<br/>dashboard, curl, Prometheus"]]
+
+  subgraph BAS["BASTION, port 11434"]
     direction TB
-    PROXY["Ollama Proxy · /api/*<br/>use_mmap:false inject (if unset)<br/>NDJSON stream · priority-tier detect"]
-    A2A["A2A Interface · /a2a/*<br/>agent card · task lifecycle · leases"]
-    ADMIN["Admin API · /broker/*<br/>status · preload/unload · drain<br/>Prometheus metrics · health probes (ADR-006 auth)"]
-    QSCHED["Affinity Queue + Scheduler<br/>per-model sub-queues · priority aging<br/>2s swap cooldown · swap-rate limiter"]
-    VRAM["VRAM ledger<br/>assume / confirm / forget<br/>budget + overcommit guard"]
-    WD["Circuit breaker + Watchdog<br/>Ollama health gate · GPU lockup detect"]
-    PROXY -->|"scheduled /api/generate·chat·embed"| QSCHED
-    A2A -->|"infer / batch_infer"| QSCHED
-    ADMIN -->|"preload / unload / drain"| QSCHED
-    QSCHED -->|"reserve / commit / forget"| VRAM
-    WD -->|"drain / resume on health"| QSCHED
+    PROXY["Ollama proxy<br/>/api/* and /v1/*"]
+    A2A["Agent interface<br/>/a2a/*"]
+    ADMIN["Admin routes<br/>/broker/*"]
+    QUEUE["Queue and scheduler<br/>one line per model, by priority<br/>brakes on swaps and on steady load"]
+    VRAM["Memory ledger<br/>books before a model loads"]
+    WD["Watchdog<br/>checks Ollama and the card"]
+    PROXY --> QUEUE
+    A2A --> QUEUE
+    ADMIN -->|"preload, unload, drain"| QUEUE
+    QUEUE -->|"does it fit?"| VRAM
+    WD -->|"pause and resume"| QUEUE
   end
 
-  GH[["AI agent client"]]
-  SL[["digest client"]]
-  SP[["stenopipe · PARROT"]]
-  PP[["publish-pipeline"]]
-  OLL[(":11435<br/>Ollama backend")]
-  BC["bastion-client v0.2.0<br/>in-repo client SDK · publish deferred"]
-  MCPADP["broker MCP adapter<br/>broker_snapshot_v1"]
+  OLL[("Ollama<br/>port 11435")]
 
-  GH ==>|":11434 · embed / generate / jury / RSI-research"| PROXY
-  SL ==>|":11434 · digests (paused)"| PROXY
-  SP ==>|":11434 · refine"| PROXY
-  BC ==>|":11434 · Python client SDK"| PROXY
-  QSCHED ==>|":11435 · forward after grant"| OLL
-  ADMIN -.->|"broker_snapshot_v1 · wraps GET /broker/snapshot<br/>ADR-005-B / ADR-007 · NOT BUILT"| MCPADP
-  BC -.->|"first publish · pre-publish scrub gate (deferred)"| PP
+  PROG --> PROXY
+  CLI --> PROXY
+  AGENT --> A2A
+  OPER --> ADMIN
+  QUEUE ==>|"granted requests"| OLL
 
-  classDef comp fill:#3a3016,stroke:#d9a441,color:#ffe9b8;
-  classDef private fill:#12294d,stroke:#5b9be0,color:#d9e8fb;
-  classDef public fill:#123a1c,stroke:#5cbf78,color:#d7f5dd;
-  classDef blocked fill:#3f1f12,stroke:#e8743b,color:#ffd9c2;
-  classDef never fill:#2b343b,stroke:#8fa1ad,color:#e0e7ec;
-  classDef tooling fill:#1b2350,stroke:#7f8bd0,color:#dde2fb;
-  classDef substrate fill:#2f2a22,stroke:#a89a80,color:#eadfce;
+  classDef inside fill:#3a3016,stroke:#d9a441,color:#ffe9b8;
+  classDef outside fill:#12294d,stroke:#5b9be0,color:#d9e8fb;
   classDef store fill:#0f2f36,stroke:#43c7dd,color:#d4f6fb;
-  classDef planned fill:#241546,stroke:#a98fd4,color:#e6dcf7,stroke-dasharray:5 4;
-  class A2A,ADMIN,ADRs,BC,MCPADP,PROXY,QSCHED,VRAM,WD,adapter,broker,diagram,digests,gate,inject,probes,side,thick comp;
-  class GH,SL,SP private;
-  class PP tooling;
+  class PROXY,A2A,ADMIN,QUEUE,VRAM,WD inside;
+  class PROG,CLI,AGENT,OPER outside;
   class OLL store;

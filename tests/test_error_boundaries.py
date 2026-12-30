@@ -21,6 +21,7 @@ from bastion.health import check_gpu_safe, get_vram_free_gb, query_gpu_status
 from bastion.models import (
     BrokerConfig,
     GPUConfig,
+    GPUReading,
     GPUStatus,
     ModelInfo,
     OllamaConfig,
@@ -149,7 +150,7 @@ class TestOllamaUnreachable:
     async def test_can_load_model_checks_gpu_even_when_ollama_down(
         self, tracker: VRAMTracker,
     ) -> None:
-        """Even if Ollama is unreachable, GPU temperature check should still work."""
+        """Even if Ollama is unreachable, a card that can't be read is still found out."""
         with (
             patch.object(
                 tracker._http, "get",
@@ -158,12 +159,14 @@ class TestOllamaUnreachable:
             ),
             patch(
                 "bastion.vram.query_gpu_status",
-                AsyncMock(return_value=GPUStatus(temperature_c=95)),
+                AsyncMock(return_value=GPUStatus(
+                    reading=GPUReading.UNKNOWN, reading_error="GPU is lost",
+                )),
             ),
         ):
             can, reason = await tracker.can_load_model("test:7b")
         assert can is False
-        assert "hot" in reason.lower()
+        assert "GPU is lost" in reason
 
     @pytest.mark.asyncio
     async def test_get_loaded_models_returns_none_on_http_error(
@@ -265,14 +268,6 @@ class TestGPUQueryFailure:
         assert safe is False
         assert "power" in reason.lower()
 
-    @pytest.mark.asyncio
-    async def test_check_gpu_safe_detects_high_vram(self) -> None:
-        with patch("bastion.health.query_gpu_status", AsyncMock(return_value=GPUStatus(
-            vram_used_mb=31000, vram_total_mb=32000
-        ))):
-            safe, reason = await check_gpu_safe(GPUConfig())
-        assert safe is False
-        assert "vram" in reason.lower()
 
 
 # ---------------------------------------------------------------------------

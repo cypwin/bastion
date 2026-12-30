@@ -13,7 +13,7 @@ API:
 from __future__ import annotations
 
 import logging
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -196,7 +196,7 @@ async def test_get_catalog_returns_dict() -> None:
 
 
 async def test_get_snapshot_returns_machine_snapshot_dict() -> None:
-    """get_snapshot parses a MachineSnapshot-shaped payload (history=1)."""
+    """get_snapshot asks for the one snapshot itself, not for a list that holds it."""
     payload = {
         "snapshot_ts": 1234567890.0,
         "broker": None,
@@ -213,20 +213,7 @@ async def test_get_snapshot_returns_machine_snapshot_dict() -> None:
     ) as get:
         assert await client.get_snapshot() == payload
         get.assert_awaited_once_with(
-            "http://localhost:11434/broker/snapshot",
-            params={"history": 1},
-        )
-
-
-async def test_get_snapshot_forwards_history() -> None:
-    client = BastionClient("http://localhost:11434")
-    with patch.object(
-        client._client, "get", new=AsyncMock(return_value=_resp(200, {}))
-    ) as get:
-        await client.get_snapshot(history=5)
-        get.assert_awaited_once_with(
-            "http://localhost:11434/broker/snapshot",
-            params={"history": 5},
+            "http://localhost:11434/broker/snapshot", params=None
         )
 
 
@@ -437,6 +424,7 @@ async def test_post_preload_sends_model_and_returns_json() -> None:
         post.assert_awaited_once_with(
             "http://localhost:11434/broker/preload",
             json={"model": "qwen3:14b"},
+            timeout=ANY,
         )
 
 
@@ -453,6 +441,7 @@ async def test_post_unload_sends_model_and_returns_json() -> None:
         post.assert_awaited_once_with(
             "http://localhost:11434/broker/unload",
             json={"model": "llama3.1:8b"},
+            timeout=ANY,
         )
 
 

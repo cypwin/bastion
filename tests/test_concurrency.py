@@ -422,6 +422,8 @@ def _burst_config(max_queue_size: int = 256) -> BrokerConfig:
         gpu=GPUConfig(total_vram_gb=32.0, headroom_gb=6.0, max_temperature_c=82),
         scheduler=SchedulerConfig(
             cooldown_seconds=0.0,
+            swap_rate_warn_cooldown_seconds=0.0,
+            swap_rate_critical_cooldown_seconds=0.0,
             model_affinity_bonus=10.0,
             aging_rate=2.0,
             max_queue_size=max_queue_size,

@@ -11,10 +11,27 @@ BASTION's HTTP API rather than the broker's release number — see
 
 ## [Unreleased]
 
+### Added
+- `api_key` and `admin_url`, for a broker that asks for a key or has an admin port of its
+  own. Until now the client could not reach either in full.
+- `BastionError`, with the broker's own reason, its `reason_code` and `retry_after`. It is
+  an `httpx.HTTPStatusError`, so code that catches that keeps working.
+- `VRAMInfo.gpu_state`: `ok`, `unknown` or `unmonitored`.
+
+### Changed
+- `check_vram()` gives `None` for a figure the broker does not have. It gave 0, so a card
+  that can't be read looked like an empty one.
+- A second try waits as long as the broker asks. When the broker won't load the model, there
+  is no second try, and the error comes at once.
+
+### Removed
+- The tier names `council`, `extraction`, `analysis`, `embedding` and `indexing`. Use
+  `interactive`, `agent`, `pipeline` or `background`. As before, a name the client does not
+  know counts as `agent`.
+
 ## [0.2.0] - 2026-08-05
 
-First published release. The package existed in-tree before this and was
-installed from source; this is its first appearance on PyPI.
+Installed from a checkout. This version was not uploaded to PyPI.
 
 ### Added
 - `BastionClient` — async client over `httpx.AsyncClient` covering `infer`,

@@ -13,9 +13,9 @@ Contracts exercised here:
     * Edge detection + a 2-tick hysteresis (``contention_hysteresis_ticks``): a
       single over-threshold tick fires nothing; the event fires only after the
       condition holds for two consecutive ticks.
-    * The coincidence join is the moat: an event fires ONLY when a threshold
+    * The coincidence join: an event fires ONLY when a threshold
       crossing coincides with an active inference stall. Over-threshold with no
-      stall -> no event (htop sees the IO; only BASTION sees the coincidence).
+      stall -> no event.
     * Capped at 50 in a ``deque(maxlen=50)``.
     * PSI / disk legs degrade independently when one input is ``None``.
 

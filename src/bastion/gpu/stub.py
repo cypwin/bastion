@@ -12,7 +12,7 @@ from bastion.models import GPUStatus
 class StubBackend:
     """No-op GPU backend for systems without nvidia-smi."""
 
-    async def query_status(self, timeout_seconds: int = 5) -> GPUStatus:
+    async def query_status(self, timeout_seconds: float = 5) -> GPUStatus:
         return GPUStatus()
 
     async def get_vram_free_gb(self) -> float | None:

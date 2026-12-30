@@ -3,9 +3,9 @@
 Both ``/broker/preload`` routes are residency-INCREASING load paths. They must
 pass through the SAME non-skippable chokepoint as the scheduler swap: the load
 serializer, with the swap brake's authoritative ``acquire()`` running inside it,
-``record_load()`` after a successful load. A direct ``keep_alive:-1`` POST that
-bypassed the serializer would be the unbounded swap-velocity hole the brake
-exists to close.
+``record_load()`` after a successful load. A direct load POST that bypassed
+the serializer would be the unbounded swap-velocity hole the brake exists to
+close.
 
 These tests inject lightweight fakes for the scheduler + VRAM tracker globals
 (no real lifespan / Ollama), and intercept ``httpx.AsyncClient`` so every
@@ -21,10 +21,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import bastion.server as srv
-from bastion.models import BrokerConfig, SwapBrakeConfig
+from bastion.models import BrokerConfig, ModelInfo, RequestOverrides, SwapBrakeConfig
 from bastion.ratelimit import RateLimitMiddleware
 from bastion.server import create_admin_app, create_app
 from bastion.swapbrake import BrakeDecision, BrakeState, SwapBrake
+from bastion.vram import default_num_ctx
 
 # ── lightweight fakes ──────────────────────────────────────────────────
 
@@ -55,6 +56,9 @@ class _FakeScheduler:
         self.swap_brake = brake
         self.load_serializer = asyncio.Semaphore(1)
 
+    def lift_hold(self, model: str) -> None:
+        pass
+
 
 class _FakeLoadedModel:
     def __init__(self, name: str, vram_gb: float = 1.0) -> None:
@@ -67,16 +71,38 @@ class _FakeTracker:
         self._can_load = can_load
         self._pinned: set[str] = set()
         self._resident: set[str] = resident if resident is not None else set()
+        self.estimates: dict[str, float] = {}
 
     async def can_load_model(self, model: str) -> tuple[bool, str]:
         return (self._can_load, "" if self._can_load else "no room")
 
+    async def get_loaded_models(self) -> list[Any]:
+        return []
+
+    def estimate_vram_gb(self, model: str) -> float:
+        return self.estimates.get(model, 1.0)
+
+    async def fresh_estimate_vram_gb(self, model: str) -> float:
+        return self.estimate_vram_gb(model)
+
+
+# The status Ollama answers the next load POST with; tests that need a
+# refusal set it, and the autouse fixture resets it.
+_OLLAMA_STATUS = {"code": 200}
+
 
 class _FakeResponse:
-    status_code = 200
+    def __init__(self) -> None:
+        self.status_code = _OLLAMA_STATUS["code"]
 
     def json(self) -> dict:
+        if self.status_code >= 400:
+            return {"error": "model does not support generate"}
         return {}
+
+    @property
+    def text(self) -> str:
+        return str(self.json())
 
     def raise_for_status(self) -> None:
         pass
@@ -110,6 +136,7 @@ def _make_recording_client_factory(records: list[dict[str, Any]]):
                     "url": url,
                     "model": model,
                     "keep_alive": keep_alive,
+                    "options": body.get("options"),
                     "increasing": increasing,
                     "serializer_locked": (
                         sched.load_serializer.locked() if sched is not None else None
@@ -139,6 +166,13 @@ def _reset_globals():
 @pytest.fixture
 def records() -> list[dict[str, Any]]:
     return []
+
+
+@pytest.fixture(autouse=True)
+def _reset_ollama_status():
+    _OLLAMA_STATUS["code"] = 200
+    yield
+    _OLLAMA_STATUS["code"] = 200
 
 
 @pytest.fixture(autouse=True)
@@ -175,11 +209,104 @@ def test_preload_holds_serializer_and_consults_brake_before_load(factory, record
     # Brake consulted, then debited, exactly once.
     assert brake.acquired == ["qwen3:14b"]
     assert brake.loaded == ["qwen3:14b"]
-    # Exactly one keep_alive:-1 load POST, held under the serializer.
+    # Exactly one load POST, held under the serializer; it does not pin.
     loads = [r for r in records if r["model"] == "qwen3:14b"]
     assert len(loads) == 1
-    assert loads[0]["keep_alive"] == -1
+    assert loads[0]["keep_alive"] is None
     assert loads[0]["serializer_locked"] is True
+
+
+@pytest.mark.parametrize("factory", [create_app, create_admin_app])
+@pytest.mark.parametrize(
+    ("switch", "expected"),
+    [(False, {"use_mmap": False, "num_ctx": 4096}), (True, {"num_ctx": 4096})],
+    ids=["default-adds-false", "switch-off-adds-nothing"],
+)
+def test_preload_load_body_follows_the_config_switch(factory, switch, expected, records):
+    """The admin preload's load POST honours request_overrides.use_mmap, like the proxy."""
+    _install(_PROCEED)
+    config = BrokerConfig(request_overrides=RequestOverrides(use_mmap=switch))
+    client = TestClient(factory(config))
+
+    resp = client.post("/broker/preload", json={"model": "qwen3:14b"})
+
+    assert resp.status_code == 200
+    loads = [r for r in records if r["model"] == "qwen3:14b"]
+    assert len(loads) == 1
+    assert loads[0]["options"] == expected
+
+
+# ── Preload at the context a request gets, and never pin forever ──
+
+
+def _registry_config() -> BrokerConfig:
+    """A registry context that differs from the global fallback, so the test
+    can tell the shared rule (registry wins) from a hard-coded fallback."""
+    return BrokerConfig(
+        models={"qwen3:14b": ModelInfo(vram_gb=9.0, default_num_ctx=8192)},
+        request_overrides=RequestOverrides(default_num_ctx=4096),
+    )
+
+
+@pytest.mark.parametrize("factory", [create_app, create_admin_app])
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        (_registry_config(), "qwen3:14b"),      # registry context wins
+        (_registry_config(), "mistral:7b"),     # unknown model: global fallback
+        (BrokerConfig(request_overrides=RequestOverrides(default_num_ctx=None)), "qwen3:14b"),
+    ],
+    ids=["registry-8192", "fallback-4096", "no-default-sends-none"],
+)
+def test_preload_loads_at_the_context_a_request_gets(factory, config, model, records):
+    """A preload, then a request at the booked context, is one load, not two.
+
+    Ollama reloads a resident model whose num_ctx differs from the new
+    request's. The proxy gives a request without num_ctx exactly
+    ``vram.default_num_ctx(config, model)``; the preload must load at that.
+    """
+    _install(_PROCEED)
+    client = TestClient(factory(config))
+
+    resp = client.post("/broker/preload", json={"model": model})
+
+    assert resp.status_code == 200
+    loads = [r for r in records if r["model"] == model]
+    assert len(loads) == 1
+    expected = default_num_ctx(config, model)
+    assert (loads[0]["options"] or {}).get("num_ctx") == expected
+
+
+@pytest.mark.parametrize("factory", [create_app, create_admin_app])
+def test_preload_never_pins_the_model_forever(factory, records):
+    """keep_alive -1 made the scheduler treat the broker's own preload as a
+    caller pin it must never evict. The load now takes Ollama's keep_alive
+    default, the same as a request through the proxy."""
+    _install(_PROCEED)
+    client = TestClient(factory(BrokerConfig()))
+
+    client.post("/broker/preload", json={"model": "qwen3:14b"})
+
+    loads = [r for r in records if r["model"] == "qwen3:14b"]
+    assert len(loads) == 1
+    assert loads[0]["keep_alive"] is None
+
+
+@pytest.mark.parametrize("factory", [create_app, create_admin_app])
+def test_preload_reports_ollamas_refusal_and_spends_nothing(factory, records):
+    """Ollama refusing the load (an embedding model on /api/generate answers
+    400) must not come back as "loaded", debit a swap-brake token or keep the
+    VRAM booking."""
+    brake = _install(_PROCEED)
+    _OLLAMA_STATUS["code"] = 400
+    client = TestClient(factory(BrokerConfig()))
+
+    resp = client.post("/broker/preload", json={"model": "nomic-embed-text"})
+
+    assert resp.status_code == 502
+    assert "does not support generate" in resp.json()["error"]
+    assert resp.json()["reason_code"] == "ollama_refused_load"
+    assert brake.loaded == []
 
 
 @pytest.mark.parametrize("factory", [create_app, create_admin_app])
@@ -290,6 +417,9 @@ class _FlipTracker:
     async def can_load_model(self, model: str) -> tuple[bool, str]:
         ok = self._results.pop(0) if self._results else True
         return (ok, "" if ok else "no room")
+
+    async def get_loaded_models(self) -> list[Any]:
+        return []
 
 
 class _FakeClock:
@@ -421,6 +551,18 @@ class TestPreloadReserveIsSwap:
         manager.commit.assert_awaited_once()
         manager.release.assert_not_awaited()
         assert brake.loaded == ["qwen3:14b"]
+
+    def test_preload_books_the_trackers_estimate_for_an_undeclared_model(self, records):
+        """The preload reservation sizes a model exactly as admission does,
+        not at the flat ``default_vram_estimate_gb``."""
+        _brake, manager = _install_with_manager(_PROCEED, reserve_raises=False)
+        srv._vram_tracker.estimates["big:30b"] = 21.625  # type: ignore[union-attr]
+        client = TestClient(create_app(BrokerConfig()))
+
+        resp = client.post("/broker/preload", json={"model": "big:30b"})
+
+        assert resp.status_code == 200
+        assert manager.reserve.call_args.args[1] == int(21.625 * 1024**3)
 
     def test_preload_fails_closed_when_reserve_refuses(self, records):
         """A fail-closed reserve (transient nvidia-smi miss on the cold path)

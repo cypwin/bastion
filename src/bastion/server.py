@@ -19,26 +19,41 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ipaddress
+import functools
 import json
 import logging
+import math
 import os
 import statistics
 import subprocess
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Request
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
+from fastapi.responses import (
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
+from pydantic import ValidationError
 
 import bastion
 from bastion import audit
-from bastion.auth import make_a2a_token_dependency, make_admin_key_dependency
+from bastion.auth import (
+    is_local_request,
+    make_a2a_token_dependency,
+    make_admin_key_dependency,
+    own_key,
+)
+from bastion.checkout import CHECKOUT, CommitsAhead
 from bastion.circuitbreaker import CircuitBreakerTransport
 from bastion.correlation import (
     ContentionEventDetector,
@@ -47,20 +62,47 @@ from bastion.correlation import (
     compute_risk_index,
     enrich_stall_reason,
 )
-from bastion.health import check_gpu_safe, query_gpu_status
+from bastion.gpu.nvidia import unwatched_cards, watch_card
+from bastion.health import (
+    GPU_UNREADABLE_PREFIX,
+    check_gpu_safe_status,
+    gpu_block_reason,
+    gpu_limit_reason,
+    load_block_reason,
+    publish_gpu_gauges,
+    query_gpu_status,
+    recent_failure,
+    set_blind_override,
+    set_catch_up_hook,
+    set_query_timeout,
+    set_readable_hook,
+    unreadable_cause,
+)
 from bastion.latency_aggregator import aggregate_latency
+from bastion.management_gate import (
+    ManagementGate,
+    make_control_dependency,
+    without_extra_slashes,
+)
 from bastion.metrics import (
     CONTENT_TYPE_LATEST,
     PROMETHEUS_AVAILABLE,
     get_metrics_text,
     record_contention_event,
     record_risk_dominant_factor,
+    set_concurrent_requests_active,
+    update_a2a_tasks_active,
+    update_pinned_vram_gb,
+    update_queue_depths,
     update_risk_index,
     update_thermal_coupling_active,
     update_thermal_headroom_celsius,
     update_vram_ledger_drift,
+    update_vram_usage,
+    update_vram_used_mb,
 )
 from bastion.middleware import MetricsMiddleware
+from bastion.modelname import canonical_model_name, model_key, name_fault
 from bastion.models import (
     BlockDeviceIOStats,
     BrokerCatalog,
@@ -74,10 +116,12 @@ from bastion.models import (
     ContentionSnapshot,
     CorrelationState,
     GPUExtendedStatus,
+    GPUReading,
     GPUStatus,
     InferenceThroughputState,
     IntentDeclaration,
     IntentResponse,
+    LoadedModel,
     MachineSnapshot,
     PriorityTier,
     ProcessSnapshot,
@@ -85,13 +129,28 @@ from bastion.models import (
     ThrashingVerdictLabel,
     XidEvent,
 )
-from bastion.proxy import OllamaProxy
+from bastion.proxy import OllamaProxy, ollama_silent_text
 from bastion.queue import AffinityQueue
 from bastion.ratelimit import RateLimitMiddleware, find_rate_limiter
-from bastion.rebindguard import RebindGuardMiddleware
+from bastion.rebindguard import RebindGuardMiddleware, names_this_machine
 from bastion.scheduler import Scheduler
+from bastion.slot import (
+    SHUTTING_DOWN,
+    WorkStoppedError,
+    stop_work,
+    unless_client_leaves,
+    unscheduled,
+    wait_for_end,
+    without_a_slot,
+)
+from bastion.telemetry import init_telemetry, shutdown_telemetry
 from bastion.thrashing import ThrashingDetector, ThrashingVerdict
-from bastion.vram import VRAMManager, VRAMTracker, registry_lookup
+from bastion.vram import (
+    VRAM_STATE_UNKNOWN_REASON,
+    VRAMManager,
+    VRAMTracker,
+    default_num_ctx,
+)
 from bastion.watchdog import (
     ProcessMonitor,
     init_watchdog,
@@ -101,6 +160,8 @@ from bastion.watchdog import (
 )
 
 logger = logging.getLogger(__name__)
+
+_commits_ahead = CommitsAhead()
 
 # Module-level state (set during lifespan)
 _proxy: OllamaProxy | None = None
@@ -195,8 +256,8 @@ _pending_grants: dict[str, asyncio.Event] = {}
 
 # Maps request ID -> asyncio.Event set by the proxy when the Ollama response
 # completes. _dispatch_request awaits this to block the scheduler until one
-# request finishes before granting the next — prevents concurrent Ollama access
-# which can crash the GPU under sustained load.
+# request finishes before granting the next — so programs take turns
+# at the card instead of all pressing on Ollama at once.
 _pending_completions: dict[str, asyncio.Event] = {}
 
 # Tracks models with in-flight (actively running) inference requests.
@@ -206,6 +267,13 @@ _pending_completions: dict[str, asyncio.Event] = {}
 _inflight_models: dict[str, int] = {}  # model -> count of in-flight requests
 _inflight_lock: asyncio.Lock | None = None  # initialized in lifespan
 
+# Grants whose work is running now, by request ID, so that the work can be stopped.
+_running_grants: dict[str, asyncio.Event] = {}
+
+# How much longer than proxy.inference_timeout_seconds an answer may give no sign of
+# itself. The HTTP client gives up first, so only a slot nobody returned gets here.
+_ANSWER_GRACE_SECONDS = 60.0
+
 # S6: Active intent declarations (intent_id -> IntentDeclaration)
 _active_intents: dict[str, IntentDeclaration] = {}
 
@@ -213,11 +281,35 @@ _active_intents: dict[str, IntentDeclaration] = {}
 _resolved_intents: dict[str, tuple] = {}
 
 
+# When each intent ends (intent_id -> monotonic time), and how long one lasts after
+# it was declared or last used. Its client may have died without completing it.
+_intent_ends: dict[str, float] = {}
+_INTENT_LIFETIME_SECONDS = 3600.0
+
+
+def _keep_intent(intent_id: str) -> None:
+    """Give an intent its full lifetime from now."""
+    _intent_ends[intent_id] = time.monotonic() + _INTENT_LIFETIME_SECONDS
+
+
+def _drop_expired_intents() -> None:
+    """Forget the intents nobody has used for their whole lifetime."""
+    now = time.monotonic()
+    for intent_id in [i for i, end in _intent_ends.items() if now >= end]:
+        del _intent_ends[intent_id]
+        _resolved_intents.pop(intent_id, None)
+        if _active_intents.pop(intent_id, None) is not None:
+            logger.info("Intent expired: %s", intent_id)
+
+
 def _lookup_intent(intent_id: str):
     """Look up an active intent by ID for priority resolution.
 
     Returns (PriorityTier, model_sequence) or None if not found/expired.
     """
+    _drop_expired_intents()
+    if intent_id in _intent_ends:
+        _keep_intent(intent_id)
     return _resolved_intents.get(intent_id)
 
 # ── Recent requests ring buffer (S5: Dashboard Evolution) ────────────
@@ -322,7 +414,18 @@ async def _collect_contention() -> ContentionSnapshot | None:
         return None
 
 
-async def _collect_gpu_extended() -> GPUExtendedStatus | None:
+def _name_the_watched_card(names: list[str]) -> None:
+    """With several cards, log which one is watched; a warning unless the owner chose it."""
+    words = unwatched_cards(names)
+    if words is None:
+        return
+    if _config is not None and "index" in _config.gpu.model_fields_set:
+        logger.info("%s", words)
+    else:
+        logger.warning("%s. Set gpu.index to the card Ollama uses", words)
+
+
+async def _collect_gpu_extended(card_answers: bool = True) -> GPUExtendedStatus | None:
     """Assemble the slow-path GPU leg (spec 4.3, ~30s slow tick).
 
     Routes every signal through the ``GPUBackend`` seam (Constraint #7c): the
@@ -333,20 +436,29 @@ async def _collect_gpu_extended() -> GPUExtendedStatus | None:
     pre-R418 driver (no PCIe tx/rx) yields ``[]``/``None`` rather than killing
     the slow tick. The ``recent_xids`` list is already bounded (maxlen 20) at
     the backend.
+
+    With *card_answers* false only the kernel log is read. The other queries ask
+    the card itself, and on a hung one each would wait out its time limit.
     """
     from bastion.gpu import get_backend
 
     backend = get_backend()
-    try:
-        throttle_reasons = await backend.query_throttle_reasons()
-    except Exception:
-        logger.debug("throttle-reasons slow poll failed", exc_info=True)
-        throttle_reasons = []
-    try:
-        pcie_tx, pcie_rx = await backend.query_pcie_throughput()
-    except Exception:
-        logger.debug("PCIe-throughput slow poll failed", exc_info=True)
-        pcie_tx, pcie_rx = None, None
+    throttle_reasons: list[str] = []
+    pcie_tx = pcie_rx = None
+    if card_answers:
+        try:
+            if not getattr(backend, "card_names", True):  # the stub has no such list
+                _name_the_watched_card(await backend.list_cards())  # type: ignore[attr-defined]
+        except Exception:
+            logger.debug("listing the cards failed", exc_info=True)
+        try:
+            throttle_reasons = await backend.query_throttle_reasons()
+        except Exception:
+            logger.debug("throttle-reasons slow poll failed", exc_info=True)
+        try:
+            pcie_tx, pcie_rx = await backend.query_pcie_throughput()
+        except Exception:
+            logger.debug("PCIe-throughput slow poll failed", exc_info=True)
     try:
         xid_rows = await backend.query_xid_errors()
     except Exception:
@@ -354,9 +466,12 @@ async def _collect_gpu_extended() -> GPUExtendedStatus | None:
         xid_rows = []
 
     recent_xids = [XidEvent(**row) for row in xid_rows]
-    # xid_count_since_start lives on NvidiaBackend; StubBackend has no such
-    # attribute, so read it defensively (0 on non-NVIDIA — correct, complete).
-    xid_count = getattr(backend, "xid_count_since_start", 0)
+    # Both live on NvidiaBackend; StubBackend has neither, so read them
+    # defensively (0 and None on non-NVIDIA — correct, complete).
+    xid_count: int | None = getattr(backend, "xid_count_since_start", 0)
+    xid_scan_error: str | None = getattr(backend, "xid_scan_error", None)
+    if xid_scan_error is not None and not xid_count:
+        xid_count = None  # nobody could look, so zero would be a claim
 
     return GPUExtendedStatus(
         throttle_reasons=throttle_reasons,
@@ -364,11 +479,14 @@ async def _collect_gpu_extended() -> GPUExtendedStatus | None:
         pcie_rx_kb_s=pcie_rx,
         recent_xids=recent_xids,
         xid_count_since_start=xid_count,
+        xid_scan_error=xid_scan_error,
         last_polled_at=time.time(),
     )
 
 
-async def _collect_process_snapshot(slow_tick: bool) -> ProcessSnapshot | None:
+async def _collect_process_snapshot(
+    slow_tick: bool, ollama_answers: bool = True,
+) -> ProcessSnapshot | None:
     """Assemble the per-process attribution leg (spec 5.3 / 4.5).
 
     Delegates to the broker-side ``SystemDataCollector.collect_process_snapshot``
@@ -382,7 +500,9 @@ async def _collect_process_snapshot(slow_tick: bool) -> ProcessSnapshot | None:
     """
     try:
         collector = _get_system_collector()
-        return await collector.collect_process_snapshot(_config, slow_tick=slow_tick)
+        return await collector.collect_process_snapshot(
+            _config, slow_tick=slow_tick, ollama_answers=ollama_answers,
+        )
     except Exception:
         logger.exception("process snapshot leg failed; emitting None leg")
         return None
@@ -465,6 +585,7 @@ async def _collect_broker_status_lite() -> BrokerStatus | None:
             current_model=_scheduler.current_model if _scheduler else None,
             total_requests_served=_proxy._requests_served if _proxy else 0,
             total_model_swaps=_scheduler.total_swaps if _scheduler else 0,
+            failed_model_swaps=_scheduler.failed_swaps if _scheduler else 0,
             state="draining" if (_scheduler and _scheduler.is_draining) else "running",
             total_dispatched=_scheduler.total_dispatched if _scheduler else 0,
             inflight_models=dict(_inflight_models),
@@ -472,6 +593,31 @@ async def _collect_broker_status_lite() -> BrokerStatus | None:
     except Exception:
         logger.exception("broker status leg failed; emitting None leg")
         return None
+
+
+def _pinned_vram_gb(loaded: list[LoadedModel]) -> float:
+    """What the models that a program asked Ollama to keep loaded hold on the card."""
+    pinned = _vram_tracker._pinned if _vram_tracker is not None else set()
+    return sum(m.on_card_gb for m in loaded if m.name in pinned)
+
+
+def _publish_load_gauges(broker: BrokerStatus, gpu_index: int) -> None:
+    """Publish what waits, what runs, and how much of the card the loaded models hold.
+
+    Every snapshot does this. The code that starts a request or a load knows some of
+    it too, but nothing there runs again when the request ends or the model leaves.
+    """
+    update_queue_depths(broker.queue_by_model)
+    set_concurrent_requests_active(sum((broker.inflight_models or {}).values()))
+    if _a2a_handler is not None:
+        for state in ("submitted", "working"):
+            update_a2a_tasks_active(state=state, count=_a2a_handler._store.count_by_state(state))
+    if broker.vram_state == "unknown":
+        return  # the list of models is empty then because nobody could read it
+    on_card = sum(m.on_card_gb for m in broker.loaded_models)
+    update_vram_usage(round(on_card * 1024**3))
+    update_vram_used_mb(gpu_index=str(gpu_index), mb=on_card * 1024)
+    update_pinned_vram_gb(gpu_index=str(gpu_index), gb=_pinned_vram_gb(broker.loaded_models))
 
 
 def _slow_tick_divisor() -> int:
@@ -516,20 +662,36 @@ async def _collect_machine_snapshot(tick: int) -> MachineSnapshot:
 
     try:
         gpu = await query_gpu_status()
+        # The scheduler publishes these too, but only while work is queued.
+        publish_gpu_gauges(gpu)
     except Exception:
-        logger.exception("GPU status leg failed; using empty GPUStatus")
-        gpu = GPUStatus()
+        logger.exception("GPU status leg failed; reporting the GPU as unknown")
+        gpu = GPUStatus(
+            reading=GPUReading.UNKNOWN, reading_error="the status query crashed",
+            gpu_index=_config.gpu.index if _config else 0,
+        )
 
     broker = await _collect_broker_status_lite()
+    if broker is not None:
+        try:
+            _publish_load_gauges(broker, gpu.gpu_index)
+        except Exception:
+            logger.debug("load gauges not published", exc_info=True)
     contention = await _collect_contention()
     inference = _collect_inference_throughput()
 
     slow = _slow_tick_divisor()
+    # A hung card would hold up each of the slow queries in turn, and with them
+    # the second reading that closes the gate.
+    card_answers = gpu.reading is not GPUReading.UNKNOWN
     # Process attribution: the cheap top-N / IO / watchlist legs run every fast
     # tick; the subprocess-heavy churn + GPU-join legs run only on the slow tick
     # (gated inside the collector by ``slow_tick``). The assembled snapshot is
     # cached for GET /broker/processes so the endpoint works headless.
-    process = await _collect_process_snapshot(slow_tick=(tick % slow == 0))
+    process = await _collect_process_snapshot(
+        slow_tick=tick % slow == 0 and card_answers,
+        ollama_answers=broker is not None and broker.vram_state != "unknown",
+    )
     if process is not None:
         _process_snapshot_latest = process
 
@@ -537,7 +699,7 @@ async def _collect_machine_snapshot(tick: int) -> MachineSnapshot:
         # Slow tick: refresh the subprocess-heavy GPU extended leg and cache it
         # so fast ticks reuse the latest value without re-polling.
         try:
-            _gpu_extended_latest = await _collect_gpu_extended()
+            _gpu_extended_latest = await _collect_gpu_extended(card_answers)
         except Exception:
             logger.debug("gpu_extended slow collection failed", exc_info=True)
         # Publish the signed VRAM ledger-drift gauge (spec 5.4). Drift =
@@ -613,9 +775,7 @@ def _worst_thrashing_verdict() -> str | None:
         return None
     if not snaps:
         return None
-    # Rank OK < WARNED < HALTED; return the worst label seen.
-    order = {"OK": 0, "WARNED": 1, "HALTED": 2}
-    worst = max(snaps, key=lambda s: order.get(str(s.verdict), 0))
+    worst = max(snaps, key=lambda s: _THRASHING_VERDICT_ORDER[s.verdict])
     return str(worst.verdict)
 
 
@@ -669,7 +829,7 @@ async def _collect_correlation_state(
     inference_stalled = bool(stall_reason_base)
 
     # (2) Discrete contention detector — fire only on a pressure crossing that
-    # COINCIDES with a real inference stall (the moat). Emits the bounded-kind
+    # COINCIDES with a real inference stall. Emits the bounded-kind
     # Prometheus counter on a fired event (attribution stays JSON-only).
     if _contention_detector is not None:
         try:
@@ -829,7 +989,7 @@ async def _machine_snapshot_loop() -> None:
 
 
 async def _handle_snapshot(request: Request) -> Any:
-    """Standalone handler for ``GET /broker/snapshot`` (dual-registered, 4.10).
+    """Standalone handler for ``GET /broker/snapshot`` (dual-registered).
 
     Returns the most recent ``MachineSnapshot`` from the in-memory deque. If
     the collection loop has not produced one yet (e.g. immediately after
@@ -837,7 +997,7 @@ async def _handle_snapshot(request: Request) -> Any:
     an empty body before the first tick. ``?history=N`` returns the last N
     snapshots (newest first), capped at the deque length. ``?include_ring=true``
     expands the full correlation ring into ``correlation.recent_ring_events``
-    (debug surface, spec 6.1) instead of the default bounded tail.
+    (debug surface) instead of the default bounded tail.
     """
     history_raw = request.query_params.get("history")
     if history_raw is not None:
@@ -937,7 +1097,7 @@ async def _snapshot_stream_events(
     # Poll on a short sub-cadence so disconnects are noticed quickly, but only
     # push a new data frame when a fresh snapshot has actually landed.
     poll = min(0.5, interval)
-    while True:
+    while not _stopping:
         if await request.is_disconnected():
             break
         await asyncio.sleep(poll)
@@ -953,10 +1113,9 @@ async def _snapshot_stream_events(
 async def _handle_snapshot_stream(request: Request) -> Any:
     """Standalone handler for ``GET /broker/snapshot/stream`` (dual-registered).
 
-    Server-Sent-Events surface (spec 5.6) that pushes the latest
-    ``MachineSnapshot`` to web/monitoring/MCP clients. Supersedes the older
-    2026-03-13 ``/broker/status/stream``; the TUI is unaffected (it keeps
-    polling). Returns **501** when the stream is disabled by config
+    Server-Sent-Events surface that pushes the latest ``MachineSnapshot``
+    to web/monitoring/MCP clients; the TUI polls instead. Returns **501**
+    when the stream is disabled by config
     (``observability.snapshot_stream_enabled``); caps concurrent clients at
     ``_SNAPSHOT_STREAM_MAX_CLIENTS`` (8) and returns **503** beyond that. The
     live-client counter is decremented in the generator's ``finally`` so a
@@ -996,9 +1155,9 @@ async def _handle_snapshot_stream(request: Request) -> Any:
 
 
 async def _handle_contention(request: Request) -> Any:
-    """Standalone handler for ``GET /broker/contention`` (dual-registered, 4.10).
+    """Standalone handler for ``GET /broker/contention`` (dual-registered).
 
-    Returns the host-pressure leg (``ContentionSnapshot``, spec 4.4) of the
+    Returns the host-pressure leg (``ContentionSnapshot``) of the
     most recent ``MachineSnapshot`` when the loop has produced one; otherwise
     collects the leg on demand so the endpoint never 404s before the first
     tick. ``None`` legs (no PSI on an old kernel/container, no powercap, no
@@ -1019,9 +1178,9 @@ async def _handle_contention(request: Request) -> Any:
 
 
 async def _handle_gpu_extended(request: Request) -> Any:
-    """Standalone handler for ``GET /broker/gpu/extended`` (dual-registered, 4.10).
+    """Standalone handler for ``GET /broker/gpu/extended`` (dual-registered).
 
-    Returns the slow-path GPU leg (``GPUExtendedStatus``, spec 4.3) — throttle
+    Returns the slow-path GPU leg (``GPUExtendedStatus``) — throttle
     reasons, PCIe tx/rx, recent Xids. Serves the cached value the slow tick
     maintains (``_gpu_extended_latest``); if no slow tick has run yet it
     collects once on demand. On a ``StubBackend`` / non-NVIDIA host the lists
@@ -1036,14 +1195,14 @@ async def _handle_gpu_extended(request: Request) -> Any:
 
 
 async def _handle_processes(request: Request) -> Any:
-    """Standalone handler for ``GET /broker/processes`` (dual-registered, 4.10).
+    """Standalone handler for ``GET /broker/processes`` (dual-registered).
 
-    Returns the most-recent ``ProcessSnapshot`` (spec 4.5) the slow tick
+    Returns the most-recent ``ProcessSnapshot`` the slow tick
     maintains. If no tick has run yet it collects one on demand (fast legs only)
     so the endpoint returns **empty lists, not a 404**, before the first run. On
     a ``StubBackend`` / no-GPU host ``gpu_processes`` is the correct complete
     empty list. This is the JSON surface for the attribution data, which is
-    **TUI + JSON only** — never a Prometheus label (Constraint #2).
+    **TUI + JSON only** — never a Prometheus label.
     """
     if _process_snapshot_latest is not None:
         return JSONResponse(_process_snapshot_latest.model_dump())
@@ -1065,7 +1224,7 @@ def _latest_correlation_dict() -> dict | None:
 async def _handle_correlation_risk(request: Request) -> Any:
     """Standalone handler for ``GET /broker/correlation/risk`` (dual-registered).
 
-    Surfaces the composite RiskIndex + CPU<->GPU thermal coupling (spec 6.4/6.5)
+    Surfaces the composite RiskIndex + CPU<->GPU thermal coupling
     from the correlation leg of the most recent ``MachineSnapshot``. If no tick
     has produced one yet it collects a snapshot on demand so the endpoint never
     404s before the first collection. Both inner fields may legitimately be
@@ -1091,7 +1250,7 @@ async def _handle_correlation_risk(request: Request) -> Any:
 async def _handle_correlation_contentions(request: Request) -> Any:
     """Standalone handler for ``GET /broker/correlation/contentions`` (dual-reg).
 
-    Returns the last-N discrete contention events (spec 6.3) from the detector's
+    Returns the last-N discrete contention events from the detector's
     dedicated bounded ``deque(maxlen=50)`` — kept separate from the snapshot body
     because contention events are not in the snapshot. Returns an **empty list,
     not a 404**, before the first coincidence fires. Attribution stays
@@ -1155,14 +1314,30 @@ def record_recent_request(
     })
 
 
+def _spelling_in_use(model: str) -> str:
+    """The spelling the broker already has for *model*, which may differ in capitals.
+
+    Ollama ignores case, but the queue groups by exact name. A second spelling
+    would wait in a line of its own, passed over while the first one is busy.
+    """
+    known: list[str] = _queue.get_models_with_requests() if _queue else []
+    if _scheduler:
+        known += _scheduler.vram.residency_cache.last_seen()
+        known += _scheduler.swap_brake.latched_models()
+    known += _inflight_models
+    key = model_key(model)
+    return next((name for name in known if model_key(name) == key), model)
+
+
 async def _enqueue_request(
     request: QueuedRequest,
 ) -> tuple[asyncio.Event, Callable[[], None], Callable[[], None]]:
     """Enqueue a scheduled request and return (grant_event, done_fn, cancel_fn).
 
-    Called by OllamaProxy for /api/generate, /api/chat, /api/embed.
-    The proxy awaits grant_event (set by scheduler when model is ready),
-    then calls done_fn() when the Ollama response has fully completed.
+    Called by OllamaProxy for /api/generate, /api/chat, /api/embed, and by
+    the A2A infer, batch_infer and preload skills.
+    The caller awaits grant_event (set by scheduler when model is ready),
+    then calls done_fn() when its granted work has fully completed.
     _dispatch_request awaits done_fn() before returning, which serializes
     all Ollama access through a single in-flight request at a time.
 
@@ -1174,16 +1349,45 @@ async def _enqueue_request(
     ------
     RuntimeError
         If the queue is full or broker is draining (caller should return 503).
+    ModelNotInstalledError
+        If Ollama does not have the model (caller should return its ``status``).
     """
-    # Reject new requests while draining
+    # The proxy keeps cloud models out of here by itself. An agent's need no place on the
+    # card either, so they wait for nothing.
+    elsewhere = _vram_tracker is not None and await _vram_tracker.runs_elsewhere(request.model)
+    # Before the queue, because the scheduler makes room for whatever is in it: a
+    # mistyped name would cost another program its loaded model.
+    if (
+        _vram_tracker is not None and not elsewhere
+        and not (_scheduler and _scheduler.is_draining)
+    ):
+        missing = await _vram_tracker.why_not_installed(request.model)
+        if missing is not None:
+            raise missing
+
+    # The one door into the queue, so everything behind it (residency, ledger,
+    # in-flight counts, swap brake) sees one name per model, the one /api/ps
+    # reports. The body keeps the client's spelling.
+    request.model = _spelling_in_use(canonical_model_name(request.model))
+
+    # Reject new requests while draining. Nothing is waited for from here to the end, or a
+    # request could join a queue that a stop has emptied already.
     if _scheduler and _scheduler.is_draining:
-        raise RuntimeError("Draining")
+        raise RuntimeError(f"Draining: {_current_drain_reason() or 'no reason given'}")
 
     grant_event = asyncio.Event()
+    if elsewhere:
+        # It takes no slot, but a stop has to know of it.
+        unscheduled.add(grant_event)
+        grant_event.set()
+        over = functools.partial(unscheduled.discard, grant_event)
+        return grant_event, over, over
     done_event = asyncio.Event()
     _pending_grants[request.id] = grant_event
     _pending_completions[request.id] = done_event
 
+    if _a2a_handler:
+        _a2a_handler.drop_ended_leases(request.model)
     accepted = _queue.enqueue(request)
     if not accepted:
         _pending_grants.pop(request.id, None)
@@ -1193,8 +1397,14 @@ async def _enqueue_request(
     # Wake the scheduler so it picks up the new request
     if _scheduler:
         _scheduler.notify()
+    if _a2a_handler:
+        _a2a_handler.note_use(request.model)
 
     def done_fn() -> None:
+        if _a2a_handler:
+            _a2a_handler.note_use(request.model)
+        if _scheduler and getattr(grant_event, "refused", False):
+            _scheduler.note_refused(request.model)
         evt = _pending_completions.pop(request.id, None)
         if evt:
             evt.set()
@@ -1207,6 +1417,8 @@ async def _enqueue_request(
             completion_evt.set()  # Unblock any waiter
         if _queue:
             _queue.cancel(request.id)
+        if _a2a_handler:
+            _a2a_handler.note_use(request.model)
 
     return grant_event, done_fn, cancel_fn
 
@@ -1218,7 +1430,15 @@ def has_inflight(model: str) -> bool:
     - If model has in-flight request → serialize (same-model requests)
     - If model has no in-flight request → can dispatch concurrently
     """
-    return _inflight_models.get(model, 0) > 0
+    key = model_key(model)  # Ollama ignores case, so one model can have two names here
+    return any(count > 0 and model_key(name) == key for name, count in _inflight_models.items())
+
+
+def _in_use(model: str) -> bool:
+    """True while a request for *model* runs or waits."""
+    key = model_key(model)
+    waiting = _queue.get_models_with_requests() if _queue else []
+    return has_inflight(model) or any(model_key(name) == key for name in waiting)
 
 
 def inflight_count() -> int:
@@ -1231,7 +1451,7 @@ def _release_swept_request(req: QueuedRequest) -> None:
 
     The grant event is marked ``swept`` before being set so the waiting
     proxy handler returns 504 instead of forwarding to Ollama — a sweep
-    is a rejection, not a grant (see KNOWN_ISSUES, resolved in v0.5).
+    is a rejection, not a grant.
     """
     grant_evt = _pending_grants.pop(req.id, None)
     if grant_evt:
@@ -1265,6 +1485,7 @@ async def _queue_sweep_loop(ttl_seconds: float) -> None:
     while True:
         try:
             await asyncio.sleep(60.0)
+            _drop_expired_intents()
             if not _queue:
                 continue
             swept = _queue.sweep_stale(ttl_seconds)
@@ -1278,11 +1499,13 @@ async def _queue_sweep_loop(ttl_seconds: float) -> None:
             await asyncio.sleep(5.0)
 
 
-def _dispatch_error_cleanup(request_id: str) -> None:
-    """Clean up tracking state when dispatch fails.
+def _dispatch_error_cleanup(request_id: str, reason: str = "dispatch_error") -> None:
+    """Clean up tracking state when the scheduler will not run a request.
 
     Pops from _pending_grants and _pending_completions, setting both events
-    so nothing waits forever. Called by scheduler._dispatch_error_fn.
+    so nothing waits forever. Called by scheduler._dispatch_error_fn (dispatch
+    failed) and scheduler._reject_fn (refused outright: ``exceeds_vram_budget`` or
+    ``kept_out``); the proxy maps ``reason`` to its answer.
 
     The grant event is marked ``rejected`` BEFORE being set — same
     unmarked-grant class as the swept-request bug (08e8bad): a bare set is
@@ -1291,16 +1514,42 @@ def _dispatch_error_cleanup(request_id: str) -> None:
     """
     grant_evt = _pending_grants.pop(request_id, None)
     if grant_evt:
-        grant_evt.rejected = "dispatch_error"  # type: ignore[attr-defined]
+        grant_evt.rejected = reason  # type: ignore[attr-defined]
         grant_evt.set()
     completion_evt = _pending_completions.pop(request_id, None)
     if completion_evt:
         completion_evt.set()
-    logger.warning("Dispatch error cleanup for request %s", request_id)
+    logger.warning("Rejected request %s (%s)", request_id, reason)
 
 
-async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> None:
+async def _wait_for_the_answer(
+    request: QueuedRequest, grant_event: asyncio.Event, done_event: asyncio.Event,
+) -> None:
+    """Return when the answer to *request* is over, so that its slot can go back.
+
+    An answer without a sign of life for too long is stopped first: the slot may not
+    go to a model swap while Ollama still works on it.
+    """
+    limit = (
+        _config.proxy.inference_timeout_seconds if _config else 300.0
+    ) + _ANSWER_GRACE_SECONDS
+    if await wait_for_end(grant_event, done_event, limit):
+        return
+    logger.warning(
+        "No sign of the answer to request %s for %.0f s; ending it to free its slot",
+        request.id, limit,
+    )
+    stop_work(grant_event, f"stopped after {limit:.0f} s without a sign of the answer")
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(done_event.wait(), timeout=5.0)
+    _pending_completions.pop(request.id, None)
+
+
+async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> bool:
     """Grant a queued request — called by Scheduler.
+
+    Returns False when the request is over and the model answered it with an error.
+    True does not mean it went well: a co-resident request is still running then.
 
     Dispatch strategy depends on whether a model swap is needed:
     - **Swap needed OR same-model in-flight**: block until inference completes
@@ -1308,8 +1557,9 @@ async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> 
     - **Co-resident model, no same-model in-flight**: grant and return immediately
       (concurrent dispatch — scheduler can dispatch to other models in parallel)
 
-    The done_fn() callback (called by proxy on Ollama response completion)
-    always handles cleanup of the inflight tracking state.
+    The done_fn() callback (called by the proxy or an A2A skill when its
+    granted work completes) always handles cleanup of the inflight tracking
+    state.
 
     Parameters
     ----------
@@ -1328,11 +1578,11 @@ async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> 
 
     if grant_event is None:
         logger.warning("Dispatch for unknown request %s (may have timed out)", request.id)
-        return
+        return True
 
     # Determine blocking strategy
     async with _inflight_lock:
-        model_inflight = _inflight_models.get(request.model, 0) > 0
+        model_inflight = has_inflight(request.model)
     should_block = needs_swap or model_inflight
 
     # Track this request as in-flight
@@ -1340,23 +1590,18 @@ async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> 
         _inflight_models[request.model] = _inflight_models.get(request.model, 0) + 1
 
     # Grant the request (unblocks proxy handler)
+    if done_event is not None:
+        _running_grants[request.id] = grant_event
     grant_event.set()
 
     if should_block:
         # Blocking path: wait for inference to complete before returning
         # This serializes swaps and same-model requests
         if done_event is not None:
-            timeout = (_config.proxy.inference_timeout_seconds if _config else 300.0) + 60.0
             try:
-                await asyncio.wait_for(done_event.wait(), timeout=timeout)
-            except TimeoutError:
-                logger.warning(
-                    "Completion event timed out for request %s (%.0fs) — "
-                    "client may have disconnected or Ollama hung",
-                    request.id, timeout,
-                )
-                _pending_completions.pop(request.id, None)
+                await _wait_for_the_answer(request, grant_event, done_event)
             finally:
+                _running_grants.pop(request.id, None)
                 # Clean up inflight tracking on blocking path
                 async with _inflight_lock:
                     count = _inflight_models.get(request.model, 1) - 1
@@ -1364,6 +1609,7 @@ async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> 
                         _inflight_models.pop(request.model, None)
                     else:
                         _inflight_models[request.model] = count
+        return not getattr(grant_event, "failed", False)
     else:
         # Non-blocking path: return immediately, let done_fn handle cleanup
         # The proxy's done_fn will decrement _inflight_models when complete
@@ -1376,24 +1622,10 @@ async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> 
             # inflight counter decrement ALWAYS runs — otherwise a raise
             # inside done_event.wait() (CancelledError, network errors, ...)
             # would pin the counter above its true value and block the
-            # scheduler from evicting this model forever. KNOWN_ISSUES,
-            # resolved in v0.4.1.
+            # scheduler from evicting this model forever.
             try:
                 if original_done_event is not None:
-                    timeout = (
-                        _config.proxy.inference_timeout_seconds
-                        if _config else 300.0
-                    ) + 60.0
-                    try:
-                        await asyncio.wait_for(
-                            original_done_event.wait(), timeout=timeout,
-                        )
-                    except TimeoutError:
-                        logger.warning(
-                            "Completion event timed out for non-blocking request %s (%.0fs)",
-                            request.id, timeout,
-                        )
-                        _pending_completions.pop(request.id, None)
+                    await _wait_for_the_answer(request, grant_event, original_done_event)
             except Exception:
                 logger.exception(
                     "Unexpected error waiting on completion event "
@@ -1401,6 +1633,7 @@ async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> 
                     request.id,
                 )
             finally:
+                _running_grants.pop(request.id, None)
                 # Decrement inflight tracking even when the wait failed —
                 # otherwise this model's counter is stuck above its true
                 # value and the scheduler refuses to evict it.
@@ -1419,7 +1652,6 @@ async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> 
                         )
                 # Wake the scheduler so it can dispatch queued same-model requests
                 # immediately instead of waiting for the next loop_interval timeout.
-                # (Fix for issue #3: see reference/QUEUE_STALENESS_INVESTIGATION.md)
                 if _scheduler:
                     try:
                         _scheduler.notify()
@@ -1431,6 +1663,7 @@ async def _dispatch_request(request: QueuedRequest, needs_swap: bool = True) -> 
 
         # Fire-and-forget: track completion in background
         asyncio.create_task(_cleanup_inflight(), name=f"inflight-cleanup-{request.id}")
+        return True
 
 
 async def _startup_self_test(config: BrokerConfig) -> None:
@@ -1438,31 +1671,53 @@ async def _startup_self_test(config: BrokerConfig) -> None:
 
     Sends lightweight requests through BASTION's own proxy port to verify
     the full chain (FastAPI -> proxy -> Ollama) is functional. Runs as a
-    fire-and-forget task — failures are logged but don't block startup.
+    fire-and-forget task — failures are logged but don't block startup. The
+    last line it logs is a verdict: a newcomer looks for one that says "it works",
+    so that one is written only when the card and Ollama both answered. It sends no
+    key: another program may have the port, and would get it.
 
     In two-port mode, /broker/health lives on the admin port, so the
     self-test targets the correct endpoint for each mode.
     """
     await asyncio.sleep(1.0)  # Let uvicorn finish binding the port
 
-    proxy_url = f"http://127.0.0.1:{config.server.port}"
+    proxy_url = config.server.local_url(config.server.port)
     # In two-port mode, /broker/* is on admin_port; otherwise same port
     if config.server.two_port_mode:
-        admin_url = f"http://127.0.0.1:{config.server.admin_port}"
+        admin_url = config.server.local_url(config.server.admin_port)
     else:
         admin_url = proxy_url
 
+    missing: list[str] = []
+    locked = False
+    # The broker is not always let in by itself: a call to a network address does not
+    # come from loopback.
+    key = own_key(config.auth)
+    # In bytes, because httpx takes only ASCII as text, and a key may hold an accent.
+    headers = {b"Authorization": f"Bearer {key}".encode()} if key else {}
+
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        # trust_env=False: a proxy set in the environment must not see the key, nor
+        # answer for the broker.
+        async with httpx.AsyncClient(
+            timeout=10.0, headers=headers, trust_env=False,
+        ) as client:
             resp = await client.get(f"{admin_url}/broker/health")
             if resp.status_code == 200:
                 health = resp.json()
                 logger.info(
-                    "Self-test: health OK (healthy=%s, scheduler=%s)",
+                    "Self-test: the broker answers (healthy=%s, scheduler=%s)",
                     health.get("healthy"), health.get("scheduler_running"),
                 )
+                # One failed reading still counts as healthy; here it does not.
+                if not health.get("healthy") or health.get("gpu_state") == GPUReading.UNKNOWN:
+                    missing.append(str(health.get("reason")))
+                if not health.get("scheduler_running"):
+                    missing.append("the scheduler is not running")
+            elif resp.status_code in (401, 403):
+                locked = True
             else:
-                logger.warning("Self-test: /broker/health returned %d", resp.status_code)
+                missing.append(f"/broker/health returned {resp.status_code}")
 
             resp = await client.get(f"{proxy_url}/api/tags")
             if resp.status_code == 200:
@@ -1471,23 +1726,48 @@ async def _startup_self_test(config: BrokerConfig) -> None:
                     "Self-test: proxy passthrough OK (%d models via /api/tags)",
                     len(models),
                 )
+            elif resp.status_code in (401, 403):
+                locked = True
+            elif resp.status_code not in (502, 503, 504):
+                missing.append(f"/api/tags returned {resp.status_code}")
             else:
-                logger.warning(
-                    "Self-test: /api/tags returned %d — Ollama may be down",
-                    resp.status_code,
+                missing.append(
+                    f"Ollama does not answer at {config.ollama.base_url} (/api/tags "
+                    f"returned {resp.status_code}). Start it, or correct ollama.port"
                 )
-        logger.info("Self-test: all checks passed — BASTION fully operational")
     except Exception as e:
-        logger.warning("Self-test failed: %s — check Ollama connectivity", e)
+        missing.append(f"the broker does not answer itself: {str(e) or type(e).__name__}")
+    if missing:
+        logger.warning("Self-test: not ready. %s", "; ".join(missing))
+    elif locked:
+        logger.info(
+            "Self-test: skipped, because the broker asks for a key on this machine too "
+            "(auth.require_auth_loopback). GET /broker/readyz with a key says whether it is ready"
+        )
+    else:
+        logger.info("Self-test: all checks passed — BASTION fully operational")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator:
     """Manage proxy, tracker, queue, and scheduler lifecycle."""
+    # Closes the database after a start that failed, too. Its connection has a thread
+    # of its own, and the process would live on with it and serve nobody.
+    async with AsyncExitStack() as to_close, _running(app, to_close):
+        yield
+
+
+@asynccontextmanager
+async def _running(app: FastAPI, to_close: AsyncExitStack) -> AsyncGenerator:
+    """The lifespan itself: start everything, and stop it in order after the ``yield``."""
     global _proxy, _vram_tracker, _vram_manager, _queue, _scheduler
     global _a2a_handler, _a2a_http_client, _start_time, _reset_epoch
 
+    global _stopping, _stop_by, _stop_task
+
     config: BrokerConfig = app.state.config
+    _stopping, _stop_by, _stop_task = False, 0.0, None
+    _a2a_handler = None
 
     # Initialize audit logger (tier from config, path from bastion.paths)
     from bastion.paths import audit_log_path as _audit_path
@@ -1498,10 +1778,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         max_bytes=10 * 1024 * 1024,
         backup_count=5,
         tier=config.audit.tier,
+        content_hashing=config.audit.content_hashing,
     )
     logger.info("Audit logging initialized: %s (tier=%d)", _resolved_audit, config.audit.tier)
     from bastion.paths import harden_audit_log
     harden_audit_log()
+    init_telemetry(config.telemetry)
 
     # --- Optional SQLite persistence (Phase 3.2) ---
     _db_manager = None
@@ -1516,7 +1798,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         except ImportError as exc:
             logger.error(
                 "Persistence requires aiosqlite. "
-                "Install with: pip install bastion-broker[persistence]"
+                'Install with: pip install "bastion-broker[persistence]"'
             )
             raise SystemExit(1) from exc
 
@@ -1530,6 +1812,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         try:
             _db_manager = DatabaseManager(db_path)
             await _db_manager.open()
+            to_close.push_async_callback(_db_manager.close)
             logger.info("Persistence database opened: %s", db_path)
         except Exception as e:
             logger.error("SQLite open failed: %s — falling back to in-memory", e)
@@ -1538,7 +1821,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
 
     # Pre-flight: check Ollama connectivity (non-blocking, warn-only)
     try:
-        async with httpx.AsyncClient(timeout=5.0) as preflight:
+        async with httpx.AsyncClient(trust_env=False, timeout=5.0) as preflight:
             resp = await preflight.get(f"{config.ollama.base_url}/api/tags")
             resp.raise_for_status()
             data = resp.json()
@@ -1570,9 +1853,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
 
     _vram_tracker = VRAMTracker(config)
 
-    # Create VRAMManager (VRAM ledger with assume/confirm/forget pattern)
-    total_vram_bytes = int(config.gpu.total_vram_gb * 1024 * 1024 * 1024)
-    _vram_manager = VRAMManager(_vram_tracker, total_vram_bytes, safety_margin_pct=10.0)
+    # Create VRAMManager (VRAM ledger with assume/confirm/forget pattern). Its
+    # budget is config.gpu.max_vram_gb, the same figure every other gate uses.
+    _vram_manager = VRAMManager.for_config(_vram_tracker)
 
     _queue = AffinityQueue(config.scheduler)
 
@@ -1586,13 +1869,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         audit._audit_logger = PersistentAuditLog(audit._audit_logger, _db_manager)
         logger.info("Audit persistence enabled (dual-write JSONL+SQLite)")
 
-    # Wrap queue with persistence if enabled
-    if _db_manager and config.persistence.enabled and config.persistence.persist_queue:
-        _queue = PersistentQueue(_queue, _db_manager)
-        recovered, discarded = await _queue.hydrate(config.persistence.queue_recovery_ttl)
-        logger.info("Queue persistence enabled: recovered=%d, discarded=%d", recovered, discarded)
+    # Wrap queue with persistence if enabled. The clean-up does not wait for that
+    # switch: prompts an older version stored must go also when it is off by now.
+    if _db_manager and config.persistence.enabled:
+        kept_queue = PersistentQueue(_queue, _db_manager)
+        await kept_queue.close_left_over()
+        # Not before: once a row is gone, nobody can tell that its prompt is still in the file.
+        await _db_manager.trim(config.persistence.keep_days)
+        if config.persistence.persist_queue:
+            _queue = kept_queue
+            logger.info("Queue persistence enabled")
 
-    # Initialize thrashing detector (M58)
+    # Initialize thrashing detector
     global _thrashing_detector
     _thrashing_detector = ThrashingDetector(config.thrashing_detection)
 
@@ -1615,6 +1903,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         vram_manager=_vram_manager,
     )
     _scheduler._dispatch_error_fn = _dispatch_error_cleanup
+    _scheduler._reject_fn = _dispatch_error_cleanup
 
     # Wire drain visibility into the proxy passthrough handler so /api/embeddings
     # and any other inference-adjacent path that isn't in scheduled_endpoints
@@ -1622,9 +1911,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # continue to serve).
     if _proxy is not None:
         _proxy._is_draining_fn = lambda: _scheduler is not None and _scheduler.is_draining
+        _proxy._drain_reason_fn = _current_drain_reason
         # NH-2 — wire latch-aware admission: the proxy fast-sheds inference requests
         # for a model whose swap is latched infeasible, instead of queuing doomed work.
         _proxy._latch_retry_after_fn = _swap_brake_latch_retry_after
+        _proxy._latch_reason_fn = _why_a_model_is_kept_out
+        _proxy._why_waiting_fn = _why_a_model_waits
+        _proxy._over_budget_fn = _vram_tracker.over_budget
+        _proxy._ollama_gone_fn = _vram_tracker.ollama_is_gone
+        if _proxy.circuit_breaker is not None:
+            _vram_tracker.on_ollama_answer = _proxy.circuit_breaker.record_backend_seen
+        _proxy._runs_elsewhere_fn = _vram_tracker.runs_elsewhere
+        # ADR-012 — wire strain shed: the proxy sheds new inference while the
+        # governor is cooling the GPU under sustained load (opt-in cooldown ladder).
+        _proxy._strain_retry_after_fn = _strain_governor_shed_retry_after
+    wire_gpu_gate(config)
     _start_time = time.time()
     _reset_epoch = datetime.now(UTC).isoformat()
 
@@ -1648,6 +1949,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
             logger.info("A2A shared httpx client created with CircuitBreakerTransport")
         else:
             _a2a_http_client = httpx.AsyncClient(
+                trust_env=False,
                 timeout=httpx.Timeout(
                     config.proxy.inference_timeout_seconds,
                     connect=config.proxy.connect_timeout_seconds,
@@ -1664,9 +1966,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
             completed_ttl_seconds=config.a2a.task_ttl_seconds,
         )
         if _db_manager and config.persistence.enabled and config.persistence.persist_tasks:
-            _a2a_task_store = PersistentTaskStore(_a2a_task_store, _db_manager)
-            recovered = await _a2a_task_store.hydrate()
-            logger.info("Task persistence enabled: recovered=%d active tasks", recovered)
+            _a2a_task_store = PersistentTaskStore(
+                _a2a_task_store, _db_manager, keep_seconds=config.a2a.task_ttl_seconds,
+            )
+            cut_off = await _a2a_task_store.hydrate()
+            logger.info(
+                "Task persistence enabled: %d task(s) the last run did not finish are now failed",
+                cut_off,
+            )
 
         _a2a_handler = A2AHandler(
             config=config,
@@ -1676,7 +1983,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
             circuit_breaker=proxy_cb,
             http_client=_a2a_http_client,
             task_store=_a2a_task_store,
+            in_use_fn=_in_use,
         )
+        _a2a_handler._ollama_gone_fn = _vram_tracker.ollama_is_gone
+        _a2a_handler._why_waiting_fn = _why_a_model_waits
         # Wire up reservation check callback to scheduler
         _scheduler._reservation_check_fn = _a2a_handler.has_active_reservation
         logger.info("A2A interface enabled")
@@ -1733,8 +2043,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         ollama_timeout=config.ollama.api_timeout_seconds,
         gpu_timeout=config.gpu.nvidia_smi_timeout_seconds,
         failure_threshold=3,
-        on_unhealthy=_scheduler.drain if _scheduler else None,
-        on_healthy=_scheduler.resume if _scheduler else None,
+        on_unhealthy=_watchdog_drain,
+        on_healthy=_watchdog_resume,
     )
     await _process_monitor.start()
 
@@ -1746,12 +2056,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # Fire-and-forget startup self-test
     asyncio.create_task(_startup_self_test(config), name="bastion-self-test")
 
+    if _serving_hook is not None:
+        _serving_hook()
+
     yield
 
     # Shutdown — suppress STOPPING=1 on a self-restart re-exec (see
     # mark_restart_in_progress); a genuine stop still notifies systemd.
     _shutdown_notify()
     logger.info("BASTION shutting down...")
+    # Tasks have no connection for the server to wait for, so they are waited for here,
+    # and before the loops that read the card are stopped.
+    if _a2a_handler:
+        await _a2a_handler.close(max(0.0, _stop_by - time.monotonic()))
+    # With two ports this port can be done while a preload still runs on the other. It
+    # needs what is closed below, and _stop_task to end it at the limit.
+    while unscheduled and time.monotonic() < _stop_by:
+        await asyncio.sleep(0.05)
+    if _stop_task:
+        _stop_task.cancel()
     if _sweep_task:
         _sweep_task.cancel()
         _sweep_task = None
@@ -1762,16 +2085,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
         await _process_monitor.stop()
     if _scheduler:
         await _scheduler.stop()
-    # Unblock any proxy handlers waiting for grant or completion events
-    for event in _pending_grants.values():
-        event.set()
-    _pending_grants.clear()
+    # Whoever still waits is told why. A bare set would look like a grant.
+    for request_id in list(_pending_grants):
+        _dispatch_error_cleanup(request_id, SHUTTING_DOWN)
     for event in _pending_completions.values():
         event.set()
     _pending_completions.clear()
+    _running_grants.clear()
     _inflight_models.clear()
     if _a2a_http_client:
         await _a2a_http_client.aclose()
+    shutdown_telemetry()
     if _db_manager:
         await _db_manager.close()
         logger.info("Persistence database closed")
@@ -1814,27 +2138,213 @@ def mark_restart_in_progress() -> None:
     _restart_in_progress = True
 
 
+# Set from the stop signal on. Event streams end then: an open one would keep the
+# server waiting for as long as somebody watches.
+_stopping = False
+_stop_by = 0.0  # monotonic time by which the answers that still run must be over
+_stop_task: asyncio.Task[None] | None = None
+
+# Called once the server is up, when its own signal handlers are in place.
+# Registered by ``bastion.__main__``, like the restart handler.
+_serving_hook: Callable[[], None] | None = None
+
+
+def set_serving_hook(hook: Callable[[], None] | None) -> None:
+    """Register what the launcher wants done once the server is up."""
+    global _serving_hook
+    _serving_hook = hook
+
+
+def begin_shutdown(limit_seconds: float) -> None:
+    """React to the stop signal. Runs on the event loop, before the server winds down.
+
+    The server closes its port and then waits for every open request, the ones in the
+    queue included, and only then runs the lifespan's shutdown. So whatever has to
+    happen while it waits starts here. Safe to call more than once.
+    """
+    global _stop_task
+    if _stop_task is None:
+        _stop_task = asyncio.get_running_loop().create_task(
+            _wind_down(limit_seconds), name="bastion-wind-down",
+        )
+
+
+async def _wind_down(limit_seconds: float) -> None:
+    """Refuse what still waits, let what runs finish, and end it at the limit."""
+    global _stopping, _stop_by
+    _stopping = True
+    # A moment past the limit: what is ended then still has to say so.
+    _stop_by = time.monotonic() + limit_seconds + 1.0
+    word = "restarting" if _restart_in_progress else "stopping"
+    if _a2a_handler:
+        _a2a_handler.stopping = True
+        _a2a_handler.end_unwatched()
+    if _scheduler:
+        await _scheduler.drain(f"the broker is {word}", holder="shutdown")
+    refused = _queue.drain_all() if _queue else []
+    for request in refused:
+        _dispatch_error_cleanup(request.id, SHUTTING_DOWN)
+    logger.info(
+        "BASTION is %s: refused %d waiting request(s); %d running answer(s) get up to %.0f s",
+        word, len(refused), len(_running_grants), limit_seconds,
+    )
+    await asyncio.sleep(limit_seconds)
+    _end_what_runs(f"the broker is {word}, and this answer was not done in time")
+
+
+def anything_runs() -> bool:
+    """True while an answer, a call without a slot or an agent's task is still at work."""
+    tasks = _a2a_handler is not None and _a2a_handler.tasks_running
+    return bool(_running_grants or unscheduled or tasks)
+
+
+def _end_what_runs(reason: str) -> None:
+    for grant in [*_running_grants.values(), *unscheduled]:
+        stop_work(grant, reason)
+
+
+def stop_at_once() -> None:
+    """Ctrl-C a second time: the shutdown waits for nothing any more."""
+    global _stop_by
+    _stop_by = 0.0
+    _end_what_runs("the broker was told to stop at once")
+
+
 def _shutdown_notify() -> None:
     """Send systemd ``STOPPING=1`` only for a genuine stop, not a re-exec."""
     if not _restart_in_progress:
         notify_stopping()
 
 
+class _BadBody(Exception):  # noqa: N818 — it is the client's mistake, not an error here
+    """A request body that can't be used. The client is told why, in the usual shape."""
+
+    def __init__(self, why: str, status: int = 400) -> None:
+        super().__init__(why)
+        self.status = status
+
+
+async def _answer_bad_body(_request: Request, exc: Exception) -> JSONResponse:
+    """The exception handler for :class:`_BadBody`, registered in both admin apps."""
+    status = exc.status if isinstance(exc, _BadBody) else 400
+    return JSONResponse({"error": str(exc)}, status_code=status)
+
+
+async def _json_object(request: Request) -> dict[str, Any]:
+    """The JSON object a ``/broker`` or ``/a2a`` caller sent.
+
+    Read under the size limit of the proxy routes: this process has to stay small
+    on a machine that is short of memory, and some of these callers need no key.
+    """
+    limit = request.app.state.config.proxy.max_request_body_bytes
+    raw = await OllamaProxy._read_body(request, limit)
+    if raw is None:
+        raise _BadBody(f"Request body too large (max {limit})", 413)
+    try:
+        body = json.loads(raw)
+        json.dumps(body, ensure_ascii=False).encode()
+    except UnicodeEncodeError:  # no answer that repeats it could be sent, a list included
+        raise _BadBody("The body holds half a surrogate pair (\\ud800 to \\udfff)") from None
+    except (ValueError, RecursionError):  # not JSON, not UTF-8, or too deep
+        raise _BadBody("Invalid JSON body") from None
+    if not isinstance(body, dict):
+        raise _BadBody("The request body must be a JSON object")
+    return body
+
+
+def _model_in(body: dict[str, Any]) -> str:
+    """The model a preload or unload names."""
+    model = body.get("model")
+    if not model:
+        raise _BadBody("Missing 'model' field")
+    fault = name_fault("model", model)
+    if fault is not None:
+        raise _BadBody(fault)
+    return model
+
+
+def _intent_in(body: dict[str, Any]) -> IntentDeclaration:
+    """The intent a client declares."""
+    try:
+        return IntentDeclaration(**body)
+    except ValidationError as exc:
+        wrong = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:3]]
+        raise _BadBody("; ".join(wrong)) from None
+
+
+async def _task_message(request: Request) -> dict[str, Any]:
+    """The message that starts an A2A task."""
+    from bastion.a2a import message_fault
+
+    body = await _json_object(request)
+    fault = message_fault(body)
+    if fault is not None:
+        raise _BadBody(fault)
+    return body
+
+
+def _preload_refusal(config: BrokerConfig, reason: str) -> JSONResponse:
+    """Refuse a preload, with a status and a code that tell apart the three reasons.
+
+    502 without Ollama, 503 when the card can't take it now, 409 when it does not fit.
+    """
+    if reason == VRAM_STATE_UNKNOWN_REASON:
+        return JSONResponse(
+            {
+                "error": ollama_silent_text(config.ollama.base_url),
+                "reason_code": "ollama_unreachable",
+            },
+            status_code=502,
+        )
+    if reason.startswith(GPU_UNREADABLE_PREFIX):
+        return JSONResponse({"error": reason, "reason_code": "gpu_unreadable"}, status_code=503)
+    over = gpu_limit_reason(config.gpu)
+    if over is not None:
+        return JSONResponse(
+            {"error": over, "reason_code": "gpu_unsafe"}, status_code=503,
+            headers={"Retry-After": str(config.scheduler.gpu_unsafe_retry_after)},
+        )
+    return JSONResponse({"error": reason, "reason_code": "vram_no_fit"}, status_code=409)
+
+
+async def _as_loaded(model: str) -> LoadedModel | None:
+    """What Ollama says about *model*, if it is loaded."""
+    assert _vram_tracker is not None
+    return next((
+        m for m in await _vram_tracker.get_loaded_models() or []
+        if model_key(m.name) == model_key(model)
+    ), None)
+
+
+async def _needs_no_load(model: str, config: BrokerConfig) -> bool:
+    """True when Ollama lists *model* as loaded, on a card whose latest reading succeeded."""
+    return load_block_reason(config.gpu) is None and await _as_loaded(model) is not None
+
+
 async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
-    """Shared body for BOTH ``/broker/preload`` routes (SRV1).
+    """Shared body for BOTH ``/broker/preload`` routes (SRV1)."""
+    model = canonical_model_name(_model_in(await _json_object(request)))
+    # From here to its end a stop knows of it: reading the card alone can take seconds.
+    with without_a_slot() as grant:
+        return await _preload(request, config, model, grant)
+
+
+async def _preload(
+    request: Request, config: BrokerConfig, model: str, grant: asyncio.Event,
+) -> Any:
+    """Load *model* by hand, through the one door for loads.
 
     The admin preload is a residency-INCREASING load path and must therefore
     pass through the SAME non-skippable chokepoint as the scheduler swap:
     the scheduler-owned load serializer, with the swap brake's authoritative
-    ``acquire()`` + ``record_load()`` running INSIDE it. A direct
-    ``keep_alive:-1`` load that bypassed the serializer would be exactly the
-    unbounded swap-velocity hole the brake exists to close.
-    """
-    body = await request.json()
-    model = body.get("model")
-    if not model:
-        return JSONResponse({"error": "Missing 'model' field"}, status_code=400)
+    ``acquire()`` + ``record_load()`` running INSIDE it. A direct load that
+    bypassed the serializer would be exactly the unbounded swap-velocity hole
+    the brake exists to close.
 
+    The load uses the ``num_ctx`` a proxied request gets and Ollama's default
+    ``keep_alive``, so the next request does not reload the model and the
+    preload does not pin it forever.
+    """
     if not _vram_tracker:
         return JSONResponse({"error": "VRAM tracker not initialized"}, status_code=503)
 
@@ -1846,19 +2356,31 @@ async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
             status_code=503,
         )
 
-    # Cheap pre-check before queueing on the serializer (fail fast on no-fit).
+    # Cheap pre-check before queueing on the serializer (fail fast on no-fit). Heat and
+    # power are judged here, on the reading it has just taken, and not inside it: a swap
+    # asks it after each unload, and a "no" there unloads the next idle model.
     can_load, reason = await _vram_tracker.can_load_model(model)
-    if not can_load:
-        return JSONResponse({"error": reason, "reason_code": "vram_no_fit"}, status_code=409)
+    # For a loaded model the request below only starts its idle time in Ollama again.
+    # That needs no room and no cool card, and it is no swap.
+    loaded = await _needs_no_load(model, config)
+    if not loaded and (not can_load or gpu_limit_reason(config.gpu) is not None):
+        return _preload_refusal(config, reason)
 
     brake = _scheduler.swap_brake
+    # Asking for the model by hand takes back an unload by hand.
+    _scheduler.lift_hold(model)
 
     # THE single chokepoint: hold the load serializer across gate + load.
+    waited = _scheduler.load_serializer.locked()
     async with _scheduler.load_serializer:
+        if _stopping and _proxy is not None:
+            return _proxy._draining_response()  # no load begins after the stop signal
+        if waited:  # for a load that may have been this model's, or have cost it its place
+            loaded = await _needs_no_load(model, config)
         # Authoritative brake gate INSIDE the serializer (closes the TOCTOU:
         # only one task holds the serializer, so its record_load wins the race).
-        decision = brake.acquire(model)
-        if decision.action != "proceed":
+        decision = None if loaded else brake.acquire(model)
+        if decision is not None and decision.action != "proceed":
             # Admission coupling: throttle this caller so a client that ignores
             # Retry-After (the stress calibrator will) cannot hot-retry the
             # shed path into a CPU busy-loop.
@@ -1893,44 +2415,103 @@ async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
             # only after K consecutive misses) must gate it exactly like the
             # scheduler swap path — can_load_model alone is the steady-state
             # fail-open branch and would leave F5 unreachable from this route.
-            if _vram_manager is not None:
-                info = registry_lookup(config.models, model)
-                vram_gb = info.vram_gb if info else config.gpu.default_vram_estimate_gb
+            if loaded:
+                pass
+            elif _vram_manager is not None:
+                # Sized exactly as admission and the scheduler size it.
+                vram_gb = await _vram_tracker.fresh_estimate_vram_gb(model)
                 try:
                     reservation = await _vram_manager.reserve(
                         model, int(vram_gb * 1024 * 1024 * 1024), is_swap=True,
                     )
                 except ValueError as exc:
-                    return JSONResponse(
-                        {"error": str(exc), "reason_code": "vram_no_fit"},
-                        status_code=409,
-                    )
+                    return _preload_refusal(config, str(exc))
             else:
                 can_load, reason = await _vram_tracker.can_load_model(model)
                 if not can_load:
-                    return JSONResponse(
-                        {"error": reason, "reason_code": "vram_no_fit"}, status_code=409
-                    )
+                    return _preload_refusal(config, reason)
+            # Both have just read the card. The wait for another load may have been long,
+            # and that load warms it. The finally below gives the booking back.
+            if not loaded and gpu_limit_reason(config.gpu) is not None:
+                return _preload_refusal(config, "")
 
+            # Trigger the cold load via a minimal generate request, with the
+            # options a request through the proxy gets: the same num_ctx,
+            # or the first real request would reload the model, a hidden swap.
+            # No keep_alive: Ollama's default applies, as for a proxied request.
+            # A -1 pin made the scheduler treat the broker's own preload as a
+            # caller pin it must never evict.
+            load_options = config.request_overrides.with_use_mmap(None)
+            num_ctx = default_num_ctx(config, model)
+            if loaded:
+                # Asked for another size than it has, Ollama would load it anew: a swap
+                # that nobody counted. Its own default may be another size, too.
+                there = await _as_loaded(model)
+                has = there.num_ctx if there is not None else None
+                if num_ctx is None:
+                    num_ctx = has
+                if num_ctx is None or has not in (None, num_ctx):
+                    return {"status": "loaded", "model": model}
+            if num_ctx is not None:
+                load_options["num_ctx"] = num_ctx
+            if _stopping and _proxy is not None:  # since the checks above, which take time
+                return _proxy._draining_response()
             # NH-1 — stamp the min-spacing floor at the issue point so a load that
             # is issued then fails (POST raises) still spaces the next attempt.
-            brake.note_load_issued(model)
-            # Trigger the cold load via a minimal generate request.
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                await client.post(
-                    f"{config.ollama.base_url}/api/generate",
-                    json={
-                        "model": model,
-                        "prompt": "",
-                        "keep_alive": -1,  # Keep loaded indefinitely
-                        "options": {"use_mmap": False},
+            if not loaded:
+                brake.note_load_issued(model)
+            limit = config.proxy.inference_timeout_seconds
+            timeout = httpx.Timeout(limit, connect=config.proxy.connect_timeout_seconds)
+            try:
+                async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
+                    resp = await unless_client_leaves(None, client.post(
+                        f"{config.ollama.base_url}/api/generate",
+                        json={"model": model, "prompt": "", "options": load_options},
+                    ), grant)
+            except httpx.ReadTimeout:
+                return JSONResponse(
+                    {
+                        "error": f"{model} did not load within {limit:g} s, the limit set by "
+                                 "proxy.inference_timeout_seconds",
+                        "reason_code": "load_timeout",
                     },
+                    status_code=504,
+                )
+            except httpx.HTTPError as exc:
+                return JSONResponse(
+                    {
+                        "error": f"Ollama at {config.ollama.base_url} did not take the load: "
+                                 f"{str(exc) or type(exc).__name__}",
+                        "reason_code": "ollama_unreachable",
+                    },
+                    status_code=502,
+                )
+            if loaded and 400 <= resp.status_code < 500:
+                # An embedding model can't be kept warm this way, but it is there.
+                return {"status": "loaded", "model": model}
+            if resp.status_code >= 400:
+                # Ollama refused (an embedding model answers 400 on generate).
+                # Nothing loaded: say so, and let the finally below release the
+                # booking and any probe instead of debiting a brake token.
+                try:
+                    detail = resp.json().get("error") or resp.text
+                except ValueError:
+                    detail = resp.text
+                return JSONResponse(
+                    {
+                        "error": f"Ollama refused to load {model}: {detail}",
+                        "reason_code": "ollama_refused_load",
+                    },
+                    status_code=502,
                 )
             # Debit the brake token at the true GPU-I/O point.
-            brake.record_load(model)
+            if not loaded:
+                brake.record_load(model)
             if reservation is not None:
                 await _vram_manager.commit(reservation)
             loaded_ok = True
+        except WorkStoppedError as exc:
+            return JSONResponse({"error": str(exc), "reason_code": "stopped"}, status_code=503)
         finally:
             if not loaded_ok:
                 # No-op unless a probe is genuinely outstanding (record_load above
@@ -1940,6 +2521,270 @@ async def _funnel_preload(request: Request, config: BrokerConfig) -> Any:
                     await _vram_manager.release(reservation)
 
     return {"status": "loaded", "model": model}
+
+
+_OPERATOR_DRAIN_REASON = "operator request (POST /broker/drain)"
+
+
+async def _watchdog_drain(reason: str) -> None:
+    """Watchdog fault: hold a drain as the watchdog, beside any operator drain."""
+    if _scheduler:
+        await _scheduler.drain(reason, holder="watchdog")
+
+
+async def _watchdog_resume() -> None:
+    """Watchdog recovery: lift only the watchdog's drain, never an operator's."""
+    if _scheduler:
+        await _scheduler.resume(holder="watchdog")
+
+
+async def _operator_resume() -> dict[str, Any] | JSONResponse:
+    """``POST /broker/resume``: lift every drain, overriding a live watchdog fault.
+
+    The route handlers that return this stay unannotated, like every route in
+    this module: FastAPI reads a handler's return annotation as its response
+    model, and a union with ``JSONResponse`` is rejected at app build time.
+
+    The override covers the current fault only; the watchdog drains again if the
+    fault changes or comes back.  The response warns when it overrode one.
+    """
+    if not _scheduler:
+        return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
+    await _scheduler.resume()
+    result: dict[str, Any] = {"status": "running"}
+    cause = unreadable_cause()
+    if _process_monitor is None or (_process_monitor.is_healthy and cause is None):
+        return result
+    # Also covers a card the scheduler already pauses on but the watchdog has not
+    # yet failed three times: "running" must be true from now on (ADR-014).
+    _process_monitor.acknowledge_operator_resume(gpu_unreadable=cause)
+    if _process_monitor.is_healthy:
+        result["warning"] = (
+            f"{GPU_UNREADABLE_PREFIX}: {cause}; running without GPU readings until it can"
+        )
+    else:
+        result["warning"] = (
+            f"resumed during a watchdog fault: {_process_monitor.status.unhealthy_reason}"
+        )
+    return result
+
+
+def _end_gpu_resume() -> None:
+    """A reading succeeded: an operator's resume no longer covers the card."""
+    if _process_monitor is not None:
+        _process_monitor.note_gpu_readable()
+
+
+def wire_gpu_gate(config: BrokerConfig) -> None:
+    """Connect the GPU gate in :mod:`bastion.health` to this broker (ADR-014).
+
+    One time limit for every reading, the operator's resume as the override until
+    the card is read again, and the proxy's check for requests that never meet the scheduler.
+    """
+    watch_card(config.gpu.index)
+    set_query_timeout(config.gpu.nvidia_smi_timeout_seconds)
+    set_blind_override(
+        lambda: _process_monitor is not None and _process_monitor.gpu_override_active
+    )
+    set_readable_hook(_end_gpu_resume)
+    set_catch_up_hook(_card_size_learner(config) if config.gpu._assumed else None)
+    if _proxy is not None:
+        _proxy._gpu_block_fn = lambda: gpu_block_reason(config.gpu)
+        _proxy._gpu_limit_fn = lambda: gpu_limit_reason(config.gpu)
+    if config.gpu.hardware_gate_fail_mode == "open":
+        logger.warning(
+            "gpu.hardware_gate_fail_mode is open: work goes on when the GPU can't be "
+            "read. /broker/status still reports the GPU as unknown."
+        )
+
+
+def _card_size_learner(config: BrokerConfig) -> Callable[[GPUStatus], None]:
+    """What to do with a good GPU reading when start-up had to assume figures.
+
+    Both come out of the reading itself. Asking nvidia-smi again would take time on
+    a card that has just come back, and a hung query would hold up the scheduler.
+    """
+
+    def learn(status: GPUStatus) -> None:
+        gpu = config.gpu
+        if "total_vram_gb" in gpu._assumed and status.vram_total_mb:
+            gpu.total_vram_gb = round(status.vram_total_mb / 1024, 1)
+            gpu._assumed -= {"total_vram_gb"}
+            if _vram_manager is not None:
+                _vram_manager.set_total(int(gpu.total_vram_gb * 1024 ** 3))
+        if "max_power_watts" in gpu._assumed and status.power_limit_watts:
+            gpu.max_power_watts = status.power_limit_watts
+            gpu._assumed -= {"max_power_watts"}
+        if not gpu._assumed:
+            set_catch_up_hook(None)
+
+    return learn
+
+
+def _current_drain_reason() -> str | None:
+    """Why the broker is draining, or ``None`` when it is not.
+
+    While the watchdog holds the drain its live cause wins over the reason the
+    drain started with, so a cause that changes mid-drain, or an operator
+    drain on top of a watchdog one, never hides what is wrong now.
+    """
+    if not (_scheduler and _scheduler.is_draining):
+        return None
+    if (
+        _process_monitor is not None
+        and not _process_monitor.is_healthy
+        and "watchdog" in _scheduler.drain_holders
+    ):
+        live = _process_monitor.status.unhealthy_reason
+        if live:
+            return live
+    return _scheduler.drain_reason
+
+
+async def _broker_catalog_payload(config: BrokerConfig) -> BrokerCatalog:
+    """Body of ``/broker/catalog``, shared by the single- and two-port apps.
+
+    Registered models from broker.yaml enriched with residency state.
+
+    Returns the full ``models:`` dict from broker.yaml, augmented with:
+    - ``currently_loaded`` — whether VRAMTracker reports the model in
+      Ollama right now
+    - ``actual_vram_gb`` — measured VRAM at the snapshot, or null
+    - ``is_evictable`` — loaded AND not the scheduler's current model
+      AND not always_allowed
+
+    ``snapshot_age_s`` reflects the age of the residency snapshot used
+    to build this response (close to zero — a fresh ``/api/ps`` query
+    is issued per request). ``is_evictable`` is computed at response
+    time and can flip between calls if a swap is in flight.
+
+    When ``/api/ps`` is unreachable, residency information collapses
+    to "nothing loaded" rather than raising — the catalog itself
+    remains queryable so operators can still see the registry shape
+    during an Ollama outage.
+
+    ``installed_models`` is what ``/api/tags`` lists, registered or not: the
+    models a preload can load. It is null when Ollama has not answered yet.
+    """
+    snapshot_ts = time.time()
+    loaded_raw = await _vram_tracker.get_loaded_models() if _vram_tracker else []
+    loaded = loaded_raw if loaded_raw is not None else []
+    # /api/ps reports 'name:latest' for untagged registry keys: compare by
+    # key so a resident model isn't shown as not-loaded.
+    loaded_norm = {model_key(m.name): m for m in loaded}
+    snapshot_age_s = max(0.0, time.time() - snapshot_ts)
+    current = _scheduler.current_model if _scheduler else None
+
+    entries: list[CatalogEntry] = []
+    for name, info in config.models.items():
+        resident = loaded_norm.get(model_key(name))
+        is_loaded = resident is not None
+        entries.append(CatalogEntry(
+            name=name,
+            vram_gb=info.vram_gb,
+            default_num_ctx=info.default_num_ctx,
+            tags=list(info.tags),
+            always_allowed=info.always_allowed,
+            currently_loaded=is_loaded,
+            actual_vram_gb=(
+                None if resident is None
+                else resident.size_vram / 1024 ** 3 if resident.size_vram
+                else resident.vram_gb
+            ),
+            is_evictable=(
+                is_loaded
+                and (current is None or model_key(name) != model_key(current))
+                and not info.always_allowed
+            ),
+        ))
+
+    return BrokerCatalog(
+        models=entries,
+        loaded_models=sorted(m.name for m in loaded),
+        installed_models=(
+            await _vram_tracker.installed_models() if _vram_tracker else None
+        ),
+        total=len(entries),
+        loaded_count=sum(1 for e in entries if e.currently_loaded),
+        evictable_count=sum(1 for e in entries if e.is_evictable),
+        registry_source=(
+            _redact_home(str(config.loaded_from))
+            if config.loaded_from else "<unknown>"
+        ),
+        snapshot_age_s=snapshot_age_s,
+        residency_state="unknown" if loaded_raw is None else "ok",
+    )
+
+
+async def _broker_health_payload(config: BrokerConfig) -> dict[str, Any]:
+    """Body of ``/broker/health``, shared by the single- and two-port apps.
+
+    ``healthy`` is false while the scheduler drains, because the broker is
+    refusing new work, and ``reason`` then names the drain cause.  It is false
+    too once the GPU can't be read (ADR-014).  A host with no GPU readings to
+    give is healthy, with the reason "unknown: no GPU data".
+    """
+    gpu_safe, reason, gpu = await check_gpu_safe_status(
+        config.gpu, status=recent_failure(config.gpu),
+    )
+    gpu_data = gpu.temperature_c is not None or gpu.vram_total_mb is not None
+    draining = bool(_scheduler and _scheduler.is_draining)
+    drain_reason = _current_drain_reason()
+    if draining:
+        drain_text = f"draining: {drain_reason or 'no reason given'}"
+        reason = drain_text if gpu_safe else f"{drain_text}; {reason}"
+    elif gpu.reading is not GPUReading.UNKNOWN and gpu_safe and not gpu_data:
+        reason = "unknown: no GPU data"
+    watchdog = _process_monitor.status.model_dump() if _process_monitor else {}
+    result: dict[str, Any] = {
+        "healthy": gpu_safe and not draining,
+        "reason": reason,
+        "gpu": gpu.model_dump(),
+        "gpu_data": gpu_data,
+        "gpu_state": gpu.reading.value,
+        "scheduler_running": _scheduler.is_running if _scheduler else False,
+        "scheduler_state": "draining" if draining else "running",
+        "drain_reason": drain_reason,
+        "watchdog_gpu_state": watchdog.get("gpu_state"),
+    }
+    # Include circuit breaker state if proxy is initialized
+    if _proxy and hasattr(_proxy, "circuit_breaker") and _proxy.circuit_breaker:
+        result["circuit"] = _proxy.circuit_breaker.state
+    return result
+
+
+def _readiness_failure() -> str | None:
+    """Why ``/broker/readyz`` must answer 503, or ``None`` when ready."""
+    if not _scheduler or not _scheduler.is_running:
+        return "scheduler not running"
+    if not _proxy:
+        return "proxy not initialized"
+    # Circuit breaker open: not ready for proxy traffic
+    if (
+        hasattr(_proxy, "circuit_breaker")
+        and _proxy.circuit_breaker
+        and _proxy.circuit_breaker.state == "open"
+    ):
+        return "circuit breaker open"
+    if _scheduler.is_draining:
+        return f"draining ({_current_drain_reason() or 'no reason given'})"
+    # At once, not after the seconds a request may wait: whoever asks here wants to
+    # know whether a prompt would be answered now.
+    if _vram_tracker is not None and _vram_tracker.ollama_is_gone(after=0.0):
+        return f"Ollama does not answer at {_vram_tracker.config.ollama.base_url}"
+    return gpu_block_reason(_config.gpu) if _config is not None else None
+
+
+def _management_gate_payload(control_gate: ManagementGate) -> dict[str, Any]:
+    """The ``management_gate`` block of ``/broker/status``.
+
+    Two gates share one setting: the proxy's, on Ollama's management routes, and
+    the app's, on the safety controls. ``refused`` counts both.
+    """
+    result = control_gate.status()
+    if _proxy is not None:
+        result["refused"] += _proxy.management_gate_status()["refused"]
+    return result
 
 
 def _embed_brake_snapshot(result: dict[str, Any], loaded: list[Any]) -> None:
@@ -1961,6 +2806,13 @@ def _embed_brake_snapshot(result: dict[str, Any], loaded: list[Any]) -> None:
     # it (and how long it stays off) on /broker/status, not just on the gauge.
     result["force_release_active"] = snap["force_release_active"]
     result["force_release_remaining_s"] = snap["force_release_remaining_s"]
+    # A brake held shut by hand, or switched off, keeps the state "closed".
+    result["force_engage_active"] = snap["force_engage_active"]
+    result["brake_enabled"] = snap["enabled"]
+    result["brake_holding"] = snap["holding"]
+    result["brake_hold_reason"] = snap["hold_reason"]
+    result["brake_hold_remaining_s"] = snap["hold_remaining_s"]
+    result["brake_latched_models"] = snap["latched"]
     # The VRAMManager hardware gate is the authoritative blind signal; fall
     # back to the brake's own degraded flag when the manager is absent.
     if _vram_manager is not None:
@@ -1968,13 +2820,8 @@ def _embed_brake_snapshot(result: dict[str, Any], loaded: list[Any]) -> None:
     else:
         result["hardware_gate_blind"] = snap["hardware_gate_blind"]
 
-    pinned = sorted(_vram_tracker._pinned) if _vram_tracker is not None else []
-    result["pinned_models"] = pinned
-    pinned_set = set(pinned)
-    result["pinned_vram_gb"] = round(
-        sum(getattr(m, "vram_gb", 0.0) for m in loaded if getattr(m, "name", None) in pinned_set),
-        3,
-    )
+    result["pinned_models"] = sorted(_vram_tracker._pinned) if _vram_tracker is not None else []
+    result["pinned_vram_gb"] = round(_pinned_vram_gb(loaded), 3)
 
 
 def _swap_brake_latch_retry_after(model: str) -> float | None:
@@ -1984,20 +2831,33 @@ def _swap_brake_latch_retry_after(model: str) -> float | None:
     Uses the side-effect-free ``peek`` so admission never mutates brake state."""
     if _scheduler is None:
         return None
-    decision = _scheduler.swap_brake.peek(model)
+    decision = _scheduler.swap_brake.peek(_spelling_in_use(canonical_model_name(model)))
     return decision.retry_after_s if decision.action == "shed" else None
 
 
-def _peer_is_loopback(request: Request) -> bool:
-    """True when the request's SOCKET peer is loopback (ignores X-Forwarded-For,
-    which is client-spoofable — the loopback gate must trust the real peer only)."""
-    host = request.client.host if request.client else None
-    if not host:
-        return False
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return host == "localhost"
+def _why_a_model_is_kept_out(model: str) -> str | None:
+    """What keeps a latched model off the card, for its 503."""
+    return _scheduler.why_kept_out(canonical_model_name(model)) if _scheduler else None
+
+
+def _why_a_model_waits(model: str) -> str | None:
+    """What holds this model back, for its 504: a silent Ollama, no room, the limits on loads."""
+    if _scheduler is None:
+        return None
+    if _scheduler.stall_reason == "tracker_state_unknown" and _config is not None:
+        return f"Ollama does not answer at {_config.ollama.base_url}"
+    return _scheduler.no_room_detail(model) or _scheduler.load_wait_detail(model)
+
+
+def _strain_governor_shed_retry_after() -> float | None:
+    """ADR-012 — Retry-After (seconds) while the strain governor is cooling the
+    GPU under sustained load, else None. The proxy sheds new inference at
+    admission with this instead of queueing it onto a deliberately resting card.
+    Model-independent and side-effect-free; a no-op unless the opt-in cooldown
+    ladder is enabled and active."""
+    if _scheduler is None:
+        return None
+    return _scheduler.strain_governor.shed_retry_after(time.monotonic())
 
 
 async def _force_swap_brake(request: Request) -> Any:
@@ -2009,24 +2869,25 @@ async def _force_swap_brake(request: Request) -> Any:
     """
     if _scheduler is None:
         return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
-    body = await request.json()
+    body = await _json_object(request)
     release = bool(body.get("release", False))
     try:
         ttl_s = float(body.get("ttl_s", 0.0))
+        if not math.isfinite(ttl_s):  # no answer, /broker/status included, could say it
+            raise ValueError
     except (TypeError, ValueError):
         return JSONResponse({"error": "ttl_s must be a number"}, status_code=400)
     if ttl_s < 0:
         return JSONResponse({"error": "ttl_s must be >= 0"}, status_code=400)
 
-    # NH-5 — force-RELEASE disarms the crash backstop. When admin auth is not
+    # NH-5 — force-RELEASE disarms the swap brake. When admin auth is not
     # actually ENFORCED, restrict it to a loopback peer so a remote caller cannot
     # silently disable the velocity brake. Auth is enforced only when enabled AND a
     # credential exists — static api_keys OR the ADR-006 on-disk bearer token
-    # (mirrors auth.public_bind_auth_error): make_admin_key_dependency passes
-    # through when no credential is configured, so keying on enabled alone would
-    # leave the realistic enabled-but-no-credential misconfig wide open. A missing
-    # _config also requires loopback (fail safe). Force-ENGAGE keeps the brake ON
-    # (fails safe) and is intentionally not gated.
+    # (mirrors auth.public_bind_auth_error). With auth on and no credential,
+    # make_admin_key_dependency refuses a remote caller first; this stands behind it,
+    # and alone while auth is off. A missing _config also requires loopback (fail safe).
+    # Force-ENGAGE keeps the brake ON (fails safe) and is intentionally not gated.
     from bastion.paths import token_path
 
     auth_enforced = bool(
@@ -2034,7 +2895,7 @@ async def _force_swap_brake(request: Request) -> Any:
         and _config.auth.enabled
         and (_config.auth.api_keys or token_path().exists())
     )
-    if release and not auth_enforced and not _peer_is_loopback(request):
+    if release and not auth_enforced and not is_local_request(request):
         host = request.client.host if request.client else "unknown"
         logger.warning(
             "Refused remote force-release from %s on an unauthenticated admin "
@@ -2071,6 +2932,39 @@ async def _force_swap_brake(request: Request) -> Any:
     return {"status": action, "ttl_s": ttl_s, "snapshot": brake.snapshot()}
 
 
+async def _drop_extra_slashes(request: Request) -> Response:
+    """Answer ``//api/chat`` as Ollama does, with a redirect to ``/api/chat``."""
+    target = without_extra_slashes(request.url.path, request.url.query)
+    if target is None:
+        raise HTTPException(status_code=404)
+    return RedirectResponse(target)
+
+
+def _serve_api_pages(app: FastAPI, broker_router: APIRouter) -> None:
+    """Serve the API pages behind the key, like every other ``/broker`` route.
+
+    FastAPI's own versions of them take no dependencies, so anyone could read them.
+    """
+    app.openapi_url = "/broker/openapi.json"
+    app.docs_url = "/broker/docs"
+    app.redoc_url = "/broker/redoc"
+
+    @broker_router.get("/openapi.json", include_in_schema=False)
+    async def api_schema():
+        """The machine-readable list of routes."""
+        return JSONResponse(app.openapi())
+
+    @broker_router.get("/docs", include_in_schema=False)
+    async def api_docs():
+        """The API page to try things out on (Swagger UI)."""
+        return get_swagger_ui_html(openapi_url="/broker/openapi.json", title=app.title)
+
+    @broker_router.get("/redoc", include_in_schema=False)
+    async def api_reference():
+        """The API page to read (ReDoc)."""
+        return get_redoc_html(openapi_url="/broker/openapi.json", title=app.title)
+
+
 def create_app(config: BrokerConfig) -> FastAPI:
     """Create and configure the FastAPI application."""
     global _config
@@ -2081,28 +2975,37 @@ def create_app(config: BrokerConfig) -> FastAPI:
         description="Batch Affinity Scheduler for Throttled Inference on Ollama Networks",
         version=bastion.__version__,
         lifespan=lifespan,
-        # Don't show docs on the standard Ollama port (would confuse clients)
-        docs_url="/broker/docs",
-        redoc_url="/broker/redoc",
-        openapi_url="/broker/openapi.json",
+        # Served behind the key instead, see _serve_api_pages.
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     app.state.config = config
+    app.add_exception_handler(_BadBody, _answer_bad_body)
+
+    # Restart, swap-brake, drain and resume need the management token from every
+    # caller, loopback included. The proxy's own gate announces the state.
+    control_gate = ManagementGate.from_config(config.auth, announce=False)
 
     # Add middleware (last added = outermost)
     # Rate limiting per client IP
-    app.add_middleware(RateLimitMiddleware, config=config.rate_limit)
+    app.add_middleware(
+        RateLimitMiddleware, config=config.rate_limit, is_operator=control_gate.opens_a_control,
+    )
     # Metrics recording
     app.add_middleware(MetricsMiddleware)
     # DNS-rebinding guard — outermost, rejects before rate limit/metrics
     app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependencies from config ────────────────────────────────
-    verify_admin = make_admin_key_dependency(config.auth)
-    verify_a2a = make_a2a_token_dependency(config.a2a)
+    verify_admin = make_admin_key_dependency(config.auth, names_this_machine(config.server))
+    verify_a2a = make_a2a_token_dependency(config.a2a, verify_admin)
+    control_token = [Depends(make_control_dependency(control_gate))]
 
     # Create routers with auth dependencies
     broker_router = APIRouter(prefix="/broker", dependencies=[Depends(verify_admin)])
     a2a_router = APIRouter(prefix="/a2a", dependencies=[Depends(verify_a2a)])
+    _serve_api_pages(app, broker_router)
 
     # ── Admin API routes (/broker/*) ─────────────────────────────────
 
@@ -2118,7 +3021,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
         # State-unknown sentinel (None) coerced to [] so the BrokerStatus
         # contract (loaded_models: list) stays satisfied during outages.
         loaded = loaded_raw if loaded_raw is not None else []
-        gpu = await query_gpu_status()
+        gpu = recent_failure(config.gpu) or await query_gpu_status()
         status = BrokerStatus(
             uptime_seconds=time.time() - _start_time,
             queue_depth=_queue.total_size if _queue else 0,
@@ -2129,6 +3032,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
             current_model=_scheduler.current_model if _scheduler else None,
             total_requests_served=_proxy._requests_served if _proxy else 0,
             total_model_swaps=_scheduler.total_swaps if _scheduler else 0,
+            failed_model_swaps=_scheduler.failed_swaps if _scheduler else 0,
             state="draining" if (_scheduler and _scheduler.is_draining) else "running",
             vram_ledger=(await _vram_manager.status()) if _vram_manager else None,
         )
@@ -2167,12 +3071,19 @@ def create_app(config: BrokerConfig) -> FastAPI:
 
         # T1-10: max_vram_gb from config
         result["max_vram_gb"] = config.gpu.max_vram_gb
+
+        # ADR-013: scheduled /v1 routes + any /v1 traffic that went around them
+        result["openai_routes"] = _proxy.openai_routes_status() if _proxy else None
+        result["management_gate"] = _management_gate_payload(control_gate)
         result["max_temperature_c"] = config.gpu.max_temperature_c
+        result["max_power_watts"] = config.gpu.max_power_watts
 
-        # T1-06: gpu_is_safe computed from GPUStatus.is_safe(config.gpu)
+        # T1-06 / ADR-014: None, never True, while the card can't be read
         result["gpu_is_safe"] = gpu.is_safe(config.gpu)
+        result["gpu_state"] = gpu.reading.value
+        result["gpu_state_reason"] = gpu.reading_error
 
-        # M58: thrashing detection stats
+        # Thrashing detection stats
         if _thrashing_detector:
             result["thrashing_warnings"] = _thrashing_detector.total_warnings
             result["thrashing_halts"] = _thrashing_detector.total_halts
@@ -2188,6 +3099,10 @@ def create_app(config: BrokerConfig) -> FastAPI:
 
         # SRV2: swap-velocity brake snapshot (3am visibility).
         _embed_brake_snapshot(result, loaded)
+
+        # ADR-012: strain-governor snapshot (sustained-load brake visibility).
+        if _scheduler is not None:
+            result["strain_governor"] = _scheduler.strain_governor.snapshot(time.monotonic())
 
         return result
 
@@ -2206,10 +3121,11 @@ def create_app(config: BrokerConfig) -> FastAPI:
         }
         if _scheduler:
             result["stall_reason"] = _scheduler.stall_reason
+            result["stall_detail"] = _scheduler.stall_detail
             result["stall_since"] = _scheduler.stall_time if _scheduler.stall_reason else None
             # Compute cooldown remaining
             swap_cooldown = _scheduler._get_swap_cooldown()
-            elapsed = time.time() - _scheduler._last_swap_time
+            elapsed = time.monotonic() - _scheduler._last_swap_time
             remaining = max(0.0, swap_cooldown - elapsed)
             result["cooldown_remaining"] = round(remaining, 1)
         return result
@@ -2218,21 +3134,10 @@ def create_app(config: BrokerConfig) -> FastAPI:
     async def broker_health():
         """GPU health check endpoint.
 
-        Uses check_gpu_safe() with configured thresholds (not hardcoded).
-        Also reports circuit breaker state when available.
+        Uses the configured GPU thresholds (not hardcoded), and reports drain
+        state, the watchdog's GPU verdict and circuit breaker state.
         """
-        gpu = await query_gpu_status()
-        gpu_safe, reason = await check_gpu_safe(config.gpu)
-        result = {
-            "healthy": gpu_safe,
-            "reason": reason,
-            "gpu": gpu.model_dump(),
-            "scheduler_running": _scheduler.is_running if _scheduler else False,
-        }
-        # Include circuit breaker state if proxy is initialized
-        if _proxy and hasattr(_proxy, "circuit_breaker") and _proxy.circuit_breaker:
-            result["circuit"] = _proxy.circuit_breaker.state
-        return result
+        return await _broker_health_payload(config)
 
     @broker_router.get("/vram")
     async def broker_vram():
@@ -2256,19 +3161,9 @@ def create_app(config: BrokerConfig) -> FastAPI:
     @broker_router.get("/readyz")
     async def broker_readyz():
         """Readiness probe — is the broker ready to accept traffic?"""
-        if not _scheduler or not _scheduler.is_running:
-            return Response(content="not ready: scheduler not running",
-                            status_code=503, media_type="text/plain")
-        if not _proxy:
-            return Response(content="not ready: proxy not initialized",
-                            status_code=503, media_type="text/plain")
-        # Check circuit breaker — if open, we're not ready for proxy traffic
-        if (
-            hasattr(_proxy, "circuit_breaker")
-            and _proxy.circuit_breaker
-            and _proxy.circuit_breaker.state == "open"
-        ):
-            return Response(content="not ready: circuit breaker open",
+        failure = _readiness_failure()
+        if failure:
+            return Response(content=f"not ready: {failure}",
                             status_code=503, media_type="text/plain")
         return Response(content="ok", media_type="text/plain")
 
@@ -2286,10 +3181,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
         silently failing to free VRAM.  On success the VRAMManager allocation
         is released so the ledger stays consistent with reality.
         """
-        body = await request.json()
-        model = body.get("model")
-        if not model:
-            return JSONResponse({"error": "Missing 'model' field"}, status_code=400)
+        model = _model_in(await _json_object(request))
 
         if not _scheduler:
             return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
@@ -2307,27 +3199,25 @@ def create_app(config: BrokerConfig) -> FastAPI:
             status_code=500,
         )
 
-    @broker_router.post("/drain")
+    @broker_router.post("/drain", dependencies=control_token)
     async def broker_drain():
         """Enter drain mode: finish current queue, reject new requests."""
         if _scheduler:
-            await _scheduler.drain()
+            await _scheduler.drain(_OPERATOR_DRAIN_REASON, holder="operator")
             return {"status": "draining", "queue_depth": _queue.total_size if _queue else 0}
         return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
 
-    @broker_router.post("/resume")
+    @broker_router.post("/resume", dependencies=control_token)
     async def broker_resume():
         """Exit drain mode and resume normal scheduling."""
-        if _scheduler:
-            await _scheduler.resume()
-            return {"status": "running"}
-        return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
+        return await _operator_resume()
 
-    @broker_router.post("/control/restart", status_code=202)
+    @broker_router.post(
+        "/control/restart", status_code=202, dependencies=control_token,
+    )
     async def control_restart(request: Request, background_tasks: BackgroundTasks):
-        """Gracefully restart the broker process (ADR-006 call-7).
+        """Gracefully restart the broker process.
 
-        Replaces the dashboard's ``sudo -n systemctl restart`` shellout.
         The handler runs after the 202 response is flushed: it SIGTERMs
         this process, uvicorn drains via lifespan, and __main__ re-execs
         the original command line.
@@ -2348,13 +3238,13 @@ def create_app(config: BrokerConfig) -> FastAPI:
         background_tasks.add_task(_restart_handler)
         return {"status": "restarting", "detail": "graceful shutdown, then re-exec"}
 
-    @broker_router.post("/swap-brake")
+    @broker_router.post("/swap-brake", dependencies=control_token)
     async def broker_swap_brake(request: Request):
-        """Auto-expiring admin override of the swap-velocity brake (SRV2).
+        """Auto-expiring admin override of the swap-velocity brake.
 
         Body ``{release: bool, ttl_s: float}`` -> ``SwapBrake.force``. Separate
-        from ``/drain``; force-release expires after ``ttl_s`` so the crash
-        backstop can never be silently left off.
+        from ``/drain``; force-release expires after ``ttl_s`` so the
+        brake can never be silently left off.
         """
         return await _force_swap_brake(request)
 
@@ -2363,7 +3253,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
         """Prometheus metrics endpoint (text exposition format).
 
         Returns 501 Not Implemented if prometheus-client is not installed.
-        To enable: pip install bastion-broker[metrics]
+        To enable: pip install "bastion-broker[metrics]"
         """
         if not PROMETHEUS_AVAILABLE:
             return JSONResponse(
@@ -2371,7 +3261,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
                     "error": "Metrics not available",
                     "details": (
                         "prometheus-client not installed."
-                        " Install with: pip install bastion-broker[metrics]"
+                        ' Install with: pip install "bastion-broker[metrics]"'
                     ),
                 },
                 status_code=501,
@@ -2383,7 +3273,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
             media_type=CONTENT_TYPE_LATEST,
         )
 
-    # ── Watchdog status (S11: Process Monitor) ──────────────────────
+    # ── Watchdog status ─────────────────────────────────────────────
 
     @broker_router.get("/watchdog")
     async def broker_watchdog():
@@ -2392,14 +3282,14 @@ def create_app(config: BrokerConfig) -> FastAPI:
             return JSONResponse({"error": "Process monitor not initialized"}, status_code=503)
         return _process_monitor.status.model_dump()
 
-    # ── Recent Requests (S5: Dashboard Evolution) ──────────────────
+    # ── Recent requests ─────────────────────────────────────────────
 
     @broker_router.get("/recent")
     async def broker_recent():
         """Return last 50 completed requests for dashboard trace viewer."""
         return list(_recent_requests)
 
-    # ── Counters (WT-C-A-05) ────────────────────────────────────────
+    # ── Counters ────────────────────────────────────────────────────
 
     @broker_router.get("/counters")
     async def broker_counters() -> BrokerCounters:
@@ -2461,10 +3351,13 @@ def create_app(config: BrokerConfig) -> FastAPI:
         batch and refuse to retry against a different SHA — the signal that
         a mid-run redeploy (not a transient infra blip) caused the errors.
         ``boot_time_unix`` distinguishes process restarts at unchanged SHA.
+        ``commits_behind`` is how many commits the broker's own checkout has on
+        top of the running one, so what a restart would bring; null when unknown.
         """
         return {
             "version": bastion.__version__,
             "git_sha": _GIT_SHA,
+            "commits_behind": await _commits_ahead.get(_GIT_SHA, CHECKOUT),
             "boot_time_unix": _start_time,
             "boot_time_iso": (
                 datetime.fromtimestamp(_start_time, UTC).isoformat()
@@ -2476,16 +3369,14 @@ def create_app(config: BrokerConfig) -> FastAPI:
 
     @broker_router.post("/intent")
     async def broker_intent(request: Request):
-        """Declare an upcoming model sequence for scheduler optimization.
+        """Declare one priority for a group of requests.
 
-        Accepts a profile name (referencing session_profiles in broker.yaml)
-        or an ad-hoc model_sequence. Returns the resolved priority tier
-        and an intent_id for tracking.
+        Takes the name of a profile (``session_profiles`` in broker.yaml), which has a
+        priority, or a list of models, whose priority is ``agent``. Requests that send the
+        returned ``intent_id`` in ``X-Broker-Intent`` get that priority. Nothing is loaded
+        or reserved.
         """
-        body = await request.json()
-
-        # Build IntentDeclaration from request body
-        declaration = IntentDeclaration(**body)
+        declaration = _intent_in(await _json_object(request))
 
         # Resolve profile if specified
         if declaration.profile:
@@ -2511,6 +3402,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
         # Store the intent and resolved metadata
         _active_intents[declaration.intent_id] = declaration
         _resolved_intents[declaration.intent_id] = (resolved_priority, resolved_sequence)
+        _keep_intent(declaration.intent_id)
 
         # Log the intent
         logger.info(
@@ -2531,6 +3423,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
     @broker_router.get("/intents")
     async def broker_intents():
         """List all active intent declarations."""
+        _drop_expired_intents()
         return {
             "intents": {
                 k: v.model_dump() for k, v in _active_intents.items()
@@ -2545,6 +3438,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
             return JSONResponse({"error": "Intent not found"}, status_code=404)
         del _active_intents[intent_id]
         _resolved_intents.pop(intent_id, None)
+        _intent_ends.pop(intent_id, None)
         logger.info("Intent completed: %s", intent_id)
         return {"status": "completed", "intent_id": intent_id}
 
@@ -2555,6 +3449,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
             return JSONResponse({"error": "Intent not found"}, status_code=404)
         del _active_intents[intent_id]
         _resolved_intents.pop(intent_id, None)
+        _intent_ends.pop(intent_id, None)
         logger.info("Intent deleted: %s", intent_id)
         return {"status": "deleted", "intent_id": intent_id}
 
@@ -2576,67 +3471,8 @@ def create_app(config: BrokerConfig) -> FastAPI:
 
     @broker_router.get("/catalog")
     async def broker_catalog() -> BrokerCatalog:
-        """Registered models from broker.yaml enriched with residency state.
-
-        Returns the full ``models:`` dict from broker.yaml, augmented with:
-        - ``currently_loaded`` — whether VRAMTracker reports the model in
-          Ollama right now
-        - ``actual_vram_gb`` — measured VRAM at the snapshot, or null
-        - ``is_evictable`` — loaded AND not the scheduler's current model
-          AND not always_allowed
-
-        ``snapshot_age_s`` reflects the age of the residency snapshot used
-        to build this response (close to zero — a fresh ``/api/ps`` query
-        is issued per request). ``is_evictable`` is computed at response
-        time and can flip between calls if a swap is in flight.
-
-        When ``/api/ps`` is unreachable, residency information collapses
-        to "nothing loaded" rather than raising — the catalog itself
-        remains queryable so operators can still see the registry shape
-        during an Ollama outage.
-        """
-        snapshot_ts = time.time()
-        loaded_raw = await _vram_tracker.get_loaded_models() if _vram_tracker else []
-        loaded = loaded_raw if loaded_raw is not None else []
-        # Tag-aware residency: /api/ps reports 'name:latest' for untagged
-        # registry keys — normalize the implicit tag on both sides so a
-        # resident model isn't shown as not-loaded under a tag mismatch.
-        loaded_norm = {m.name.removesuffix(":latest"): m for m in loaded}
-        snapshot_age_s = max(0.0, time.time() - snapshot_ts)
-        current = _scheduler.current_model if _scheduler else None
-
-        entries: list[CatalogEntry] = []
-        for name, info in config.models.items():
-            resident = loaded_norm.get(name.removesuffix(":latest"))
-            is_loaded = resident is not None
-            entries.append(CatalogEntry(
-                name=name,
-                vram_gb=info.vram_gb,
-                default_num_ctx=info.default_num_ctx,
-                tags=list(info.tags),
-                always_allowed=info.always_allowed,
-                currently_loaded=is_loaded,
-                actual_vram_gb=resident.vram_gb if resident is not None else None,
-                is_evictable=(
-                    is_loaded
-                    and name != current
-                    and not info.always_allowed
-                ),
-            ))
-
-        return BrokerCatalog(
-            models=entries,
-            total=len(entries),
-            loaded_count=sum(1 for e in entries if e.currently_loaded),
-            evictable_count=sum(1 for e in entries if e.is_evictable),
-            registry_source=(
-                _redact_home(str(config.loaded_from))
-                if config.loaded_from else "<unknown>"
-            ),
-            snapshot_age_s=snapshot_age_s,
-            residency_state="unknown" if loaded_raw is None else "ok",
-        )
-
+        """Registered models with their residency, and what Ollama has installed."""
+        return await _broker_catalog_payload(config)
     # ── Machine snapshot (observability spec 4.9/4.10) ──────────────
     # Single-sourced handlers registered in BOTH factories (dual-factory tax,
     # spec 4.10 — there is no shared router; registering once would 404 in the
@@ -2678,7 +3514,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
         if not _a2a_handler:
             return JSONResponse({"error": "A2A interface not enabled"}, status_code=501)
 
-        body = await request.json()
+        body = await _task_message(request)
         result = await _a2a_handler.create_task(body)
         return JSONResponse(result, status_code=201)
 
@@ -2738,7 +3574,7 @@ def create_app(config: BrokerConfig) -> FastAPI:
         if not _a2a_handler:
             return JSONResponse({"error": "A2A interface not enabled"}, status_code=501)
 
-        body = await request.json()
+        body = await _json_object(request)
         fencing_token = body.get("fencing_token")
 
         if fencing_token is None:
@@ -2838,25 +3674,31 @@ def create_app(config: BrokerConfig) -> FastAPI:
             return JSONResponse({"error": "Proxy not initialized"}, status_code=503)
         return await _proxy.handle_request(request)
 
-    # OpenAI-compatible endpoints — Ollama serves /v1/chat/completions,
-    # /v1/completions, /v1/embeddings, /v1/models. Passthrough to Ollama.
+    # OpenAI-compatible endpoints. The proxy schedules /v1/chat/completions,
+    # /v1/completions and /v1/embeddings as native calls (ADR-013); /v1/models
+    # and any other /v1 path pass through.
     @app.api_route(
         "/v1/{path:path}",
         methods=["GET", "POST", "PUT", "DELETE", "HEAD"],
         dependencies=[Depends(verify_admin)],
     )
     async def proxy_ollama_v1(request: Request, path: str):
-        """Proxy all /v1/* requests to Ollama backend (OpenAI-compatible API)."""
+        """Proxy /v1/* (OpenAI-compatible API); inference routes are scheduled."""
         if not _proxy:
             return JSONResponse({"error": "Proxy not initialized"}, status_code=503)
         return await _proxy.handle_request(request)
 
     # Root endpoint — Ollama returns "Ollama is running"
     # HEAD is needed because the ollama CLI sends HEAD / to check connectivity
-    @app.api_route("/", methods=["GET", "HEAD"])
+    @app.api_route("/", methods=["GET", "HEAD"], response_class=PlainTextResponse)
     async def root():
         """Mimic Ollama's root response (some clients check this)."""
-        return "Ollama is running"
+        return PlainTextResponse("Ollama is running")
+
+    app.add_api_route(
+        "//{path:path}", _drop_extra_slashes,
+        methods=["GET", "POST", "PUT", "DELETE", "HEAD"], include_in_schema=False,
+    )
 
     # ── Include routers ─────────────────────────────────────────────
     app.include_router(broker_router)
@@ -2913,7 +3755,7 @@ def create_proxy_app(config: BrokerConfig) -> FastAPI:
     app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependency ─────────────────────────────────────────────
-    verify_admin = make_admin_key_dependency(config.auth)
+    verify_admin = make_admin_key_dependency(config.auth, names_this_machine(config.server))
 
     # ── Ollama proxy routes ─────────────────────────────────────────
 
@@ -2934,15 +3776,20 @@ def create_proxy_app(config: BrokerConfig) -> FastAPI:
         dependencies=[Depends(verify_admin)],
     )
     async def proxy_ollama_v1(request: Request, path: str) -> Response:
-        """Proxy all /v1/* requests to Ollama backend (OpenAI-compatible API)."""
+        """Proxy /v1/* (OpenAI-compatible API); inference routes are scheduled."""
         if not _proxy:
             return JSONResponse({"error": "Proxy not initialized"}, status_code=503)
         return await _proxy.handle_request(request)
 
-    @app.api_route("/", methods=["GET", "HEAD"])
-    async def root() -> str:
+    @app.api_route("/", methods=["GET", "HEAD"], response_class=PlainTextResponse)
+    async def root() -> Response:
         """Mimic Ollama's root response (some clients check this)."""
-        return "Ollama is running"
+        return PlainTextResponse("Ollama is running")
+
+    app.add_api_route(
+        "//{path:path}", _drop_extra_slashes,
+        methods=["GET", "POST", "PUT", "DELETE", "HEAD"], include_in_schema=False,
+    )
 
     return app
 
@@ -2984,22 +3831,29 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         description="Admin + A2A interface (two-port mode)",
         version=bastion.__version__,
         lifespan=_admin_lifespan,
-        docs_url="/broker/docs",
-        redoc_url="/broker/redoc",
-        openapi_url="/broker/openapi.json",
+        # Served behind the key instead, see _serve_api_pages.
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     app.state.config = config
+    app.add_exception_handler(_BadBody, _answer_bad_body)
 
     # Metrics + rebinding guard (no proxy-style rate limiting on admin port)
     app.add_middleware(MetricsMiddleware)
     app.add_middleware(RebindGuardMiddleware, config=config.server)
 
     # ── Auth dependencies ──────────────────────────────────────────
-    verify_admin = make_admin_key_dependency(config.auth)
-    verify_a2a = make_a2a_token_dependency(config.a2a)
+    verify_admin = make_admin_key_dependency(config.auth, names_this_machine(config.server))
+    verify_a2a = make_a2a_token_dependency(config.a2a, verify_admin)
+    # Restart, swap-brake, drain and resume need the management token from every
+    # caller, loopback included. The proxy's own gate announces the state.
+    control_gate = ManagementGate.from_config(config.auth, announce=False)
+    control_token = [Depends(make_control_dependency(control_gate))]
 
     broker_router = APIRouter(prefix="/broker", dependencies=[Depends(verify_admin)])
     a2a_router = APIRouter(prefix="/a2a", dependencies=[Depends(verify_a2a)])
+    _serve_api_pages(app, broker_router)
 
     # ── Admin API routes (/broker/*) ─────────────────────────────────
 
@@ -3015,7 +3869,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         # State-unknown sentinel (None) coerced to [] so the BrokerStatus
         # contract (loaded_models: list) stays satisfied during outages.
         loaded = loaded_raw if loaded_raw is not None else []
-        gpu = await query_gpu_status()
+        gpu = recent_failure(config.gpu) or await query_gpu_status()
         status = BrokerStatus(
             uptime_seconds=time.time() - _start_time,
             queue_depth=_queue.total_size if _queue else 0,
@@ -3026,6 +3880,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
             current_model=_scheduler.current_model if _scheduler else None,
             total_requests_served=_proxy._requests_served if _proxy else 0,
             total_model_swaps=_scheduler.total_swaps if _scheduler else 0,
+            failed_model_swaps=_scheduler.failed_swaps if _scheduler else 0,
             state="draining" if (_scheduler and _scheduler.is_draining) else "running",
             vram_ledger=(await _vram_manager.status()) if _vram_manager else None,
         )
@@ -3064,12 +3919,19 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
 
         # T1-10: max_vram_gb from config
         result["max_vram_gb"] = config.gpu.max_vram_gb
+
+        # ADR-013: scheduled /v1 routes + any /v1 traffic that went around them
+        result["openai_routes"] = _proxy.openai_routes_status() if _proxy else None
+        result["management_gate"] = _management_gate_payload(control_gate)
         result["max_temperature_c"] = config.gpu.max_temperature_c
+        result["max_power_watts"] = config.gpu.max_power_watts
 
-        # T1-06: gpu_is_safe computed from GPUStatus.is_safe(config.gpu)
+        # T1-06 / ADR-014: None, never True, while the card can't be read
         result["gpu_is_safe"] = gpu.is_safe(config.gpu)
+        result["gpu_state"] = gpu.reading.value
+        result["gpu_state_reason"] = gpu.reading_error
 
-        # M58: thrashing detection stats
+        # Thrashing detection stats
         if _thrashing_detector:
             result["thrashing_warnings"] = _thrashing_detector.total_warnings
             result["thrashing_halts"] = _thrashing_detector.total_halts
@@ -3085,6 +3947,10 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
 
         # SRV2: swap-velocity brake snapshot (3am visibility).
         _embed_brake_snapshot(result, loaded)
+
+        # ADR-012: strain-governor snapshot (sustained-load brake visibility).
+        if _scheduler is not None:
+            result["strain_governor"] = _scheduler.strain_governor.snapshot(time.monotonic())
 
         return result
 
@@ -3103,9 +3969,10 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         }
         if _scheduler:
             result["stall_reason"] = _scheduler.stall_reason
+            result["stall_detail"] = _scheduler.stall_detail
             result["stall_since"] = _scheduler.stall_time if _scheduler.stall_reason else None
             swap_cooldown = _scheduler._get_swap_cooldown()
-            elapsed = time.time() - _scheduler._last_swap_time
+            elapsed = time.monotonic() - _scheduler._last_swap_time
             remaining = max(0.0, swap_cooldown - elapsed)
             result["cooldown_remaining"] = round(remaining, 1)
         return result
@@ -3113,17 +3980,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
     @broker_router.get("/health")
     async def broker_health():
         """GPU health check endpoint."""
-        gpu = await query_gpu_status()
-        gpu_safe, reason = await check_gpu_safe(config.gpu)
-        result = {
-            "healthy": gpu_safe,
-            "reason": reason,
-            "gpu": gpu.model_dump(),
-            "scheduler_running": _scheduler.is_running if _scheduler else False,
-        }
-        if _proxy and hasattr(_proxy, "circuit_breaker") and _proxy.circuit_breaker:
-            result["circuit"] = _proxy.circuit_breaker.state
-        return result
+        return await _broker_health_payload(config)
 
     @broker_router.get("/vram")
     async def broker_vram():
@@ -3140,18 +3997,9 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
     @broker_router.get("/readyz")
     async def broker_readyz():
         """Readiness probe."""
-        if not _scheduler or not _scheduler.is_running:
-            return Response(content="not ready: scheduler not running",
-                            status_code=503, media_type="text/plain")
-        if not _proxy:
-            return Response(content="not ready: proxy not initialized",
-                            status_code=503, media_type="text/plain")
-        if (
-            hasattr(_proxy, "circuit_breaker")
-            and _proxy.circuit_breaker
-            and _proxy.circuit_breaker.state == "open"
-        ):
-            return Response(content="not ready: circuit breaker open",
+        failure = _readiness_failure()
+        if failure:
+            return Response(content=f"not ready: {failure}",
                             status_code=503, media_type="text/plain")
         return Response(content="ok", media_type="text/plain")
 
@@ -3168,10 +4016,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         scheduler so in-flight inference and active A2A reservations are
         honoured.
         """
-        body = await request.json()
-        model = body.get("model")
-        if not model:
-            return JSONResponse({"error": "Missing 'model' field"}, status_code=400)
+        model = _model_in(await _json_object(request))
 
         if not _scheduler:
             return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
@@ -3189,25 +4034,24 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
             status_code=500,
         )
 
-    @broker_router.post("/drain")
+    @broker_router.post("/drain", dependencies=control_token)
     async def broker_drain():
         """Enter drain mode."""
         if _scheduler:
-            await _scheduler.drain()
+            await _scheduler.drain(_OPERATOR_DRAIN_REASON, holder="operator")
             return {"status": "draining", "queue_depth": _queue.total_size if _queue else 0}
         return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
 
-    @broker_router.post("/resume")
+    @broker_router.post("/resume", dependencies=control_token)
     async def broker_resume():
         """Exit drain mode."""
-        if _scheduler:
-            await _scheduler.resume()
-            return {"status": "running"}
-        return JSONResponse({"error": "Scheduler not initialized"}, status_code=503)
+        return await _operator_resume()
 
-    @broker_router.post("/control/restart", status_code=202)
+    @broker_router.post(
+        "/control/restart", status_code=202, dependencies=control_token,
+    )
     async def control_restart(request: Request, background_tasks: BackgroundTasks):
-        """Gracefully restart the broker process (ADR-006 call-7, admin app).
+        """Gracefully restart the broker process (admin app).
 
         See create_app's control_restart for the contract.
         """
@@ -3227,9 +4071,9 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         background_tasks.add_task(_restart_handler)
         return {"status": "restarting", "detail": "graceful shutdown, then re-exec"}
 
-    @broker_router.post("/swap-brake")
+    @broker_router.post("/swap-brake", dependencies=control_token)
     async def broker_swap_brake(request: Request):
-        """Auto-expiring admin override of the swap-velocity brake (admin app, SRV2)."""
+        """Auto-expiring admin override of the swap-velocity brake (admin app)."""
         return await _force_swap_brake(request)
 
     @broker_router.get("/metrics")
@@ -3241,7 +4085,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
                     "error": "Metrics not available",
                     "details": (
                         "prometheus-client not installed."
-                        " Install with: pip install bastion-broker[metrics]"
+                        ' Install with: pip install "bastion-broker[metrics]"'
                     ),
                 },
                 status_code=501,
@@ -3261,7 +4105,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         """Return last 50 completed requests for dashboard trace viewer."""
         return list(_recent_requests)
 
-    # ── Counters (WT-C-A-05) ────────────────────────────────────────
+    # ── Counters ────────────────────────────────────────────────────
 
     @broker_router.get("/counters")
     async def broker_counters() -> BrokerCounters:
@@ -3317,10 +4161,13 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         batch and refuse to retry against a different SHA — the signal that
         a mid-run redeploy (not a transient infra blip) caused the errors.
         ``boot_time_unix`` distinguishes process restarts at unchanged SHA.
+        ``commits_behind`` is how many commits the broker's own checkout has on
+        top of the running one, so what a restart would bring; null when unknown.
         """
         return {
             "version": bastion.__version__,
             "git_sha": _GIT_SHA,
+            "commits_behind": await _commits_ahead.get(_GIT_SHA, CHECKOUT),
             "boot_time_unix": _start_time,
             "boot_time_iso": (
                 datetime.fromtimestamp(_start_time, UTC).isoformat()
@@ -3330,9 +4177,12 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
 
     @broker_router.post("/intent")
     async def broker_intent(request: Request):
-        """Declare an upcoming model sequence for scheduler optimization."""
-        body = await request.json()
-        declaration = IntentDeclaration(**body)
+        """Declare one priority for a group of requests.
+
+        Those that send the returned ``intent_id`` in ``X-Broker-Intent`` get it. Nothing
+        is loaded or reserved.
+        """
+        declaration = _intent_in(await _json_object(request))
         if declaration.profile:
             profile = config.session_profiles.get(declaration.profile)
             if profile is None:
@@ -3353,6 +4203,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
             )
         _active_intents[declaration.intent_id] = declaration
         _resolved_intents[declaration.intent_id] = (resolved_priority, resolved_sequence)
+        _keep_intent(declaration.intent_id)
         logger.info(
             "Intent registered: %s (client=%s, models=%s, priority=%s)",
             declaration.intent_id, declaration.client_id,
@@ -3368,6 +4219,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
     @broker_router.get("/intents")
     async def broker_intents():
         """List all active intent declarations."""
+        _drop_expired_intents()
         return {
             "intents": {k: v.model_dump() for k, v in _active_intents.items()},
             "total": len(_active_intents),
@@ -3380,6 +4232,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
             return JSONResponse({"error": "Intent not found"}, status_code=404)
         del _active_intents[intent_id]
         _resolved_intents.pop(intent_id, None)
+        _intent_ends.pop(intent_id, None)
         logger.info("Intent completed: %s", intent_id)
         return {"status": "completed", "intent_id": intent_id}
 
@@ -3390,6 +4243,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
             return JSONResponse({"error": "Intent not found"}, status_code=404)
         del _active_intents[intent_id]
         _resolved_intents.pop(intent_id, None)
+        _intent_ends.pop(intent_id, None)
         logger.info("Intent deleted: %s", intent_id)
         return {"status": "deleted", "intent_id": intent_id}
 
@@ -3411,67 +4265,8 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
 
     @broker_router.get("/catalog")
     async def broker_catalog() -> BrokerCatalog:
-        """Registered models from broker.yaml enriched with residency state.
-
-        Returns the full ``models:`` dict from broker.yaml, augmented with:
-        - ``currently_loaded`` — whether VRAMTracker reports the model in
-          Ollama right now
-        - ``actual_vram_gb`` — measured VRAM at the snapshot, or null
-        - ``is_evictable`` — loaded AND not the scheduler's current model
-          AND not always_allowed
-
-        ``snapshot_age_s`` reflects the age of the residency snapshot used
-        to build this response (close to zero — a fresh ``/api/ps`` query
-        is issued per request). ``is_evictable`` is computed at response
-        time and can flip between calls if a swap is in flight.
-
-        When ``/api/ps`` is unreachable, residency information collapses
-        to "nothing loaded" rather than raising — the catalog itself
-        remains queryable so operators can still see the registry shape
-        during an Ollama outage.
-        """
-        snapshot_ts = time.time()
-        loaded_raw = await _vram_tracker.get_loaded_models() if _vram_tracker else []
-        loaded = loaded_raw if loaded_raw is not None else []
-        # Tag-aware residency: /api/ps reports 'name:latest' for untagged
-        # registry keys — normalize the implicit tag on both sides so a
-        # resident model isn't shown as not-loaded under a tag mismatch.
-        loaded_norm = {m.name.removesuffix(":latest"): m for m in loaded}
-        snapshot_age_s = max(0.0, time.time() - snapshot_ts)
-        current = _scheduler.current_model if _scheduler else None
-
-        entries: list[CatalogEntry] = []
-        for name, info in config.models.items():
-            resident = loaded_norm.get(name.removesuffix(":latest"))
-            is_loaded = resident is not None
-            entries.append(CatalogEntry(
-                name=name,
-                vram_gb=info.vram_gb,
-                default_num_ctx=info.default_num_ctx,
-                tags=list(info.tags),
-                always_allowed=info.always_allowed,
-                currently_loaded=is_loaded,
-                actual_vram_gb=resident.vram_gb if resident is not None else None,
-                is_evictable=(
-                    is_loaded
-                    and name != current
-                    and not info.always_allowed
-                ),
-            ))
-
-        return BrokerCatalog(
-            models=entries,
-            total=len(entries),
-            loaded_count=sum(1 for e in entries if e.currently_loaded),
-            evictable_count=sum(1 for e in entries if e.is_evictable),
-            registry_source=(
-                _redact_home(str(config.loaded_from))
-                if config.loaded_from else "<unknown>"
-            ),
-            snapshot_age_s=snapshot_age_s,
-            residency_state="unknown" if loaded_raw is None else "ok",
-        )
-
+        """Registered models with their residency, and what Ollama has installed."""
+        return await _broker_catalog_payload(config)
     # ── Machine snapshot (observability spec 4.9/4.10) ──────────────
     # Same single-sourced handlers as create_app — registered here too so the
     # admin-only two-port deployment serves these endpoints (spec 4.10).
@@ -3511,7 +4306,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         """Create a new A2A task."""
         if not _a2a_handler:
             return JSONResponse({"error": "A2A interface not enabled"}, status_code=501)
-        body = await request.json()
+        body = await _task_message(request)
         result = await _a2a_handler.create_task(body)
         return JSONResponse(result, status_code=201)
 
@@ -3563,7 +4358,7 @@ def create_admin_app(config: BrokerConfig) -> FastAPI:
         """Touch a lease to keep it alive."""
         if not _a2a_handler:
             return JSONResponse({"error": "A2A interface not enabled"}, status_code=501)
-        body = await request.json()
+        body = await _json_object(request)
         fencing_token = body.get("fencing_token")
         if fencing_token is None:
             return JSONResponse({"error": "Missing fencing_token"}, status_code=400)

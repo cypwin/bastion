@@ -13,7 +13,8 @@ at different tiers and observing completion order.
 | `background`  | 10       | Background jobs, indexing       |
 
 Higher priority requests are dequeued first. Requests that wait in the queue
-gain priority over time (aging rate: +2 points/second) to prevent starvation.
+gain priority over time (aging rate: +2 points/second), so an old one overtakes
+newer ones for the same model.
 
 ## Prerequisites
 
@@ -22,11 +23,8 @@ gain priority over time (aging rate: +2 points/second) to prevent starvation.
 
 ## Install
 
-```bash
-pip install bastion-client
-```
-
-Or install from a checkout of this repo:
+The client is not on PyPI yet, so install it from this checkout. Run this here, in the
+folder of the example, in a virtual environment:
 
 ```bash
 pip install ../../clients/bastion-client/

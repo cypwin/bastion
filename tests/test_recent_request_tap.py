@@ -124,6 +124,7 @@ def _make_request(
     req.method = "POST"
     req.body = AsyncMock(return_value=json.dumps(body).encode())
     req.headers = headers if headers is not None else {"user-agent": "test-client/1.0"}
+    req.headers = {**req.headers, "content-length": str(len(json.dumps(body).encode()))}
     return req
 
 
@@ -145,6 +146,7 @@ class _FakeStream:
 
     def __init__(self, status_code: int = 200, chunks: list[bytes] | None = None):
         self.status_code = status_code
+        self.headers: dict[str, str] = {}
         self._chunks = chunks if chunks is not None else [b'{"done": true}\n']
 
     async def __aenter__(self):
@@ -209,6 +211,36 @@ class TestProxyTapWiring:
         assert rec["prompt_eval_count"] == 1024
         assert rec["ctx_utilization"] == pytest.approx(0.25)
         assert rec["ttft_s"] is not None and rec["ttft_s"] >= 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            [b'{"response":"hi"}\n' + _DONE_CHUNK],
+            [b'{"response":"hi"}\n' + _DONE_CHUNK[:30], _DONE_CHUNK[30:]],
+        ],
+        ids=["two lines in one chunk", "last line cut in two"],
+    )
+    async def test_counts_survive_however_the_network_cuts_the_stream(self, chunks):
+        """aiter_bytes yields network chunks, not lines, and the client must
+        still get exactly the bytes Ollama sent."""
+        records: list[dict] = []
+        proxy = OllamaProxy(_make_config(), enqueue_fn=_grant_immediately)
+        proxy._record_fn = _capture_record(records)
+        proxy._http = MagicMock()
+        proxy._http.stream = MagicMock(
+            return_value=_FakeStream(status_code=200, chunks=list(chunks)),
+        )
+        body = {"model": "qwen3:14b", "prompt": "x", "stream": True}
+        result = await proxy._handle_scheduled(
+            _make_request(body=body), "/api/generate", json.dumps(body).encode(),
+        )
+        received = [chunk async for chunk in result.body_iterator]
+
+        assert received == chunks
+        [rec] = records
+        assert (rec["prompt_eval_count"], rec["eval_count"]) == (1024, 256)
+        assert rec["decode_tps"] == pytest.approx(128.0)
 
     @pytest.mark.asyncio
     async def test_cache_hit_zero_eval_duration_yields_none_decode_tps(self):

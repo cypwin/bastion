@@ -117,12 +117,13 @@ class TestCheckGPUSafe:
         assert "power" in reason.lower()
 
     @pytest.mark.asyncio
-    async def test_vram_exceeded(self):
+    async def test_a_full_card_holds_nothing_back(self):
+        """A model that is loaded needs no more room, and a load has a check of its own."""
         full = GPUStatus(vram_used_mb=31000, vram_total_mb=32000)
+        assert full.is_safe(GPUConfig()) is True
         with patch("bastion.health.query_gpu_status", AsyncMock(return_value=full)):
-            is_safe, reason = await check_gpu_safe(GPUConfig())
-        assert is_safe is False
-        assert "vram" in reason.lower()
+            assert await check_gpu_safe(GPUConfig()) == (True, "OK")
+            assert await check_gpu_safe(GPUConfig(), for_load=True) == (True, "OK")
 
     @pytest.mark.asyncio
     async def test_no_gpu_data_is_safe(self):

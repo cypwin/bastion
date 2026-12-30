@@ -1,4 +1,4 @@
-"""T5 — VRAM reconcile counters + ledger-drift gauge (spec Section 5.4 row 431).
+"""VRAM reconcile counters + ledger-drift gauge (spec Section 5.4 row 431).
 
 Three NET-NEW Prometheus objects (not Tier-0 activations):
 

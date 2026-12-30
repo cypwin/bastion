@@ -67,7 +67,7 @@ class TestLoadedModelF4Fields:
     def test_loadedmodel_f4_defaults(self) -> None:
         m = LoadedModel(name="x:7b")
         assert m.expires_at is None
-        assert m.size_vram == 0
+        assert m.size_vram is None
 
 
 class TestBrokerStatusSwapVelocityFields:

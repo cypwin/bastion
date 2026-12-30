@@ -9,10 +9,10 @@ These tests pin the 2026-08 rearrangement:
 
   - ``TemperaturePanel`` leads ``#left-col``, so temperatures survive compact
     mode (GPUPanel no longer prints a temperature at all);
-  - ``ThrashingPanel`` moved to ``#right-col`` beside the alerts, and is
-    therefore NOT a member of the ``[t]`` non-secondary toggle set — that set is
-    third-col-only, and listing an out-of-column panel would blank it whenever
-    the secondary grid is toggled.
+  - ``ThrashingPanel`` moved to ``#right-col``, and is therefore NOT a member of
+    the ``[t]`` non-secondary toggle set — that set is third-col-only, and
+    listing an out-of-column panel would blank it whenever the secondary grid is
+    toggled.
 """
 
 from __future__ import annotations
@@ -72,11 +72,10 @@ async def test_temperatures_visible_in_compact_mode() -> None:
 
 
 @pytest.mark.asyncio
-async def test_thrashing_sits_beside_the_alerts() -> None:
+async def test_thrashing_sits_in_the_middle_column() -> None:
     app = _stub_app()
     async with app.run_test():
         assert _column_of(app, "thrashing") == "right-col"
-        assert _column_of(app, "alerts") == "right-col"
 
 
 @pytest.mark.asyncio
@@ -95,7 +94,6 @@ async def test_thrashing_survives_the_secondary_toggle() -> None:
         app._show_secondary = True
         app._apply_layout()
         assert app.query_one("#thrashing", ThrashingPanel).display is True
-        assert app.query_one("#alerts").display is True
         # ...while genuine third-col non-secondaries do yield to the grid.
         assert app.query_one("#scheduler").display is False
         assert app.query_one("#trace").display is False

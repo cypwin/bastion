@@ -6,25 +6,93 @@ on:
       - "v*"
 
 jobs:
-  pypi:
-    name: Publish to PyPI
+  check:
+    # A version on PyPI can't be replaced. So everything that could be wrong with it
+    # is looked at here, before the first upload.
+    name: Tests, lint and first run
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
-      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Python 3.12
+        # CI has run the other supported versions on the same commit.
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install build tools
-        run: pip install build
+      - name: The tag, the package and the changelog name one version
+        run: python scripts/release_notes.py "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
+
+      - name: Install dependencies
+        # hatchling lets the tests build a source package and look inside it.
+        run: pip install -e ".[dev,dashboard,metrics,persistence]" hatchling -c constraints.txt
+
+      - name: Lint and type check
+        run: |
+          ruff check src/ tests/
+          mypy src/bastion --ignore-missing-imports --no-strict-optional
+          python scripts/check_metric_cardinality.py
+          python scripts/doc-publish-lint.py
+
+      - name: Test
+        run: pytest tests/ -q --ignore=tests/test_e2e_stress.py
 
       - name: Build sdist and wheel
-        run: python -m build
+        run: |
+          pip install build
+          python -m build
+
+      - name: Would the package index take the files?
+        # In an environment of its own: the pinned packages above are older.
+        run: |
+          python -m venv "$RUNNER_TEMP/judge"
+          "$RUNNER_TEMP/judge/bin/pip" install twine
+          "$RUNNER_TEMP/judge/bin/twine" check --strict dist/*
+
+      - name: Install only the wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install dist/*.whl
+
+      - name: Walk the first run
+        working-directory: ${{ runner.temp }}
+        run: clean/bin/python "$GITHUB_WORKSPACE/scripts/check_wheel_first_run.py"
+
+      - name: Build the image and start it
+        run: |
+          docker build -t bastion:check .
+          python scripts/check_docker_image.py bastion:check
+
+      - name: Keep the checked files for the jobs below
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+      - name: Keep the release text
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+
+  pypi:
+    name: Publish to PyPI
+    runs-on: ubuntu-latest
+    # After the image. That can be pushed again under the same version; this can't.
+    needs: docker
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Fetch the files that were checked
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
 
       - name: Publish to PyPI
         # `release/v1` tracks the latest v1.x (>= v1.11.0), so PEP 740
@@ -35,7 +103,7 @@ jobs:
   docker:
     name: Build and push Docker image
     runs-on: ubuntu-latest
-    needs: pypi
+    needs: check
     permissions:
       packages: write
     steps:
@@ -55,8 +123,10 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=semver,pattern={{version}}
-            # :latest only follows STABLE releases — never a pre-release (aN/bN/rcN tag)
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc') }}
+            # Python writes a test version as 0.8.0rc1, which is not semver
+            type=pep440,pattern={{version}}
+          # metadata-action adds :latest by itself; the job below does that, after PyPI.
+          flavor: latest=false
 
       - name: Build and push
         uses: docker/build-push-action@v5
@@ -66,6 +136,28 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
+  docker-latest:
+    # Last, so that `docker pull` and `pip install` never give two different versions.
+    # Never for a test version (aN, bN, rcN).
+    name: Point the latest image at this version
+    runs-on: ubuntu-latest
+    needs: pypi
+    if: ${{ !contains(github.ref_name, 'a') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc') }}
+    permissions:
+      packages: write
+    steps:
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Move the tag
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx imagetools create --tag "$image:latest" "$image:${GITHUB_REF_NAME#v}"
+
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
@@ -73,9 +165,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Fetch the release text
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
 
       - name: Create release
+        # The text is the changelog section. Generated notes list pull requests, and
+        # this repository gets one commit per publish.
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: release-notes.md
+          # A test version must not show up as the latest release.
+          prerelease: ${{ contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}

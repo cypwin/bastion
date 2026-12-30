@@ -11,6 +11,7 @@ from bastion.dashboard.helpers import (
     a2a_state_color,
     format_countdown,
     lease_state_color,
+    local_hms,
 )
 from bastion.dashboard.widgets import BastionPanel
 
@@ -47,7 +48,7 @@ class TracePanel(BastionPanel):
                 status = str(req.get("status_code", "?"))
                 style = "green" if status == "200" else "red"
                 table.add_row(
-                    ts, model, Text(source, style="dim" if source == "-" else ""),
+                    ts, Text(model), Text(source, style="dim" if source == "-" else ""),
                     tier, wait, dur, Text(status, style=style),
                 )
 
@@ -158,15 +159,8 @@ class AuditStreamPanel(BastionPanel):
         else:
             for evt in events[:10]:
                 ts_raw = evt.get("timestamp", "")
-                # Parse ISO timestamp to HH:MM:SS
-                try:
-                    if isinstance(ts_raw, str) and "T" in ts_raw:
-                        dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-                        ts = dt.strftime("%H:%M:%S")
-                    else:
-                        ts = str(ts_raw)[:8]
-                except (ValueError, TypeError):
-                    ts = str(ts_raw)[:8]
+                is_iso = isinstance(ts_raw, str) and "T" in ts_raw
+                ts = local_hms(ts_raw) if is_iso else str(ts_raw)[:8]
 
                 event_type = evt.get("event", "?")
                 details = evt.get("details", {})

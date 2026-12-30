@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bastion-broker"
-version = "0.6.0"
-description = "A single-GPU safety broker for Ollama — serializes model loads and budgets VRAM to prevent crashes on a shared GPU. Not a serving engine."
+version = "0.7.0"
+description = "One queue in front of one GPU, for programs that share Ollama: budgets memory, limits model swaps, and holds work when the card can't be read. Not a serving engine."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -33,11 +33,12 @@ dependencies = [
     "httpx>=0.27,<1.0",
     "pyyaml>=6.0,<7.0",
     "pydantic>=2.0,<3.0",
+    "psutil>=5.9,<8.0",
 ]
 
 [project.optional-dependencies]
-a2a = ["a2a-sdk[http-server]>=0.3,<1.0"]
-dashboard = ["textual>=1.0,<8.0", "httpx>=0.27,<1.0", "psutil>=5.9,<8.0"]
+a2a = []  # empty: the agent interface is built in, and older install commands name this
+dashboard = ["textual>=1.0,<8.0", "httpx>=0.27,<1.0"]
 metrics = ["prometheus-client>=0.20,<1.0"]
 persistence = ["aiosqlite>=0.20,<1.0"]
 dev = [
@@ -64,31 +65,32 @@ Changelog = "https://github.com/cypwin/bastion/blob/main/CHANGELOG.md"
 "Bug Tracker" = "https://github.com/cypwin/bastion/issues"
 
 [tool.hatch.build.targets.wheel]
+# The newest hatchling writes a newer version, which some upload tools still refuse.
+core-metadata-version = "2.4"
 packages = ["src/bastion"]
 
+# `bastion --init-config` copies this file, so the wheel has to carry it.
+[tool.hatch.build.targets.wheel.force-include]
+"config/broker.example.yaml" = "bastion/broker.example.yaml"
+
 [tool.hatch.build.targets.sdist]
-# Lean source distribution: ship what a consumer needs to build, test, and
-# configure — not internal design docs, CI workflows, dev scripts, or the
-# separately-published client package. (The wheel already contains only the
-# package; this trims the sdist tarball to match.)
-exclude = [
-  "/docs",
-  "/clients",
-  "/reference",
-  "/scripts",
-  "/systemd",
-  "/.github",
-  "/_archive",
-  "/tmp",
-  "/.worktrees",
-  "/constraints.txt",
-  # Git lock / worktree pointers — never part of the package. (Under the bwrap
-  # sandbox these are bind-mounted to /dev/null and surface as character-special
-  # files, which the sdist tar filter rejects; excluding them keeps the build
-  # robust whether or not the sandbox is active.)
-  "/config.lock",
-  "/config.worktree",
+core-metadata-version = "2.4"
+# Only what is named here, so that nothing else in the folder can reach PyPI. It is
+# what a user needs to build and configure the program. The tests, the Docker files, the
+# guides, the scripts and the client package are in the repository: the tests and the
+# image read files that are not in here.
+only-include = [
+  "src/bastion",
+  "config/broker.example.yaml",
+  "examples",
+  "CHANGELOG.md",
+  "CONTRIBUTING.md",
+  "KNOWN_ISSUES.md",
+  "LICENSE",
+  "README.md",
+  "SECURITY.md",
 ]
+exclude = ["_private"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

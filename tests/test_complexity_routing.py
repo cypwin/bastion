@@ -1,4 +1,4 @@
-"""Tests for M58 complexity routing config and model override logic."""
+"""Tests for complexity routing config and model override logic."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ class TestComplexityRoutingConfig:
         c = ComplexityRoutingConfig()
         assert c.enabled is True
         assert c.routes == {}
-        assert c.complex_action == "reject"
         assert c.override_explicit is False
 
     def test_override_explicit_opt_in(self):
@@ -88,6 +87,7 @@ def _make_request(
     req.method = "POST"
     req.body = AsyncMock(return_value=json.dumps(body).encode())
     req.headers = headers or {"user-agent": "test-client/1.0"}
+    req.headers = {**req.headers, "content-length": str(len(json.dumps(body).encode()))}
     return req
 
 
@@ -121,8 +121,8 @@ class TestComplexityRouting:
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue)
         # Mock the forward response to avoid actual HTTP call
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         req = _make_request(
             body={"model": "qwen3:14b", "prompt": "classify this", "stream": False},
@@ -148,8 +148,8 @@ class TestComplexityRouting:
             return event, lambda: None, lambda: None
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue)
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         req = _make_request(
             body={"model": "qwen3:14b", "prompt": "summarize", "stream": False},
@@ -184,8 +184,8 @@ class TestComplexityRouting:
             return event, lambda: None, lambda: None
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue)
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         req = _make_request(
             body={"model": "qwen3:14b", "prompt": "hello", "stream": False},
@@ -208,8 +208,8 @@ class TestComplexityRouting:
             return event, lambda: None, lambda: None
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue)
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         req = _make_request(
             body={"model": "qwen3:14b", "prompt": "hello", "stream": False},
@@ -230,8 +230,8 @@ class TestComplexityRouting:
             return event, lambda: None, lambda: None
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue)
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         req = _make_request(
             body={"model": "qwen3:14b", "prompt": "hello", "stream": False},
@@ -260,8 +260,8 @@ class TestComplexityRouting:
             return event, lambda: None, lambda: None
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue)
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         req = _make_request(
             body={"model": "qwen3:14b", "prompt": "classify this", "stream": False},
@@ -298,8 +298,8 @@ class TestComplexityRouting:
             return event, lambda: None, lambda: None
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue)
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         req = _make_request(
             body={"prompt": "classify this", "stream": False},  # no model field
@@ -327,8 +327,8 @@ class TestComplexityRouting:
             return event, lambda: None, lambda: None
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue)
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         req = _make_request(
             body={"model": "", "prompt": "classify", "stream": False},
@@ -336,28 +336,6 @@ class TestComplexityRouting:
         )
         await proxy._handle_scheduled(req, "/api/generate", await req.body())
         assert captured["model"] == "qwen3.5:35b-a3b"
-
-
-class TestStreamingTokenCapture:
-    @pytest.mark.asyncio
-    async def test_final_chunk_tokens_captured(self):
-        """The streaming generator should parse the final done=true chunk for token counts."""
-        config = BrokerConfig()
-        proxy = OllamaProxy(config)
-
-        # Verify the _extract_streaming_tokens helper works
-        final_chunk = b'{"model":"qwen3:14b","done":true,"prompt_eval_count":100,"eval_count":50}\n'
-        tokens = proxy._extract_streaming_tokens(final_chunk)
-        assert tokens == {"prompt_tokens": 100, "completion_tokens": 50}
-
-    @pytest.mark.asyncio
-    async def test_non_final_chunk_returns_none(self):
-        config = BrokerConfig()
-        proxy = OllamaProxy(config)
-
-        chunk = b'{"model":"qwen3:14b","done":false,"response":"hello"}\n'
-        tokens = proxy._extract_streaming_tokens(chunk)
-        assert tokens is None
 
 
 class TestResponseHeaders:
@@ -496,8 +474,8 @@ class TestThrashingIntegration:
             return event, lambda: None, lambda: None
 
         proxy = OllamaProxy(config, enqueue_fn=mock_enqueue, thrashing_detector=detector)
-        proxy._forward_response = AsyncMock(return_value=MagicMock())
-        proxy._stream_response = AsyncMock(return_value=MagicMock())
+        proxy._forward_response = AsyncMock(return_value=MagicMock(status_code=200))
+        proxy._stream_response = AsyncMock(return_value=MagicMock(status_code=200))
 
         # Pre-fill detector with a warn-level (not halt) swap pattern
         for i in range(6):
@@ -517,11 +495,12 @@ class TestThrashingIntegration:
 
 
 class TestStreamingResponseHeaders:
-    """Streaming-path copy of the header construction (S130 gap closure)."""
+    """Streaming-path copy of the header construction."""
 
     class _FakeStream:
         def __init__(self):
             self.status_code = 200
+            self.headers: dict[str, str] = {}
 
         async def __aenter__(self):
             return self

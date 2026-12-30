@@ -20,6 +20,7 @@ from bastion.models import (
     ServerConfig,
 )
 from bastion.server import create_admin_app, create_app, create_proxy_app
+from tests.routes import routes_of
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -92,33 +93,33 @@ class TestProxyApp:
     def test_root_endpoint_exists(self, two_port_config: BrokerConfig) -> None:
         """Proxy app serves / (Ollama compatibility)."""
         app = create_proxy_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         assert "/" in paths
 
     def test_api_routes_exist(self, two_port_config: BrokerConfig) -> None:
         """Proxy app serves /api/{path:path}."""
         app = create_proxy_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
-        assert "/api/{path:path}" in paths
+        paths = set(routes_of(app))
+        assert "/api/{path}" in paths
 
     def test_no_broker_routes(self, two_port_config: BrokerConfig) -> None:
         """Proxy app does NOT expose /broker/* routes."""
         app = create_proxy_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         broker_paths = [p for p in paths if p.startswith("/broker")]
         assert broker_paths == [], f"Unexpected broker routes on proxy app: {broker_paths}"
 
     def test_no_a2a_routes(self, two_port_config: BrokerConfig) -> None:
         """Proxy app does NOT expose /a2a/* routes."""
         app = create_proxy_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         a2a_paths = [p for p in paths if p.startswith("/a2a")]
         assert a2a_paths == [], f"Unexpected A2A routes on proxy app: {a2a_paths}"
 
     def test_no_agent_card(self, two_port_config: BrokerConfig) -> None:
         """Proxy app does NOT expose /.well-known/agent-card.json."""
         app = create_proxy_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         assert "/.well-known/agent-card.json" not in paths
 
     def test_no_docs(self, two_port_config: BrokerConfig) -> None:
@@ -139,7 +140,7 @@ class TestAdminApp:
     def test_broker_routes_exist(self, two_port_config: BrokerConfig) -> None:
         """Admin app exposes /broker/* routes."""
         app = create_admin_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         broker_paths = [p for p in paths if p.startswith("/broker")]
         assert len(broker_paths) > 0, "Admin app should have /broker/* routes"
         # Check a few key admin endpoints
@@ -150,20 +151,20 @@ class TestAdminApp:
     def test_a2a_routes_exist(self, two_port_config: BrokerConfig) -> None:
         """Admin app exposes /a2a/* routes."""
         app = create_admin_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         a2a_paths = [p for p in paths if p.startswith("/a2a")]
         assert len(a2a_paths) > 0, "Admin app should have /a2a/* routes"
 
     def test_agent_card_exists(self, two_port_config: BrokerConfig) -> None:
         """Admin app exposes /.well-known/agent-card.json."""
         app = create_admin_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         assert "/.well-known/agent-card.json" in paths
 
     def test_no_proxy_routes(self, two_port_config: BrokerConfig) -> None:
         """Admin app does NOT expose /api/* proxy routes."""
         app = create_admin_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         api_paths = [p for p in paths if p.startswith("/api/")]
         assert api_paths == [], f"Unexpected proxy routes on admin app: {api_paths}"
 
@@ -171,11 +172,7 @@ class TestAdminApp:
         """Admin app does NOT expose / root endpoint (that's Ollama compat)."""
         app = create_admin_app(two_port_config)
         # Check that no route has path exactly "/" (exclude well-known)
-        root_routes = [
-            r for r in app.routes
-            if hasattr(r, "path") and r.path == "/"
-        ]
-        assert root_routes == [], "Admin app should not expose / root"
+        assert "/" not in routes_of(app), "Admin app should not expose / root"
 
     def test_has_docs(self, two_port_config: BrokerConfig) -> None:
         """Admin app has OpenAPI docs at /broker/docs."""
@@ -194,11 +191,11 @@ class TestSinglePortBackwardCompat:
     def test_has_all_routes(self, single_port_config: BrokerConfig) -> None:
         """Single-port app has proxy, broker, A2A, and agent card routes."""
         app = create_app(single_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
 
         # Proxy routes
         assert "/" in paths
-        assert "/api/{path:path}" in paths
+        assert "/api/{path}" in paths
 
         # Broker routes
         assert "/broker/status" in paths
@@ -299,13 +296,13 @@ class TestAgentCardOnlyOnAdmin:
     def test_agent_card_route_on_admin(self, two_port_config: BrokerConfig) -> None:
         """Admin app has the agent card route."""
         app = create_admin_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         assert "/.well-known/agent-card.json" in paths
 
     def test_no_agent_card_route_on_proxy(self, two_port_config: BrokerConfig) -> None:
         """Proxy app does NOT have the agent card route."""
         app = create_proxy_app(two_port_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         assert "/.well-known/agent-card.json" not in paths
 
 
@@ -332,7 +329,7 @@ class TestAuthOnlyOnAdmin:
         two_port_config.auth.api_keys = ["test-key"]
         app = create_admin_app(two_port_config)
         # Check that broker routes exist (auth is dependency-injected per-router)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         assert "/broker/status" in paths
 
 
@@ -358,8 +355,8 @@ class TestBothPortsRouteStructure:
         """Proxy and admin apps should have no overlapping routes."""
         proxy_app = create_proxy_app(two_port_config)
         admin_app = create_admin_app(two_port_config)
-        proxy_paths = {r.path for r in proxy_app.routes if hasattr(r, "path")}
-        admin_paths = {r.path for r in admin_app.routes if hasattr(r, "path")}
+        proxy_paths = set(routes_of(proxy_app))
+        admin_paths = set(routes_of(admin_app))
 
         # Remove framework-standard paths (openapi.json, docs, redoc)
         framework_paths = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}

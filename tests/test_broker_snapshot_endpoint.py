@@ -21,6 +21,7 @@ from __future__ import annotations
 import bastion.server as server_mod
 from bastion.models import BrokerConfig, MachineSnapshot
 from bastion.server import create_admin_app, create_app
+from tests.routes import routes_of
 
 # The seven top-level MachineSnapshot keys (spec 4.1).
 _SNAPSHOT_KEYS = (
@@ -41,7 +42,7 @@ _SNAPSHOT_KEYS = (
 
 
 def _route_paths(app) -> set[str]:
-    return {getattr(r, "path", None) for r in app.routes}
+    return set(routes_of(app))
 
 
 class TestSnapshotRoutePresentInBothFactories:

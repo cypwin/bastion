@@ -2,29 +2,32 @@
 #
 # Install:
 #   sudo mkdir -p /etc/systemd/system/ollama.service.d/
-#   sudo cp ollama-port-override.conf.example /etc/systemd/system/ollama.service.d/override.conf
+#   sudo cp ollama-port-override.conf.example /etc/systemd/system/ollama.service.d/zz-bastion-port.conf
 #   sudo systemctl daemon-reload && sudo systemctl restart ollama
 #
+# Keep that name: `systemctl edit ollama` stores your own settings in override.conf.
+#
 # After install, Ollama listens on 127.0.0.1:11435 (localhost only).
-# BASTION proxies on 0.0.0.0:11434 (all interfaces, standard Ollama port).
+# BASTION listens on 127.0.0.1:11434 (this machine only, by default).
 # All clients (ollama CLI, scripts) connect to 11434 transparently.
 
 [Service]
 # Move Ollama to non-standard port (BASTION owns 11434)
 Environment="OLLAMA_HOST=127.0.0.1:11435"
 
-# Max models co-resident in VRAM (adjust for your GPU capacity)
-Environment="OLLAMA_MAX_LOADED_MODELS=4"
+# Moving the port needs nothing more. The settings below change how every model
+# runs, so they are off. Remove the # from the ones you want.
 
-# One request per model at a time (BASTION serializes concurrency)
-Environment="OLLAMA_NUM_PARALLEL=1"
+# At most this many models in the card's memory at once
+#Environment="OLLAMA_MAX_LOADED_MODELS=4"
 
-# 2 GB GPU overhead reservation for CUDA/KV cache
-Environment="OLLAMA_GPU_OVERHEAD=2147483648"
+# One request per model at a time; Ollama makes the others wait
+#Environment="OLLAMA_NUM_PARALLEL=1"
 
-# Required for q8_0 KV cache type — enables flash attention kernel
-Environment="OLLAMA_FLASH_ATTENTION=1"
+# Keep 2 GB of the card free. On a small card, more of a model then runs from RAM
+#Environment="OLLAMA_GPU_OVERHEAD=2147483648"
 
-# Halves KV cache memory vs fp16 default (~50% reduction)
-# Requires FLASH_ATTENTION=1.
-Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+# Compress the context cache to about half the memory, at a small cost in precision.
+# It takes both lines: without flash attention Ollama ignores the second
+#Environment="OLLAMA_FLASH_ATTENTION=1"
+#Environment="OLLAMA_KV_CACHE_TYPE=q8_0"

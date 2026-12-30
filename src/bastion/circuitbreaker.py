@@ -33,8 +33,12 @@ logger = logging.getLogger(__name__)
 # Exception
 # ---------------------------------------------------------------------------
 
-class CircuitOpenError(Exception):
-    """Raised when a call is attempted while the circuit breaker is open."""
+class CircuitOpenError(httpx.ConnectError):
+    """Raised when a call is attempted while the circuit breaker is open.
+
+    It is a refused connection to its callers, because that is what opened the
+    circuit: they give the same answer for both, and a batch goes on after both.
+    """
 
     def __init__(self, recovery_remaining: float = 0.0) -> None:
         remaining = max(0.0, recovery_remaining)
@@ -113,7 +117,9 @@ class CircuitBreaker:
         async with self._lock:
             self._consecutive_failures += 1
 
-            if self._state is _State.HALF_OPEN:
+            # The logical state: nothing but a call through :meth:`call` or the
+            # transport writes HALF_OPEN down when the recovery time is over.
+            if self._effective_state() is _State.HALF_OPEN:
                 # Probe failed -- reopen and reset timer
                 logger.warning("Circuit breaker probe failed -- reopening circuit")
                 self._state = _State.OPEN
@@ -130,6 +136,25 @@ class CircuitBreaker:
                 )
                 self._state = _State.OPEN
                 self._opened_at = time.monotonic()
+
+    async def record_backend_seen(self) -> None:
+        """The broker's own question got an answer: end a refusal that runs.
+
+        Failures counted while the circuit is closed stay. An Ollama that dies on every
+        prompt answers such questions in between.
+        """
+        if self._state is not _State.CLOSED:
+            await self.record_success()
+
+    async def record_no_answer(self) -> None:
+        """Record a call that was accepted but not answered within its time limit.
+
+        A long answer looks the same from here as a backend that hangs, so this does
+        not count towards opening the circuit; the watchdog finds a hung Ollama. A
+        probe that ends like this has shown nothing, and the circuit opens again.
+        """
+        if self._effective_state() is _State.HALF_OPEN:
+            await self.record_failure()
 
     # -- call wrapper --------------------------------------------------------
 
@@ -200,14 +225,6 @@ class CircuitBreaker:
 # ---------------------------------------------------------------------------
 
 
-class OllamaBackendError(Exception):
-    """Raised when Ollama returns a server error (5xx)."""
-
-    def __init__(self, status_code: int) -> None:
-        self.status_code = status_code
-        super().__init__(f"Ollama backend error: HTTP {status_code}")
-
-
 class CircuitBreakerTransport(httpx.AsyncBaseTransport):
     """httpx transport wrapper that applies circuit breaker to all requests.
 
@@ -236,14 +253,13 @@ class CircuitBreakerTransport(httpx.AsyncBaseTransport):
 
         * OPEN  -> fast-fail with :class:`CircuitOpenError`.
         * CLOSED / HALF_OPEN -> forward to inner transport.
-        * 5xx responses are recorded as failures and raise
-          :class:`OllamaBackendError`.
-        * ``httpx.TransportError`` (connection errors, all timeouts
-          including ``PoolTimeout``, protocol-level corruption such as
-          ``RemoteProtocolError``, network errors) is recorded as a
-          failure and re-raised.
-        * Streaming responses record success on connection establishment
-          (the caller is responsible for post-stream outcome recording).
+        * Any response is recorded as a success, a 5xx too: the backend is
+          there, and one broken model must not shut out the others.
+        * ``httpx.TransportError`` (connection errors, connect and pool
+          timeouts, protocol-level corruption such as ``RemoteProtocolError``,
+          network errors) is recorded as a failure and re-raised.
+        * ``httpx.ReadTimeout`` is re-raised and does not count, see
+          :meth:`CircuitBreaker.record_no_answer`.
         """
         if not self._breaker._config.enabled:
             return await self._transport.handle_async_request(request)
@@ -270,28 +286,18 @@ class CircuitBreakerTransport(httpx.AsyncBaseTransport):
 
         try:
             response = await self._transport.handle_async_request(request)
-
-            # For streaming responses we cannot inspect the full body here;
-            # record success for the connection itself.  The caller (e.g.
-            # A2AHandler) should record final outcome after consuming the
-            # stream.
-            if response.stream:
-                await self._breaker.record_success()
-            elif response.status_code >= 500:
-                await self._breaker.record_failure()
-                raise OllamaBackendError(response.status_code)
-            else:
-                await self._breaker.record_success()
-
-            return response
-
-        except httpx.TransportError as exc:
-            # Covers ConnectError/ConnectTimeout/ReadTimeout (the original
-            # set) plus PoolTimeout (pool pressure), RemoteProtocolError
-            # (protocol corruption), and the rest of the transport-level
-            # family — all of these mean the backend round-trip failed.
+        except httpx.ReadTimeout:
+            await self._breaker.record_no_answer()
+            raise
+        except httpx.TransportError:
+            # Covers ConnectError/ConnectTimeout plus PoolTimeout (pool
+            # pressure), RemoteProtocolError (protocol corruption), and the
+            # rest of the transport-level family — all of these mean the
+            # backend round-trip failed.
             await self._breaker.record_failure()
-            raise exc
+            raise
+        await self._breaker.record_success()
+        return response
 
     async def aclose(self) -> None:
         """Close the inner transport."""

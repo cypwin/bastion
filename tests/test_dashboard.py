@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
+import pytest
 from rich.text import Text
 
+from bastion.dashboard import helpers
 from bastion.dashboard.helpers import (
     format_uptime,
+    over,
     sparkline,
     state_color,
     temp_color,
@@ -22,108 +26,80 @@ from bastion.dashboard.statusbar import SafetyLimitsBar
 # ---------------------------------------------------------------------------
 
 
+BLOCKS = " \u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
+
+
 def test_sparkline_empty() -> None:
-    """sparkline([]) returns empty string."""
-    assert sparkline([]) == ""
+    assert sparkline([], 100.0) == ""
 
 
-def test_sparkline_single_value() -> None:
-    """sparkline([5.0]) returns a single block character."""
-    result = sparkline([5.0])
-    assert len(result) == 1
-    # Single value: span=1.0, (5.0 - 5.0)/1.0*8 = 0 => blocks[0] = " "
-    assert result == " "
+def test_a_small_climb_far_below_the_limit_looks_small() -> None:
+    """An idle card that goes from 31 to 45 W of 600 W used to climb to a full block."""
+    trend = sparkline([31.0, 38.0, 45.0], 600.0)
+    assert trend == BLOCKS[1] * 3
 
 
-def test_sparkline_uniform() -> None:
-    """sparkline with all same values returns all same chars."""
-    result = sparkline([5.0, 5.0, 5.0])
-    assert len(result) == 3
-    # All values equal => span=1.0, all map to index 0 => " "
-    assert result[0] == result[1] == result[2]
+def test_a_steady_value_is_not_blank() -> None:
+    assert sparkline([300.0] * 3, 600.0) == BLOCKS[4] * 3
+
+
+def test_the_full_block_means_at_the_limit_or_above_it() -> None:
+    assert sparkline([599.0, 600.0, 900.0], 600.0) == BLOCKS[7] + BLOCKS[8] * 2
 
 
 def test_sparkline_ascending() -> None:
-    """sparkline with ascending values produces monotonically non-decreasing chars."""
-    result = sparkline([1.0, 2.0, 3.0, 4.0, 5.0])
-    assert len(result) == 5
-    for i in range(len(result) - 1):
-        assert ord(result[i]) <= ord(result[i + 1])
+    result = sparkline([1.0, 2.0, 3.0, 4.0, 5.0], 5.0)
+    assert list(result) == sorted(result) and len(set(result)) == 5
 
 
-def test_sparkline_width() -> None:
-    """sparkline with width=10 returns exactly 10 characters."""
-    result = sparkline(list(range(30)), width=10)
-    assert len(result) == 10
+def test_at_the_bottom_of_the_scale_or_below_it_is_blank() -> None:
+    assert sparkline([-3.0, 0.0], 5.0) == "  "
+    assert sparkline([20.0, 21.0], 83.0, bottom=20.0) == " " + BLOCKS[1]
 
 
-def test_sparkline_negative_values() -> None:
-    """sparkline handles negative values correctly."""
-    result = sparkline([-3.0, -1.0, 0.0, 2.0])
-    assert len(result) == 4
-    # Should be ascending since values are ascending
-    for i in range(len(result) - 1):
-        assert ord(result[i]) <= ord(result[i + 1])
+def test_without_a_limit_there_is_no_scale_and_no_trend() -> None:
+    assert sparkline([5.0], None) == sparkline([5.0], 0.0) == ""
 
 
-# ---------------------------------------------------------------------------
-# temp_color tests
-# ---------------------------------------------------------------------------
-
-
-def test_temp_color_green() -> None:
-    """temp_color(40) returns green (below 50)."""
-    assert temp_color(40) == "green"
-
-
-def test_temp_color_yellow() -> None:
-    """temp_color(60) returns yellow (50-69 range)."""
-    assert temp_color(60) == "yellow"
-
-
-def test_temp_color_orange() -> None:
-    """temp_color(75) returns yellow bold (70-79 range)."""
-    assert temp_color(75) == "yellow bold"
-
-
-def test_temp_color_red() -> None:
-    """temp_color(85) returns red bold (>= 80)."""
-    assert temp_color(85) == "red bold"
-
-
-def test_temp_color_none() -> None:
-    """temp_color(None) returns dim."""
-    assert temp_color(None) == "dim"
+def test_the_width_keys_change_the_trends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[+] and [-] said a new width, and every panel kept the one it was imported with."""
+    history = [float(n) for n in range(30)]
+    assert len(sparkline(history, 30.0, width=10)) == 10
+    monkeypatch.setattr(helpers, "SPARKLINE_WIDTH", 25)
+    assert len(sparkline(history, 30.0)) == 25
 
 
 # ---------------------------------------------------------------------------
-# usage_color tests
+# Colours: limits come from the broker
 # ---------------------------------------------------------------------------
 
 
-def test_usage_color_green() -> None:
-    """usage_color(30.0) returns green (below 50)."""
-    assert usage_color(30.0) == "green"
+@pytest.mark.parametrize(("temp", "limit", "color"), [
+    (63, 83, "green"),  # was orange on the top line and green in the box below it
+    (74, 83, "green"), (75, 83, "yellow"), (83, 83, "yellow"), (84, 83, "red bold"),
+    (63, 60, "red bold"),  # a broker with a lower limit
+    (95, None, ""),  # an older broker names no limit, so nobody can judge
+    (None, 83, "dim"),
+])
+def test_a_temperature_is_judged_by_the_brokers_limit(
+    temp: int | None, limit: int | None, color: str,
+) -> None:
+    assert temp_color(temp, limit) == color
 
 
-def test_usage_color_yellow() -> None:
-    """usage_color(60.0) returns yellow (50-74 range)."""
-    assert usage_color(60.0) == "yellow"
+@pytest.mark.parametrize(("pct", "color"), [
+    (30.0, "green"), (60.0, "green"), (80.0, "yellow"), (95.0, "red bold"), (None, "dim"),
+])
+def test_usage_color(pct: float | None, color: str) -> None:
+    assert usage_color(pct) == color
 
 
-def test_usage_color_orange() -> None:
-    """usage_color(80.0) returns yellow bold (75-89 range)."""
-    assert usage_color(80.0) == "yellow bold"
-
-
-def test_usage_color_red() -> None:
-    """usage_color(95.0) returns red bold (>= 90)."""
-    assert usage_color(95.0) == "red bold"
-
-
-def test_usage_color_none() -> None:
-    """usage_color(None) returns dim."""
-    assert usage_color(None) == "dim"
+@pytest.mark.parametrize(("value", "limit", "expected"), [
+    (84, 83, True), (83, 83, False), (None, 83, False), (84, None, False), ("84", 83, False),
+    (True, 0, False),
+])
+def test_over_follows_the_brokers_rule(value: Any, limit: Any, expected: bool) -> None:
+    assert over(value, limit) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -183,26 +159,8 @@ def test_state_color() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AlertPanel threshold tests
+# AlertPanel
 # ---------------------------------------------------------------------------
-
-
-def test_alert_panel_thresholds() -> None:
-    """Verify AlertPanel threshold constants."""
-    assert AlertPanel.VRAM_WARN_PCT == 85.0
-    assert AlertPanel.VRAM_CRIT_PCT == 95.0
-    assert AlertPanel.TEMP_WARN_C == 75
-    assert AlertPanel.TEMP_CRIT_C == 82
-    assert AlertPanel.QUEUE_WARN == 10
-    assert AlertPanel.QUEUE_CRIT == 50
-
-
-def test_alert_panel_render_empty() -> None:
-    """AlertPanel.render_data([]) shows 'No active alerts'."""
-    panel = AlertPanel.__new__(AlertPanel)
-    table = panel.render_data([])
-    # Table should have one row with "No active alerts"
-    assert table.row_count == 1
 
 
 def test_alert_panel_render_alerts() -> None:
@@ -218,17 +176,16 @@ def test_alert_panel_render_alerts() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_safety_bar_default_thresholds() -> None:
-    """SafetyLimitsBar defaults to 26.0 GB VRAM and 82°C temp."""
+def test_safety_bar_has_no_limits_of_its_own() -> None:
+    """The limits are the broker's; until it answers there is nothing to show."""
     bar = SafetyLimitsBar()
-    assert bar._max_vram_gb == 26.0
-    assert bar._max_temp_c == 82
+    assert bar._max_vram_gb is None
+    assert bar._max_temp_c is None
 
 
 def test_safety_bar_render_returns_text() -> None:
     """SafetyLimitsBar.render() returns a Text object with threshold info."""
-    bar = SafetyLimitsBar()
-    result = bar.render()
+    result = SafetyLimitsBar(max_vram_gb=26.0, max_temp_c=82).render()
     assert isinstance(result, Text)
     assert "26.0GB" in result.plain
     assert "82\u00b0C" in result.plain

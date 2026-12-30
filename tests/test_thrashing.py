@@ -1,4 +1,4 @@
-"""Tests for per-agent swap thrashing detection (M58)."""
+"""Tests for per-agent swap thrashing detection."""
 
 from __future__ import annotations
 

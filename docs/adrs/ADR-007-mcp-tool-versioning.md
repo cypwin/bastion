@@ -1,15 +1,22 @@
 # ADR-007: MCP adapter tool schema versioning — pin via tool-name suffix, deprecation in adapter
 
-**Status:** Accepted (gates `bastion/mcp_adapter.py` v0.5 ship)
+**Status:** Never built. Accepted on 2026-05-19 as a condition for `bastion/mcp_adapter.py`, then planned for v0.5
 **Date:** 2026-05-19
 **Deciders:** BASTION maintainer
 **Related:** ADR-006 (auth), ADR-005 (BastionPanel contract)
 
+> **Status on 24 December 2026: nothing here exists.** There is no MCP adapter, no
+> `broker_*_v1` tool, no `mcp` extra and no schema file. An AI program reads the
+> same data from the [HTTP routes](../api.md), which carry no version in their names. If an
+> adapter is ever built, this naming rule is where it starts.
+>
+> For a new reader: MCP is a common way for AI programs to call tools. This record settles
+> how such tools would be named, so that a change in the broker can't break them silently.
+> The [index](README.md#words-in-the-older-records) explains "Vision A" and "Vision D".
+
 ## Context
 
-The design direction for v0.5 is Vision D — `bastion/mcp_adapter.py` exposing `/broker/*` and `/broker/control/*` as MCP tools — as the third step (after endpoint completeness and auth). One design observation framed it sharply:
-
-> *"Any AI client becomes a first-class dashboard with no UI build cost. Vision A emerges as AI-client behavior — no `policy.py` module required; autonomous decisions are AI-client-initiated tool calls with the operator confirmation prompt as the veto."*
+The design direction for v0.5 is Vision D — `bastion/mcp_adapter.py` exposing `/broker/*` and `/broker/control/*` as MCP tools — as the third step (after endpoint completeness and auth). The idea: any AI client then serves as a dashboard, without a user interface to build. Vision A needs no module of its own. The AI client decides and calls a tool, and its question to the operator before each call is the veto.
 
 Minimum tool manifest:
 

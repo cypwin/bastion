@@ -29,6 +29,8 @@ from bastion.dashboard.panels_gpu import (
 )
 from bastion.dashboard.widgets import BastionPanel
 
+GB = 1024**3
+
 # ---------------------------------------------------------------------------
 # Harness
 # ---------------------------------------------------------------------------
@@ -62,8 +64,9 @@ def _gpu_safe_payload() -> dict[str, Any]:
             "vram_free_mb": 24000,
             "vram_total_mb": 32000,
             "power_draw_watts": 180.0,
-            "is_safe": True,
         },
+        "gpu_is_safe": True,
+        "gpu_state": "ok",
         "max_temperature_c": 85,
     }
 
@@ -77,8 +80,9 @@ def _gpu_hot_payload() -> dict[str, Any]:
             "vram_free_mb": 4000,
             "vram_total_mb": 32000,
             "power_draw_watts": 500.0,
-            "is_safe": False,
         },
+        "gpu_is_safe": False,
+        "gpu_state": "ok",
         "max_temperature_c": 82,
     }
 
@@ -135,14 +139,13 @@ async def test_gpu_panel_cold_renders_green_branch() -> None:
     async with app.run_test() as pilot:
         await pilot.pause()
         tbl = app.panel.render_data(
-            _gpu_safe_payload(),
+            {**_gpu_safe_payload(), "max_power_watts": 450.0},
             power_history=[100.0, 120.0, 180.0],
-            vram_total_mb=32000,
-            gpu_ceiling_c=85,
         )
         assert isinstance(tbl, Table)
-        # Temp + VRAM + Usage + Power + Safety + Power-sparkline row
-        assert tbl.row_count >= 5
+        # VRAM + Power + Safety + Power-sparkline row
+        assert tbl.row_count == 4
+        assert "180W of 450W" in [str(c) for c in tbl.columns[1]._cells]
 
 
 @pytest.mark.asyncio
@@ -155,14 +158,69 @@ async def test_gpu_panel_hot_renders_red_branch() -> None:
         tbl = app.panel.render_data(
             _gpu_hot_payload(),
             power_history=[500.0, 510.0, 520.0],
-            vram_total_mb=32000,
-            gpu_ceiling_c=82,
         )
         assert isinstance(tbl, Table)
         # Should contain a Safety row marked UNSAFE.
         rendered = tbl.columns[1]._cells  # type: ignore[attr-defined]
         joined = " ".join(str(c) for c in rendered)
         assert "UNSAFE" in joined
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({"gpu_is_safe": True, "gpu_state": "ok"}, "OK"),
+        ({"gpu_is_safe": False, "gpu_state": "ok"}, "UNSAFE"),
+        ({"gpu_is_safe": None, "gpu_state": "unknown", "gpu_state_reason": "Unknown Error"},
+         "UNKNOWN: Unknown Error"),
+        ({"gpu_is_safe": True, "gpu_state": "unmonitored"}, "not monitored"),
+        ({"gpu_is_safe": True}, "OK"),  # an older broker
+        ({}, "no data"),
+        # The field the panel used to read; the broker never sent it.
+        ({"gpu": {"temperature_c": 95, "is_safe": True}, "gpu_is_safe": False}, "UNSAFE"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_safety_row_says_what_the_broker_says(data: dict[str, Any], expected: str) -> None:
+    app = _Harness(GPUPanel())
+    async with app.run_test():
+        table = app.panel.render_data({"gpu": {}, **data})
+    cells = dict(zip(
+        (str(c) for c in table.columns[0]._cells),
+        (str(c) for c in table.columns[1]._cells), strict=True,
+    ))
+    assert cells["Safety"] == expected
+
+
+@pytest.mark.parametrize(("over", "health", "expected"), [
+    ({"gpu": {"power_draw_watts": 460.4}, "max_power_watts": 450.0}, {},
+     "UNSAFE: 460 W, limit 450 W"),
+    ({"gpu": {"temperature_c": 84}, "max_temperature_c": 83}, {},
+     "UNSAFE: 84\u00b0C, limit 83\u00b0C"),
+    # The card's memory has a limit that only the broker knows, and so has the power of an
+    # older broker, which does not send max_power_watts.
+    ({"gpu": {"power_draw_watts": 460.0}},
+     {"healthy": False, "reason": "GPU power 460.0W exceeds limit 450.0W"},
+     "UNSAFE: GPU power 460.0W exceeds limit 450.0W"),
+    # Read a moment later, when the card was fine again: no figure, and no made-up one.
+    ({"gpu": {"power_draw_watts": 440.0}, "max_power_watts": 450.0},
+     {"healthy": True, "reason": "OK"}, "UNSAFE"),
+    ({"gpu": {}}, {"healthy": False, "scheduler_state": "draining", "reason": "draining: x"},
+     "UNSAFE"),
+])
+@pytest.mark.asyncio
+async def test_the_safety_row_names_the_figure_and_its_limit(
+    over: dict[str, Any], health: dict[str, Any], expected: str,
+) -> None:
+    app = _Harness(GPUPanel())
+    async with app.run_test():
+        table = app.panel.render_data({"gpu_is_safe": False, "gpu_state": "ok", **over},
+                                      health=health)
+    cells = dict(zip(
+        (str(c) for c in table.columns[0]._cells),
+        (str(c) for c in table.columns[1]._cells), strict=True,
+    ))
+    assert cells["Safety"] == expected
 
 
 @pytest.mark.asyncio
@@ -215,11 +273,9 @@ async def test_gpu_panel_with_app_history_sparklines() -> None:
         await pilot.pause()
         tbl = app.panel.render_data(
             _gpu_safe_payload(),
-            vram_total_mb=32000,
-            gpu_ceiling_c=85,
         )
-        # Without history rows we expect ~4 rows; with both vram+temp +6.
-        assert tbl.row_count >= 6
+        # VRAM + Power + Safety, and a trend each for VRAM and heat.
+        assert tbl.row_count == 5
 
 
 @pytest.mark.asyncio
@@ -234,15 +290,15 @@ async def test_gpu_panel_omits_numeric_temp_row() -> None:
     app = _Harness(panel)
     async with app.run_test() as pilot:
         await pilot.pause()
-        tbl = app.panel.render_data(_gpu_hot_payload())
+        tbl = app.panel.render_data(_gpu_safe_payload())
         labels = [str(c) for c in tbl.columns[0]._cells]  # type: ignore[attr-defined]
         assert "Temp" not in labels          # no bare numeric row...
         assert "VRAM" in labels              # ...while its neighbours survive
         assert "Power" in labels
         assert "Safety" in labels
-        # The hot payload's 90°C must not be rendered by this panel at all.
+        # 55°C belongs to the other panel. Only a card over its limit names it in Safety.
         cells = [str(c) for col in tbl.columns for c in col._cells]  # type: ignore[attr-defined]
-        assert not any("90" in c for c in cells)
+        assert not any("55" in c for c in cells)
 
 
 # ---------------------------------------------------------------------------
@@ -372,8 +428,11 @@ async def test_models_panel_surfaces_declared_vs_measured() -> None:
         await pilot.pause()
         data = {
             "loaded_models": [
-                {"name": "qwen3-embedding:8b", "vram_gb": 5.8, "declared_vram_gb": 7.5},
-                {"name": "mystery:70b", "vram_gb": 12.0},
+                {
+                    "name": "qwen3-embedding:8b", "declared_vram_gb": 7.5,
+                    "size_vram": int(5.8 * GB), "size_bytes": int(5.8 * GB),
+                },
+                {"name": "mystery:70b", "size_vram": 12 * GB, "size_bytes": 12 * GB},
             ],
             "current_model": "qwen3-embedding:8b",
         }

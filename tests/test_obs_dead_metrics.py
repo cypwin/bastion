@@ -160,7 +160,7 @@ class TestCooldownWaitWiring:
 
         import time as _time
 
-        sched._last_swap_time = _time.time() - 100.0  # long ago
+        sched._last_swap_time = _time.monotonic() - 100.0  # long ago
 
         candidate = _make_request("qwen3:14b")
 
@@ -191,7 +191,7 @@ class TestSwapDurationWiring:
 
         import time as _time
 
-        sched._last_swap_time = _time.time() - 100.0  # cooldown elapsed
+        sched._last_swap_time = _time.monotonic() - 100.0  # cooldown elapsed
 
         candidate = _make_request("qwen3:14b")
 
@@ -208,6 +208,7 @@ class TestSwapDurationWiring:
         ), patch.object(
             sched, "_dispatch_for_model", AsyncMock(return_value=True)
         ) as dispatch:
+            sched.queue.enqueue(candidate)
             result = await sched._handle_swap_dispatch(candidate)
 
         assert result is True
@@ -242,7 +243,7 @@ class TestSwapDurationWiring:
 
         import time as _time
 
-        sched._last_swap_time = _time.time() - 100.0
+        sched._last_swap_time = _time.monotonic() - 100.0
 
         candidate = _make_request("qwen3:14b")
 
@@ -257,6 +258,7 @@ class TestSwapDurationWiring:
         ), patch.object(
             sched, "_dispatch_for_model", AsyncMock(return_value=True)
         ) as dispatch:
+            sched.queue.enqueue(candidate)
             result = await sched._handle_swap_dispatch(candidate)
 
         assert result is True

@@ -22,8 +22,8 @@ import logging
 import os
 import socket
 import time
+from collections.abc import Awaitable, Callable
 from enum import StrEnum
-from typing import Any
 
 import httpx
 from pydantic import BaseModel, Field
@@ -94,6 +94,31 @@ def _send(message: str) -> None:
         logger.debug("Failed to send sd_notify '%s': %s", message, e)
 
 
+_DEFAULT_WATCHDOG_INTERVAL_SECONDS = 10.0
+
+
+def watchdog_interval_seconds() -> float:
+    """Compute the heartbeat interval from systemd's WATCHDOG_USEC.
+
+    Systemd sets ``WATCHDOG_USEC`` (microseconds) when ``WatchdogSec=`` is
+    configured on the unit. Heartbeat at ~3x that frequency (period/3) so a
+    single missed tick never trips the watchdog. Falls back to a fixed
+    10s cadence when the env var is absent, empty, or malformed (not
+    running under systemd, or watchdog not configured on the unit).
+    """
+    raw = os.environ.get("WATCHDOG_USEC")
+    if not raw:
+        return _DEFAULT_WATCHDOG_INTERVAL_SECONDS
+    try:
+        usec = int(raw)
+    except ValueError:
+        logger.debug("Malformed WATCHDOG_USEC=%r — using default interval", raw)
+        return _DEFAULT_WATCHDOG_INTERVAL_SECONDS
+    if usec <= 0:
+        return _DEFAULT_WATCHDOG_INTERVAL_SECONDS
+    return usec / 3_000_000
+
+
 # ---------------------------------------------------------------------------
 # Process monitor types
 # ---------------------------------------------------------------------------
@@ -109,8 +134,25 @@ class OllamaState(StrEnum):
 class GPUState(StrEnum):
     """GPU state as seen by the watchdog."""
     RESPONSIVE = "responsive"
-    TIMEOUT = "timeout"
+    TIMEOUT = "timeout"                  # nvidia-smi hung: possible lockup
+    DRIVER_MISMATCH = "driver_mismatch"  # driver updated without a reboot
+    FAILED = "failed"                    # nvidia-smi ran and reported an error
     UNAVAILABLE = "unavailable"
+
+
+# Shown in the log, the drain 503 and /broker/health.  A reboot loads the
+# matching kernel module; until then every nvidia-smi call fails.
+DRIVER_MISMATCH_REASON = (
+    "NVIDIA driver updated without reboot; reboot to restore GPU monitoring"
+)
+
+
+_GPU_FAULTS = frozenset({"gpu", "gpu_driver_mismatch"})
+
+
+def _gpu_fault_kind(cause: str) -> str:
+    """Which GPU fault a failed reading's text describes."""
+    return "gpu_driver_mismatch" if "version mismatch" in cause.lower() else "gpu"
 
 
 class WatchdogStatus(BaseModel):
@@ -122,7 +164,14 @@ class WatchdogStatus(BaseModel):
     last_check: float = Field(default_factory=time.time)
     consecutive_ollama_failures: int = 0
     consecutive_gpu_timeouts: int = 0
+    # Runs that exited with an error (incl. driver mismatch) since the last
+    # responsive probe.  Kept apart from timeouts: only a hang means lockup.
+    consecutive_gpu_failures: int = 0
+    gpu_error: str | None = None  # first line nvidia-smi printed on failure
     scheduler_paused: bool = False
+    unhealthy_reason: str | None = None
+    # True while an operator has resumed scheduling during the current fault.
+    operator_override: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +195,8 @@ class ProcessMonitor:
     failure_threshold : int
         Number of consecutive failures before declaring unhealthy.
     on_unhealthy : callable, optional
-        Async callback invoked when the monitor transitions to unhealthy.
+        Async callback invoked with a one-line reason when the monitor
+        transitions to unhealthy.
     on_healthy : callable, optional
         Async callback invoked when the monitor transitions back to healthy.
     """
@@ -158,8 +208,8 @@ class ProcessMonitor:
         ollama_timeout: float = 5.0,
         gpu_timeout: int = 5,
         failure_threshold: int = 3,
-        on_unhealthy: Any | None = None,
-        on_healthy: Any | None = None,
+        on_unhealthy: Callable[[str], Awaitable[None]] | None = None,
+        on_healthy: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._ollama_url = ollama_url
         self._check_interval = check_interval
@@ -173,6 +223,13 @@ class ProcessMonitor:
         self._running = False
         self._task: asyncio.Task | None = None
         self._is_healthy = True
+        # Faults behind the last health verdict, and the set an operator resumed
+        # through (see acknowledge_operator_resume).
+        self._last_faults: frozenset[str] = frozenset()
+        self._override_faults: frozenset[str] | None = None
+        # Set when a good reading ended the GPU part of a resume, so the next
+        # check that still finds the card gone drains again.
+        self._gpu_cover_ended = False
 
     @property
     def is_healthy(self) -> bool:
@@ -212,31 +269,7 @@ class ProcessMonitor:
                 await self._check_ollama()
                 await self._check_gpu()
                 self._status.last_check = time.time()
-
-                # Determine overall health
-                was_healthy = self._is_healthy
-                ollama_ok = (
-                    self._status.consecutive_ollama_failures < self._failure_threshold
-                )
-                gpu_ok = (
-                    self._status.consecutive_gpu_timeouts < self._failure_threshold
-                )
-                self._is_healthy = ollama_ok and gpu_ok
-                self._status.scheduler_paused = not self._is_healthy
-
-                # Fire callbacks on transitions
-                if was_healthy and not self._is_healthy:
-                    logger.warning(
-                        "Watchdog: system UNHEALTHY (ollama_failures=%d, gpu_timeouts=%d)",
-                        self._status.consecutive_ollama_failures,
-                        self._status.consecutive_gpu_timeouts,
-                    )
-                    if self._on_unhealthy:
-                        await self._on_unhealthy()
-                elif not was_healthy and self._is_healthy:
-                    logger.info("Watchdog: system recovered to HEALTHY")
-                    if self._on_healthy:
-                        await self._on_healthy()
+                await self._evaluate_health()
 
             except asyncio.CancelledError:
                 break
@@ -248,11 +281,159 @@ class ProcessMonitor:
             except asyncio.CancelledError:
                 break
 
+    @property
+    def gpu_override_active(self) -> bool:
+        """True while an operator's resume covers a GPU fault: work may run blind."""
+        return bool(self._override_faults and self._override_faults & _GPU_FAULTS)
+
+    def acknowledge_operator_resume(self, gpu_unreadable: str | None = None) -> None:
+        """Record that an operator resumed scheduling during a fault.
+
+        The override covers the faults behind the last health verdict, not the
+        counters mid-check, so a resume that lands while a check is running
+        cannot cover a fault that was never evaluated.  The watchdog drains
+        again when a fault outside that set appears (say, a GPU hang during an
+        Ollama outage, or a driver mismatch becoming a hang), or when a fault
+        comes back after a recovery.  A no-op while healthy.
+
+        *gpu_unreadable* is the cause when the card can't be read now.  The
+        scheduler pauses on that well before this monitor's third failed check,
+        and a resume must win then too, so it counts as a fault already seen.
+        """
+        faults = self._last_faults
+        if gpu_unreadable:
+            # Added even when the last verdict holds a GPU fault: the kind may
+            # have changed since, and the operator resumes through what shows now.
+            faults |= {_gpu_fault_kind(gpu_unreadable)}
+        if not faults:
+            return
+        self._override_faults = faults
+        self._gpu_cover_ended = False
+        self._status.operator_override = True
+        self._status.scheduler_paused = False
+        logger.warning(
+            "Watchdog: operator resumed scheduling during a fault (%s); "
+            "draining again only if a new fault appears or this one comes back",
+            self._status.unhealthy_reason or gpu_unreadable,
+        )
+
+    def note_gpu_readable(self) -> None:
+        """The card answered, so a resume no longer covers a GPU fault (ADR-014).
+
+        Called on every good reading, whoever took it. The next loss is a new
+        one, even when it comes before this monitor's next check.
+        """
+        if not self.gpu_override_active:
+            return
+        assert self._override_faults is not None  # noqa: S101 — see the property
+        self._override_faults = (self._override_faults - _GPU_FAULTS) or None
+        self._status.operator_override = self._override_faults is not None
+        self._gpu_cover_ended = True
+        logger.info("Watchdog: the GPU was read again, which ends the resume for it")
+
+    async def _evaluate_health(self) -> None:
+        """Derive overall health from the latest checks and fire transition callbacks."""
+        was_healthy = self._is_healthy
+        faults = self._active_faults()
+        reason = self._unhealthy_reason()
+        self._is_healthy = not faults
+        self._last_faults = faults
+        self._status.unhealthy_reason = reason
+        # A fault outside the overridden set is a new fault: drain again.
+        # Each fault leaves the override when it is gone, counting one that is
+        # still short of the threshold as present; it is new if it comes back.
+        refault = self._gpu_cover_ended and bool(faults & _GPU_FAULTS)
+        self._gpu_cover_ended = False
+        if self._override_faults is not None:
+            refault = refault or bool(faults - self._override_faults)
+            still_there = self._override_faults & (faults | self._budding_faults())
+            self._override_faults = None if refault else still_there or None
+        self._status.operator_override = self._override_faults is not None
+        self._status.scheduler_paused = bool(faults) and self._override_faults is None
+
+        if faults and (was_healthy or refault):
+            logger.warning(
+                "Watchdog: system UNHEALTHY — %s "
+                "(ollama_failures=%d, gpu_timeouts=%d, gpu_failures=%d)",
+                reason,
+                self._status.consecutive_ollama_failures,
+                self._status.consecutive_gpu_timeouts,
+                self._status.consecutive_gpu_failures,
+            )
+            # A fault the operator resumed through before it tripped stays theirs.
+            if self._on_unhealthy and reason and self._override_faults is None:
+                await self._on_unhealthy(reason)
+        elif not was_healthy and self._is_healthy:
+            logger.info("Watchdog: system recovered to HEALTHY")
+            if self._on_healthy:
+                await self._on_healthy()
+
+    def _budding_faults(self) -> frozenset[str]:
+        """Faults seen at least once and not yet cleared by a good check."""
+        from bastion.health import unreadable_cause
+
+        status = self._status
+        faults: set[str] = set()
+        if status.consecutive_ollama_failures:
+            faults.add("ollama")
+        cause = unreadable_cause()
+        if cause is not None:
+            faults.add(_gpu_fault_kind(cause))
+        if status.consecutive_gpu_timeouts + status.consecutive_gpu_failures:
+            mismatch = status.gpu_state == GPUState.DRIVER_MISMATCH
+            faults.add("gpu_driver_mismatch" if mismatch else "gpu")
+        return frozenset(faults)
+
+    def _active_faults(self) -> frozenset[str]:
+        """Faults past their threshold: ``"ollama"``, ``"gpu_driver_mismatch"``, ``"gpu"``.
+
+        Hangs and failed runs share ``"gpu"``, so a card that flips between
+        them is one fault, not a new one at every flip.
+        """
+        status = self._status
+        faults: set[str] = set()
+        if status.consecutive_ollama_failures >= self._failure_threshold:
+            faults.add("ollama")
+        gpu_problems = status.consecutive_gpu_timeouts + status.consecutive_gpu_failures
+        if gpu_problems >= self._failure_threshold:
+            mismatch = status.gpu_state == GPUState.DRIVER_MISMATCH
+            faults.add("gpu_driver_mismatch" if mismatch else "gpu")
+        return frozenset(faults)
+
+    def _unhealthy_reason(self) -> str | None:
+        """One-line cause for every fault past its threshold, else ``None``.
+
+        Hangs and failed runs add up toward the GPU threshold, so a card that
+        alternates between the two still trips it.  The GPU part names the
+        latest kind, because only a hang points at a lockup.  It is recomputed
+        every check; the server reports this live value while unhealthy.
+        """
+        status = self._status
+        parts: list[str] = []
+        if status.consecutive_ollama_failures >= self._failure_threshold:
+            parts.append(
+                f"Ollama unreachable ({status.consecutive_ollama_failures} failed checks)"
+            )
+        gpu_problems = status.consecutive_gpu_timeouts + status.consecutive_gpu_failures
+        if gpu_problems >= self._failure_threshold:
+            if status.gpu_state == GPUState.DRIVER_MISMATCH:
+                parts.append(DRIVER_MISMATCH_REASON)
+            elif status.gpu_state == GPUState.FAILED:
+                parts.append(f"nvidia-smi failing: {status.gpu_error}")
+            elif status.gpu_state == GPUState.TIMEOUT:
+                parts.append(
+                    "GPU query timed out — possible GPU lockup "
+                    f"({gpu_problems} bad checks in a row)"
+                )
+            else:
+                parts.append(f"GPU checks failing ({gpu_problems} bad checks in a row)")
+        return "; ".join(parts) or None
+
     async def _check_ollama(self) -> None:
         """Ping Ollama's root endpoint to verify it's responsive."""
         start = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=self._ollama_timeout) as client:
+            async with httpx.AsyncClient(trust_env=False, timeout=self._ollama_timeout) as client:
                 resp = await client.get(f"{self._ollama_url}/")
                 elapsed_ms = (time.monotonic() - start) * 1000
                 self._status.ollama_latency_ms = round(elapsed_ms, 1)
@@ -278,32 +459,57 @@ class ProcessMonitor:
 
         A lockup (query hangs > gpu_timeout seconds) is a strong signal
         the GPU driver is wedged, which often precedes or accompanies a
-        GPU crash.
+        GPU crash.  A query that exits with an error is counted apart from
+        a hang and logged with nvidia-smi's own message, once per episode.
         """
         from bastion.gpu import get_backend
-        from bastion.gpu.nvidia import NvidiaBackend
+        from bastion.gpu.nvidia import NvidiaBackend, ProbeOutcome
+        from bastion.health import note_gpu_reading
 
         backend = get_backend()
         start = time.monotonic()
 
         if isinstance(backend, NvidiaBackend):
-            result = await backend.check_gpu_responsive(self._gpu_timeout)
+            probe, reading = await backend.read(self._gpu_timeout)
+            # The same answer counts for the gate: when the snapshot loop hangs,
+            # this check may be the one that takes the second reading.
+            note_gpu_reading(reading)
             elapsed_ms = (time.monotonic() - start) * 1000
             self._status.gpu_query_latency_ms = round(elapsed_ms, 1)
+            previous = self._status.gpu_state
 
-            if result is True:
+            if probe.outcome is ProbeOutcome.RESPONSIVE:
                 self._status.gpu_state = GPUState.RESPONSIVE
                 self._status.consecutive_gpu_timeouts = 0
-            elif result is False:
+                self._status.consecutive_gpu_failures = 0
+                self._status.gpu_error = None
+            elif probe.outcome is ProbeOutcome.TIMEOUT:
                 self._status.gpu_state = GPUState.TIMEOUT
                 self._status.consecutive_gpu_timeouts += 1
                 logger.warning(
                     "GPU query timed out after %ds \u2014 possible GPU lockup",
                     self._gpu_timeout,
                 )
+            elif probe.outcome is ProbeOutcome.DRIVER_MISMATCH:
+                self._status.gpu_state = GPUState.DRIVER_MISMATCH
+                self._status.consecutive_gpu_failures += 1
+                self._status.gpu_error = probe.detail
+                if previous != GPUState.DRIVER_MISMATCH:
+                    logger.error("%s (nvidia-smi: %s)", DRIVER_MISMATCH_REASON, probe.detail)
+            elif probe.outcome is ProbeOutcome.FAILED:
+                self._status.gpu_state = GPUState.FAILED
+                self._status.consecutive_gpu_failures += 1
+                self._status.gpu_error = probe.detail
+                if previous != GPUState.FAILED:
+                    logger.warning("GPU query failed: %s", probe.detail)
             else:
-                self._status.gpu_state = GPUState.UNAVAILABLE
-                self._status.gpu_query_latency_ms = None
+                # This backend is only chosen when nvidia-smi was there at startup,
+                # so its absence now is a failure, not "no GPU monitoring".
+                self._status.gpu_state = GPUState.FAILED
+                self._status.consecutive_gpu_failures += 1
+                self._status.gpu_error = "nvidia-smi is no longer installed"
+                if previous != GPUState.FAILED:
+                    logger.warning("GPU query failed: %s", self._status.gpu_error)
         else:
             # Stub or other backend — no GPU monitoring
             self._status.gpu_state = GPUState.UNAVAILABLE

@@ -9,9 +9,8 @@ Security fixes are released for the following versions:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.5.x   | :white_check_mark: |
-| 0.4.x   | :white_check_mark: |
-| < 0.4   | :x:                |
+| 0.7.x   | :white_check_mark: |
+| < 0.7   | :x:                |
 
 Older versions receive no updates. Please upgrade before reporting issues
 against unsupported releases.
@@ -57,11 +56,10 @@ Please do **not** file a public GitHub issue for security reports.
 - Rate-limit bypass or `trusted_proxies` bypass
 - Information disclosure via audit logs, task store, or error messages
   (e.g., API tokens leaking into logs)
-- A2A task-store or lease manipulation across tenants
-- **GPU/driver crash caused by a crafted HTTP request.** BASTION's core
-  claim is preventing concurrent-access crashes; a request that bypasses
-  the protection and hangs the driver is a real security issue for any
-  shared deployment.
+- Reading or changing A2A tasks or leases without a valid token
+- **GPU/driver crash caused by a crafted HTTP request.** BASTION's purpose
+  is to limit how the card is used; a request that gets past those limits
+  and hangs the driver is a real security issue for any shared deployment.
 - VRAM-exhaustion DoS that bypasses configured budget enforcement
 
 ### Out of scope
@@ -73,7 +71,12 @@ These are bugs — not vulnerabilities. Please file a regular issue.
 - Denial of service via legitimate load without bypassing any configured
   limit
 - Missing security headers on error responses
-- Version disclosure in `/broker/status` (intentional, auth-gated)
+- Version disclosure in the `/broker/*` routes, such as `/broker/status` and
+  `/broker/version`, and in the A2A agent card (intentional)
+- Limits that the documentation names, such as the
+  [routes that skip the queue](README.md#limits)
+- One holder of a valid A2A token seeing another's tasks. BASTION does not
+  tell users apart: every token opens all tasks
 
 ## Response
 
@@ -98,10 +101,9 @@ legitimate research is welcome.
 
 ## Credit
 
-Unless you ask to remain anonymous, we will credit you in the advisory, in
-`CHANGELOG.md`, and in any commit messages fixing the reported issue. If you
-want to be credited under a handle other than your real name, just say so in
-your report.
+Unless you ask to remain anonymous, we will credit you in the advisory and in
+`CHANGELOG.md`. If you want to be credited under a handle other than your real
+name, just say so in your report.
 
 ## Known Limitations
 
@@ -113,13 +115,15 @@ Be honest about what this policy can and cannot promise:
   contractual.
 - **No third-party audit.** The code is self-reviewed. No external firm has
   audited BASTION, and no formal penetration test has been performed.
-- **No signed releases yet.** PyPI Trusted Publishing + PEP 740 attestations
-  are planned; verify provenance from the GitHub release and PyPI file page.
-- **Young project.** Auth, config, and endpoint surfaces may still change;
-  breaking changes arrive with a major-version bump.
+- **PyPI attestations are the only signature.** Since 0.6.0, PyPI keeps an
+  attestation (PEP 740) for each file of a release. It says which repository
+  and which workflow built the file, and PyPI shows it with the file's
+  details.
+- **Young project.** Before 1.0, a minor version may change settings, routes
+  and defaults. The [changelog](CHANGELOG.md) says which.
 
 ## Policy currency
 
-This policy was last reviewed on **2026-08-06** for BASTION `0.6.0`. It is
+This policy was last reviewed on **2026-12-24** for BASTION `0.7.0`. It is
 maintained in the repository and updated as the project evolves; the version
 in `main` is authoritative.

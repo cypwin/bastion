@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import signal
 import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -39,6 +40,7 @@ from bastion.dashboard.client import BastionClient
 from bastion.models import AuthConfig, BrokerConfig
 from bastion.paths import token_path
 from bastion.server import create_admin_app, create_app, set_restart_handler
+from tests.live_run_a import LiveBroker, free_port
 
 LOOPBACK = "127.0.0.1"
 REMOTE = "203.0.113.7"  # TEST-NET-3, guaranteed non-loopback
@@ -145,14 +147,14 @@ class TestSelfRestartPlumbing:
         assert main_mod._restart_requested is True
         kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
 
-    def test_reexec_argv_reconstructs_module_invocation(
+    def test_reexec_argv_is_the_command_it_was_started_with(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
-            sys, "argv", ["/x/bastion/__main__.py", "--config", "b.yaml"]
+            sys, "orig_argv", ["python", "-I", "/x/bin/bastion", "--config", "b.yaml"]
         )
         assert main_mod._reexec_argv() == [
-            sys.executable, "-m", "bastion", "--config", "b.yaml",
+            sys.executable, "-I", "/x/bin/bastion", "--config", "b.yaml",
         ]
 
     def test_maybe_reexec_noop_without_flag(self) -> None:
@@ -167,7 +169,32 @@ class TestSelfRestartPlumbing:
         execv.assert_called_once()
         path, argv = execv.call_args.args
         assert path == sys.executable
-        assert argv[:3] == [sys.executable, "-m", "bastion"]
+        assert argv == [sys.executable, *sys.orig_argv[1:]]
+
+
+def test_a_restart_runs_no_file_from_the_folder_it_was_started_in(tmp_path: Path) -> None:
+    """The ``bastion`` command does not look there for modules; ``python -m`` does.
+
+    A project folder can well hold a ``queue.py``. In a folder others can write to,
+    a restart would run their code as the user of the broker.
+    """
+    command = tmp_path / "bastion-command"
+    command.write_text("from bastion.__main__ import main\nmain()\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    for name in ("yaml.py", "queue.py"):
+        (project / name).write_text(f"print('FOREIGN {name} RUNS')\nraise SystemExit(42)\n")
+    with LiveBroker(
+        tmp_path, free_port(), command=[sys.executable, str(command)], cwd=project,
+    ) as broker:
+        assert broker.post("/broker/control/restart", {})[0] == 202
+        broker.wait_until(
+            lambda: broker.process.poll() is not None
+            or broker.log.count("Application startup complete") == 2,
+        )
+        assert "FOREIGN" not in broker.log
+        assert broker.process.poll() is None
+        broker.wait_until(broker._is_up)
 
 
 # ---------------------------------------------------------------------------

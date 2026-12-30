@@ -1,6 +1,6 @@
 """Tests for the slow-path ``GPUBackend`` signals (T4-gpu-slowpoll).
 
-Covers spec ``docs/design/specs/2026-06-19-observability-expansion.md`` Section
+Covers the observability design, section
 5.1 (slow path) + 4.3 (``GPUExtendedStatus``).  Three new async protocol methods
 populate the slow-path GPU model:
 
@@ -225,6 +225,46 @@ class TestXidErrors:
         with patch("asyncio.create_subprocess_exec", return_value=_timeout_proc()):
             events = await NvidiaBackend().query_xid_errors()
         assert events == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spawn", "words"),
+        [
+            ({"side_effect": PermissionError("denied")}, "denied"),
+            ({"side_effect": FileNotFoundError("dmesg")}, "not installed"),
+            ({"side_effect": OSError("no memory")}, "no memory"),
+            ({"return_value": _timeout_proc()}, "hung"),
+            ({"return_value": _mock_proc(
+                b"", returncode=1,
+                stderr=b"dmesg: read kernel buffer failed: Operation not permitted\n",
+            )}, "Operation not permitted"),
+            ({"return_value": _mock_proc(b"", returncode=1)}, "exit code 1"),
+        ],
+        ids=["permission", "missing", "oserror", "timeout", "restricted", "rc1"],
+    )
+    async def test_a_scan_that_could_not_read_says_why(self, spawn, words):
+        """The empty list looks the same as "no GPU errors", so the backend says which."""
+        backend = NvidiaBackend()
+        with patch("asyncio.create_subprocess_exec", **spawn):
+            assert await backend.query_xid_errors() == []
+        assert words in (backend.xid_scan_error or "")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "proc",
+        [
+            _mock_proc(b""),  # nothing logged in the window: a clean answer
+            _mock_proc(b"some unrelated kernel line\n"),
+            _mock_proc(b"some unrelated kernel line\n", returncode=1),  # old util-linux
+        ],
+        ids=["empty", "other lines", "rc1 with data"],
+    )
+    async def test_a_scan_that_read_the_log_clears_the_cause(self, proc):
+        backend = NvidiaBackend()
+        backend.xid_scan_error = "an earlier failure"
+        with patch("asyncio.create_subprocess_exec", return_value=proc):
+            assert await backend.query_xid_errors() == []
+        assert backend.xid_scan_error is None
 
     @pytest.mark.asyncio
     async def test_rising_edge_dedup_no_reemit(self):

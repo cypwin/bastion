@@ -12,17 +12,19 @@ Contract:
 * Host allowlist (loopback names + bind host + public_url host +
   ``server.trusted_hosts``) — enforced on loopback binds (the auth-exempt
   surface) and on any bind once ``trusted_hosts`` is configured. 400 on
-  mismatch. Starlette's ``testserver`` pseudo-host stays allowed (bare,
-  undotted label — cannot be a public FQDN).
+  mismatch. ``conftest`` lets in ``testserver``, the TestClient's own Host.
 * Origin validation on ``/broker`` + ``/a2a``: a present Origin whose host
   is not allowlisted is a foreign browser page → 403, before routing.
-* Wide-open public binds (no trusted_hosts) skip the Host check — auth is
-  already enforced there (ADR-006 §3) and clients may use arbitrary names.
+* Wide-open public binds (no trusted_hosts) skip the Host check, as clients may
+  use arbitrary names. There a rebound name needs the key, although it calls from
+  loopback: see ``test_web_pages``, which also has the rules for ``/api``.
 """
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from bastion.models import BrokerConfig
 from bastion.rebindguard import ORIGIN_GUARDED_PREFIXES, _hostname
@@ -124,7 +126,8 @@ class TestOriginValidation:
         client = _client()
         assert client.get("/broker/livez").status_code == 200
 
-    def test_proxy_paths_not_origin_guarded(self) -> None:
+    def test_proxy_paths_are_not_under_the_rule_for_the_controls(self) -> None:
+        """They have a rule of their own, which lets Ollama's front ends in."""
         assert not any(p.startswith("/api") for p in ORIGIN_GUARDED_PREFIXES)
         assert "/broker" in ORIGIN_GUARDED_PREFIXES
         assert "/a2a" in ORIGIN_GUARDED_PREFIXES
@@ -153,3 +156,66 @@ class TestHostnameParsing:
 
     def test_empty(self) -> None:
         assert _hostname("") is None
+
+
+# ---------------------------------------------------------------------------
+# A Host header is a name and a port, nothing else
+# ---------------------------------------------------------------------------
+
+_SHIFTING_HOSTS = [
+    "127.0.0.1:11434/api/delete#",
+    "127.0.0.1/api/delete",
+    "127.0.0.1#",
+    "127.0.0.1?x=1",
+    "localhost:11434@evil.example",
+    "evil.example@localhost",
+    "localhost\\evil",
+    "local host",
+    "[::1]evil.example",
+    "[::1]:11434/broker/drain",
+    "[::1",
+    "[localhost]",
+    "[127.0.0.1]",
+    "[::1%/broker/drain]",
+    "::1%[x",
+    "::1%x]",
+    "localhost:evil.example",
+    "localhost:abc",
+    "localhost:123456",
+]
+
+
+class TestMalformedHost:
+    """Older Starlette glues the Host header in front of the path to build ``request.url``.
+
+    So a Host that carries ``/`` or ``#`` moves ``request.url.path`` away from the
+    path the route was matched on, and a rule keyed on it could be sidestepped.
+    """
+
+    @pytest.mark.parametrize("bind", ["127.0.0.1", "0.0.0.0"])
+    @pytest.mark.parametrize("host", _SHIFTING_HOSTS)
+    def test_host_with_anything_but_a_name_and_port_is_400(self, host: str, bind: str) -> None:
+        client = _client(bind_host=bind)
+        resp = client.get("/broker/livez", headers={"Host": host})
+        assert resp.status_code == 400, f"Host {host!r} was accepted"
+
+    @pytest.mark.parametrize("bind", ["127.0.0.1", "0.0.0.0"])
+    @pytest.mark.parametrize(
+        "host", ["localhost", "LOCALHOST:11434", "127.0.0.1:11434", "[::1]:11434", "[::1]", "::1"],
+    )
+    def test_control_ordinary_hosts_pass(self, host: str, bind: str) -> None:
+        client = _client(bind_host=bind)
+        assert client.get("/broker/livez", headers={"Host": host}).status_code == 200
+
+    def test_the_path_a_rule_reads_is_the_path_that_was_matched(self) -> None:
+        """The reason for the refusal, shown on a Starlette that still has the fault."""
+        scope = {
+            "type": "http", "method": "GET", "scheme": "http", "path": "/broker/livez",
+            "raw_path": b"/broker/livez", "query_string": b"", "root_path": "",
+            "headers": [(b"host", b"127.0.0.1:11434/api/delete#")],
+            "server": ("127.0.0.1", 11434), "client": ("127.0.0.1", 1),
+        }
+        read = Request(scope).url.path
+        if read == scope["path"]:
+            pytest.skip("this Starlette leaves out a Host it can't parse")
+        assert read.startswith("/api/delete")

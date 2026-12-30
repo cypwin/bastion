@@ -125,7 +125,9 @@ class TestBrokerQueue:
         data = client.get("/broker/queue").json()
         assert "scheduler_state" in data
         assert "cooldown_remaining" in data
-        assert data["cooldown_remaining"] >= 0.0
+        # A swap was stamped just now, so the pause has only begun. The route used
+        # to subtract that monotonic stamp from the wall clock, and always said 0.
+        assert data["cooldown_remaining"] > 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +190,134 @@ class TestBrokerHealth:
         resp = client.get("/broker/readyz")
         assert resp.status_code == 503
         assert "circuit breaker" in resp.text
+
+    def test_readyz_returns_503_when_draining(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        """readyz == 503 naming the drain cause while the broker refuses new work."""
+        client = app_with_stub_scheduler
+        client.app.state.stubs.scheduler.is_draining = True
+        client.app.state.stubs.scheduler.drain_reason = "NVIDIA driver updated without reboot"
+        resp = client.get("/broker/readyz")
+        assert resp.status_code == 503
+        assert "draining" in resp.text
+        assert "NVIDIA driver updated without reboot" in resp.text
+
+
+class TestBrokerHealthDrainAndUnknown:
+    """/broker/health must not report all-clear while the broker refuses work
+    (2026-11-09: it said healthy for three hours of 503s)."""
+
+    def test_health_reports_drain_and_its_reason(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        client = app_with_stub_scheduler
+        reason = "NVIDIA driver updated without reboot; reboot to restore GPU monitoring"
+        client.app.state.stubs.scheduler.is_draining = True
+        client.app.state.stubs.scheduler.drain_reason = reason
+        body = client.get("/broker/health").json()
+        assert body["healthy"] is False
+        assert body["scheduler_state"] == "draining"
+        assert body["drain_reason"] == reason
+        assert reason in body["reason"]
+
+    def test_watchdog_cause_wins_over_a_stale_or_operator_reason(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        """While the watchdog is unhealthy its live cause is reported, even if the
+        drain began for another reason or an operator drained on top."""
+        from bastion.watchdog import DRIVER_MISMATCH_REASON
+
+        client = app_with_stub_scheduler
+        stubs = client.app.state.stubs
+        stubs.scheduler.is_draining = True
+        stubs.scheduler.drain_reason = "operator request (POST /broker/drain)"
+        stubs.scheduler.drain_holders = ("operator", "watchdog")
+        stubs.process_monitor.is_healthy = False
+        stubs.process_monitor.status.unhealthy_reason = DRIVER_MISMATCH_REASON
+
+        body = client.get("/broker/health").json()
+        assert body["drain_reason"] == DRIVER_MISMATCH_REASON
+        assert DRIVER_MISMATCH_REASON in client.get("/broker/readyz").text
+
+    def test_operator_only_drain_keeps_its_reason_during_an_overridden_fault(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        """An operator drain on top of a fault the operator already overrode is
+        the operator's; the watchdog does not hold it."""
+        client = app_with_stub_scheduler
+        stubs = client.app.state.stubs
+        stubs.scheduler.is_draining = True
+        stubs.scheduler.drain_reason = "operator request (POST /broker/drain)"
+        stubs.scheduler.drain_holders = ("operator",)
+        stubs.process_monitor.is_healthy = False
+        stubs.process_monitor.status.unhealthy_reason = "GPU lockup"
+
+        body = client.get("/broker/health").json()
+        assert body["drain_reason"] == "operator request (POST /broker/drain)"
+
+    def test_health_draining_keeps_a_gpu_limit_reason(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        from bastion.models import GPUStatus
+
+        client = app_with_stub_scheduler
+        client.app.state.stubs.scheduler.is_draining = True
+        client.app.state.stubs.scheduler.drain_reason = "operator request"
+        hot = GPUStatus(temperature_c=90, vram_total_mb=32768)
+        with patch.object(
+            server_mod, "check_gpu_safe_status",
+            new_callable=AsyncMock, return_value=(False, "GPU temperature 90°C exceeds limit", hot),
+        ):
+            body = client.get("/broker/health").json()
+        assert "operator request" in body["reason"]
+        assert "GPU temperature 90°C" in body["reason"]
+
+    def test_health_running_has_no_drain_reason(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        body = app_with_stub_scheduler.get("/broker/health").json()
+        assert body["scheduler_state"] == "running"
+        assert body["drain_reason"] is None
+
+    def test_health_says_unknown_without_gpu_data(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        from bastion.models import GPUStatus
+
+        with patch.object(
+            server_mod, "check_gpu_safe_status",
+            new_callable=AsyncMock, return_value=(True, "OK", GPUStatus()),
+        ):
+            body = app_with_stub_scheduler.get("/broker/health").json()
+        assert body["gpu_data"] is False
+        assert body["reason"] != "OK"
+        assert "unknown" in body["reason"].lower()
+
+    def test_health_ok_with_gpu_data(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        from bastion.models import GPUStatus
+
+        status = GPUStatus(temperature_c=41, vram_total_mb=32768, vram_used_mb=1000)
+        with patch.object(
+            server_mod, "check_gpu_safe_status",
+            new_callable=AsyncMock, return_value=(True, "OK", status),
+        ):
+            body = app_with_stub_scheduler.get("/broker/health").json()
+        assert body["healthy"] is True
+        assert body["gpu_data"] is True
+        assert body["reason"] == "OK"
+
+    def test_health_carries_watchdog_gpu_state(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        client = app_with_stub_scheduler
+        client.app.state.stubs.process_monitor.status.model_dump.return_value = {
+            "gpu_state": "driver_mismatch",
+        }
+        body = client.get("/broker/health").json()
+        assert body["watchdog_gpu_state"] == "driver_mismatch"
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +514,42 @@ class TestBrokerDrainResume:
         body = resp.json()
         assert body["status"] == "draining"
         client.app.state.stubs.scheduler.drain.assert_awaited()
+        # An operator drain says so, rather than leaving the reason blank,
+        # and is held as the operator's (the watchdog cannot lift it).
+        drain = client.app.state.stubs.scheduler.drain
+        assert "operator" in drain.await_args.args[0]
+        assert drain.await_args.kwargs["holder"] == "operator"
+
+    def test_resume_during_a_watchdog_fault_warns_and_overrides(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        client = app_with_stub_scheduler
+        stubs = client.app.state.stubs
+        stubs.process_monitor.is_healthy = False
+        stubs.process_monitor.status.unhealthy_reason = "GPU lockup"
+
+        body = client.post("/broker/resume").json()
+
+        assert body["status"] == "running"
+        assert "GPU lockup" in body["warning"]
+        stubs.process_monitor.acknowledge_operator_resume.assert_called_once()
+
+    def test_resume_while_healthy_has_no_warning(
+        self, app_with_stub_scheduler: TestClient
+    ) -> None:
+        client = app_with_stub_scheduler
+        body = client.post("/broker/resume").json()
+        assert body == {"status": "running"}
+        client.app.state.stubs.process_monitor.acknowledge_operator_resume.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_watchdog_callbacks_hold_and_lift_only_the_watchdog_drain(self) -> None:
+        sched = AsyncMock()
+        with patch.object(server_mod, "_scheduler", sched):
+            await server_mod._watchdog_drain("GPU lockup")
+            await server_mod._watchdog_resume()
+        sched.drain.assert_awaited_once_with("GPU lockup", holder="watchdog")
+        sched.resume.assert_awaited_once_with(holder="watchdog")
 
     def test_resume_returns_running_status(
         self, app_with_stub_scheduler: TestClient
@@ -733,7 +899,7 @@ class TestRootAndAgentCard:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# /broker/status — VRAM state-unknown coercion + indicator (S130)
+# /broker/status — VRAM state-unknown coercion + indicator
 # ─────────────────────────────────────────────────────────────────────────────
 
 

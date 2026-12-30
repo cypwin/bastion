@@ -15,6 +15,20 @@ app). See design spec 2026-06-19 Section 6.5.
 """
 from __future__ import annotations
 
+
+def refused_untouched(status_code: int, text: str) -> bool:
+    """Whether Ollama turned a request away before it looked at the card.
+
+    It does so when it does not know the model, or the model can't do what is asked.
+    Nothing is loaded for such a request, and its keep_alive changes nothing. Any other
+    400 may come from the model itself, as for a prompt that is too long, and by then
+    Ollama has loaded it and taken the keep_alive.
+    """
+    return status_code == 404 or (
+        status_code == 400 and ("does not support" in text or "think value" in text)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Auto-fan constants (moved from dashboard/app.py — single source of truth)
 # ---------------------------------------------------------------------------

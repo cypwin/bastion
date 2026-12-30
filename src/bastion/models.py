@@ -2,17 +2,43 @@
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, computed_field
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PrivateAttr,
+    computed_field,
+    field_validator,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration models
 # ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class NoEffect:
+    """Marks a setting that nothing reads.
+
+    It stays in the model so that older configs load. Whoever sets it is told that it
+    does nothing, in the log at start and by ``--validate``: silence would read as
+    "accepted", also for a limit someone counts on.
+    """
+    instead: str = ""  # the setting that does the job, if there is one
+
+
+def _plain(value: Any) -> Any:
+    """A word as a person types it: ``Strict`` means ``strict``."""
+    return value.strip().lower() if isinstance(value, str) else value
+
 
 class OllamaConfig(BaseModel):
     """Ollama backend connection settings."""
@@ -26,6 +52,11 @@ class OllamaConfig(BaseModel):
         return f"http://{self.host}:{self.port}"
 
 
+def _in_url(host: str) -> str:
+    """``host`` as a URL wants it: an IPv6 address goes in brackets."""
+    return f"[{host}]" if ":" in host else host
+
+
 class ServerConfig(BaseModel):
     """BASTION server settings."""
     host: str = "127.0.0.1"  # ADR-006 §2: loopback by default; non-loopback needs auth
@@ -35,6 +66,23 @@ class ServerConfig(BaseModel):
     # Extra hostnames accepted by the DNS-rebinding guard (loopback names,
     # the bind host, and the public_url host are always accepted).
     trusted_hosts: list[str] = Field(default_factory=list)
+    # Web pages that may use /api and /v1, on top of the ones Ollama lets in by
+    # default. Written like OLLAMA_ORIGINS: "https://chat.example", with * for any
+    # part, or "*" for every page.
+    allowed_origins: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _an_origin_has_a_scheme(cls, origins: list[str]) -> list[str]:
+        """Refuse an entry that no browser's ``Origin`` could ever match."""
+        for origin in origins:
+            if origin != "*" and "://" not in origin:
+                raise ValueError(
+                    f"allowed_origins: {origin!r} needs a scheme, such as "
+                    f"\"http://{origin or 'localhost:3000'}\""
+                )
+        # A browser sends no slash at the end; a copied address often has one.
+        return [o if o.endswith("://") else o.removesuffix("/") for o in origins]
 
     @property
     def two_port_mode(self) -> bool:
@@ -53,16 +101,24 @@ class ServerConfig(BaseModel):
         """
         if self.public_url:
             return self.public_url.rstrip("/")
-        host = "localhost" if self.host in ("0.0.0.0", "::") else self.host
-        return f"http://{host}:{self.port}"
+        host = "localhost" if self.host in ("", "0.0.0.0", "::") else self.host
+        return f"http://{_in_url(host)}:{self.port}"
+
+    def local_url(self, port: int) -> str:
+        """Where a program on this machine reaches ``port`` of this broker."""
+        host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(self.host, self.host)
+        return f"http://{_in_url(host)}:{port}"
 
 
 class GPUConfig(BaseModel):
     """GPU safety thresholds.
 
     Set ``total_vram_gb`` to ``0`` (the default) to auto-detect from
-    ``nvidia-smi`` at startup.  See :func:`bastion.config.resolve_gpu_defaults`.
+    ``nvidia-smi`` at startup, or from the first reading that works.  See
+    :func:`bastion.config.resolve_gpu_defaults`.
     """
+    # The one card to watch, by nvidia-smi's number. Nothing covers any other card.
+    index: int = Field(default=0, ge=0)
     total_vram_gb: float = 0.0  # 0 = auto-detect from nvidia-smi
     headroom_gb: float = 6.0
     max_temperature_c: int = 83
@@ -88,20 +144,40 @@ class GPUConfig(BaseModel):
     vram_drift_warn_pct: float = 15.0
     vram_drift_warn_min_gb: float = 1.0
     nvidia_smi_timeout_seconds: int = 5  # nvidia-smi subprocess timeout
-    # F5 — physical-VRAM hardware gate (best-effort cross-check, NOT the crash boundary).
+    # F5 — physical-VRAM hardware gate (best-effort cross-check, not a measured limit).
     # nvidia-smi free-VRAM safety margin; raise to 3-4 for multi-monitor GPUs.
     hardware_margin_gb: float = 2.0
     non_ollama_reserve_gb: float = 0.0  # subtract compositor/framebuffer VRAM from the budget
+    # "open" = never hold work back because the card can't be read: neither a
+    # cold swap (F5) nor the pause on an unreadable GPU (ADR-014). The state is
+    # still reported as unknown.
     hardware_gate_fail_mode: Literal["open", "closed_on_swap"] = "closed_on_swap"
     hardware_gate_miss_degrade_after: int = 3  # consecutive cold-swap misses before degrade-to-open
-    # F6 — optional steady-state power headroom trip (0 = disabled; the brake is
-    # the transient backstop).
-    power_headroom_pct: float = 0.0
+    power_headroom_pct: Annotated[float, NoEffect(instead="gpu.max_power_watts")] = 0.0
+
+    # The figures above that stand in for a card nobody could read at start-up.
+    # The first good reading replaces them (bastion.server._card_size_learner).
+    _assumed: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @property
+    def size_is_assumed(self) -> bool:
+        """True while ``total_vram_gb`` stands in for a card that did not tell its size."""
+        return "total_vram_gb" in self._assumed
 
     @property
     def max_vram_gb(self) -> float:
-        """Usable VRAM budget (total minus headroom)."""
-        return self.total_vram_gb - self.headroom_gb
+        """The one VRAM budget for Ollama models, used by every gate.
+
+        Total minus the safety cushion minus the non-Ollama reserve. The cushion
+        is ``headroom_gb``, floored at ``hardware_margin_gb`` so the ledger never
+        keeps less than the physical gate's margin. The reservation ledger
+        (``VRAMManager.for_config``), admission, eviction, the pinned-set check,
+        the usage alert and ``/broker/status`` all read this one figure; they
+        used to disagree (the ledger ignored ``headroom_gb``, the rest ignored
+        the reserve).
+        """
+        cushion = max(self.headroom_gb, self.hardware_margin_gb)
+        return self.total_vram_gb - cushion - self.non_ollama_reserve_gb
 
 
 class ProxyConfig(BaseModel):
@@ -109,7 +185,8 @@ class ProxyConfig(BaseModel):
     inference_timeout_seconds: float = 300.0  # HTTP timeout for Ollama inference
     connect_timeout_seconds: float = 10.0  # HTTP connect timeout
     queue_timeout_seconds: float = 300.0  # Max wait in queue before 504
-    max_request_body_bytes: int = 10 * 1024 * 1024  # 10 MB default
+    # 100 MB: a chat sends all its pictures again with every turn, as base64.
+    max_request_body_bytes: int = 100 * 1024 * 1024
     scheduled_endpoints: set[str] = Field(
         default_factory=lambda: {"/api/generate", "/api/chat", "/api/embed"}
     )
@@ -117,8 +194,17 @@ class ProxyConfig(BaseModel):
         default_factory=lambda: {
             "/api/pull", "/api/show", "/api/tags", "/api/ps",
             "/api/delete", "/api/copy", "/api/create", "/api/blobs",
+            "/v1/models",
         }
     )
+    # The OpenAI routes /v1/chat/completions, /v1/completions and /v1/embeddings
+    # are rewritten as their native twins and scheduled like /api (ADR-013).
+    # False restores the old passthrough for every /v1 route: no queue, VRAM
+    # booking, swap brake, use_mmap or num_ctx; --validate warns.
+    openai_translation: bool = True
+    # Any other /v1 inference path (/v1/messages, /v1/responses ...): forward it
+    # unscheduled and count it on /broker/status, or refuse it with a 503.
+    openai_unscheduled: Literal["passthrough", "refuse"] = "passthrough"
     # Local model-import uploads are exempt from ``max_request_body_bytes``.
     # /api/blobs/* PUTs carry the multi-GB GGUF blob (streamed straight through,
     # never buffered); /api/create references it. Without the exemption an import
@@ -129,15 +215,14 @@ class ProxyConfig(BaseModel):
 
 
 class SwapBrakeConfig(BaseModel):
-    """Swap-velocity circuit breaker — the sensor-independent crash backstop (F1/F2).
+    """Swap-velocity circuit breaker — the swap limit that needs no sensor (F1/F2).
 
     Counts BASTION's OWN residency transitions on a monotonic clock, so it keeps
-    working when every nvidia-smi / ``/api/ps`` sensor is dark — which is when the
-    host is most likely to die. Defaults are conservative portable floors for an
-    unknown card; calibrate down via ``--stress-test``. With ``count_evictions``
-    each swap spends ~2 tokens (evict + load), so ``refill_per_minute=5.0`` ⇒
-    ~2.5 sustained swaps/min — below the >8/min crash zone. See
-    docs/design/specs/2026-06-26-swap-velocity-circuit-breaker-design.md.
+    working when nvidia-smi and ``/api/ps`` both give no answer. Defaults
+    are conservative portable floors for an unknown card; calibrate down via
+    ``--stress-test``. With ``count_evictions`` each swap spends ~2 tokens (evict +
+    load), so ``refill_per_minute=5.0`` ⇒ ~2.5 sustained swaps/min, a cautious guess
+    and not a measured limit.
 
     Defined ABOVE SchedulerConfig deliberately: ``default_factory=SwapBrakeConfig``
     is a live name lookup at SchedulerConfig class-body execution time, so the
@@ -146,14 +231,14 @@ class SwapBrakeConfig(BaseModel):
     """
     enabled: bool = True               # hard to disable; backstop for fail-open gates
     min_spacing_seconds: float = 8.0   # cold-LOAD floor; 7.5/min instantaneous ceiling
-    bucket_capacity: float = 3.0       # burst tolerance (calibrated: safe_burst_depth)
-    refill_per_minute: float = 5.0     # sustained velocity (calibrated: safe_swap_rate_per_min)
+    bucket_capacity: float = 3.0       # burst tolerance
+    refill_per_minute: float = 5.0     # sustained velocity; a calibrated profile may lower it
     count_evictions: bool = True       # BASTION-initiated unloads debit a token (2 events/swap)
     cooloff_seconds: float = 30.0      # base OPEN hold
     cooloff_backoff_max_seconds: float = 60.0  # exponential 30→60 cap (forgiving)
     min_state_hold_seconds: float = 5.0        # anti tick-flap (loop runs at 0.1s)
     release_rate_per_minute: float = 3.0       # hysteresis (< refill): anti-flap band
-    shed_when_infeasible: bool = True          # 503 doomed swaps; do not stall them
+    shed_when_infeasible: Annotated[bool, NoEffect()] = True  # doomed swaps always get a 503
     infeasible_evict_reload_threshold: int = 3
     infeasible_window_seconds: float = 120.0
     degraded_refill_factor: float = 0.5        # tighten refill when hardware gate blind (F5)
@@ -173,48 +258,102 @@ class PinDetectionConfig(BaseModel):
     expires_horizon_seconds: float = 3600.0  # expires_at beyond now+this ⇒ externally pinned
 
 
+class StrainGovernorConfig(BaseModel):
+    """Always-on brake for sustained GPU load (ADR-012).
+
+    Generalizes the ADR-011 fixed-gap pacer into a strain-aware governor that
+    watches how long (and, optionally, how hard) the card has been driven and
+    steps a pace -> cooldown -> shed ladder. In 2026-09 one machine rebooted hard
+    while a resident model was driven flat-out for minutes, which every
+    swap-oriented brake lets through. The cause is not known.
+
+    Two-tier default reconciles "always considered" with "don't punish healthy
+    hardware": PACE is a cheap periodic breath that ships **on** (a short rest
+    every ``pace_period_seconds``); COOLDOWN + SHED are hard back-pressure that
+    would throttle even legitimate batch work, so they default **off**
+    (``cooldown_after_busy_seconds = 0``) and a marginal-power host opts in.
+
+    Defined ABOVE SchedulerConfig deliberately (same reason as SwapBrakeConfig):
+    ``default_factory`` is a live name lookup at class-body execution time.
+    """
+    enabled: bool = True                     # always watch; gentle protection on by default
+    idle_reset_seconds: float = 2.0          # idle gap that ends a sustained-busy run
+    # PACE rung (default-on periodic breath)
+    pace_after_busy_seconds: float = 30.0    # continuous busy before pacing starts
+    pace_period_seconds: float = 20.0        # take one breath per this much continuous work
+    # Length of each breath (held dispatch). MUST stay < idle_reset_seconds, or the
+    # breath itself ends the sustained-busy run and pacing degrades to sparse (the
+    # governor warns at startup if this invariant is violated).
+    pace_rest_seconds: float = 0.5
+    # Power sharpening (via GPUBackend seam; silently skipped when draw is None)
+    power_aware: bool = True
+    pace_power_fraction: float = 0.90        # draw >= this * cap counts as "high power"
+    pace_power_seconds: float = 15.0         # sustained high power this long -> pace early
+    # COOLDOWN rung (hard rest; opt-in — 0 disables)
+    cooldown_after_busy_seconds: float = 0.0
+    cooldown_seconds: float = 5.0            # forced idle rest at the hard ceiling
+    # SHED (admission 503 while cooling; only reachable when cooldown is enabled)
+    shed_on_cooldown: bool = True
+    shed_retry_after_seconds: float = 0.0    # 0 = use remaining cooldown as Retry-After
+
+
 class SchedulerConfig(BaseModel):
     """Scheduling algorithm parameters."""
     cooldown_seconds: float = 2.0
     model_affinity_bonus: float = 10.0
     aging_rate: float = 2.0  # Priority points gained per second of waiting
-    max_queue_size: int = 512
+    # With 0 the broker would start and then answer nothing, so both need at least 1.
+    max_queue_size: int = Field(default=512, ge=1)
     residency_cache_ttl_seconds: float = 1.0  # TTL for model residency cache
     ollama_max_loaded_models: int = 4  # Max models Ollama should keep loaded (3 council + embed)
     loop_interval_seconds: float = 0.1  # Scheduler wake-up interval
     error_backoff_seconds: float = 1.0  # Backoff after scheduler loop error
-    gpu_unsafe_backoff_seconds: float = 5.0  # Backoff when GPU health check fails
-    shutdown_timeout_seconds: float = 10.0  # Max time to wait for scheduler stop
-    # Swap rate limiter — prevents PCIe power transient crashes
-    # Crash forensics: ~55-60 swaps in ~7 min (8-9/min) with mmap=true crashed GPU.
-    # Thresholds must be BELOW crash rate to prevent reaching it.
-    # With use_mmap:false now enforced, per-swap stress is lower, but the crash
-    # mechanism (VRM thermal / PSU transient / CUDA fragmentation) is cumulative
-    # and not fully understood — stay well clear of 8-9/min.
+    gpu_unsafe_backoff_seconds: float = 5.0  # Wait before looking at a card over its limits again
+    shutdown_timeout_seconds: float = 10.0  # How long running answers may go on after a stop
+    # Swap rate levels. One machine rebooted hard while models were swapped fast, but
+    # no log supports a rate at which that begins, and the cause is not known
+    # (docs/crash-prevention.md). The thresholds are a cautious guess.
     swap_rate_window_seconds: float = 60.0  # Rolling window for swap counting
-    swap_rate_warn_threshold: int = 4  # Start throttling early (half of crash rate)
-    swap_rate_critical_threshold: int = 6  # Hard brake — 2-3 swaps below crash rate
+    swap_rate_warn_threshold: int = 4  # Swaps in the window that count as "warn"
+    swap_rate_critical_threshold: int = 6  # Swaps in the window that count as "critical"
     swap_rate_warn_cooldown_seconds: float = 5.0  # Cooldown at warn level
     swap_rate_critical_cooldown_seconds: float = 10.0  # Cooldown at critical level
-    max_concurrent_dispatches: int = 3  # Max concurrent inferences (different models)
-    # Stagger concurrent dispatches to reduce power transients
+    # Max concurrent inferences (different models)
+    max_concurrent_dispatches: int = Field(default=3, ge=1)
+    # How long a second model waits after the first has started, if that still runs
     concurrent_dispatch_delay_seconds: float = 0.1
+    # Duty-cycle pacer (ADR-011): minimum idle seconds enforced between the
+    # completion of one inference and the start of the next on a resident model.
+    # Swap-rate limiting covers cold-load storms; this covers SUSTAINED duty — a
+    # keep-resident sweep that pins the card at its power cap for minutes, what
+    # one machine was doing when it rebooted hard in 2026-09 (cause not known). 0 = off (default;
+    # opt-in for hosts with marginal power delivery). Costs throughput 1:1.
+    min_inference_gap_seconds: float = 0.0
     queue_ttl_seconds: float = 600.0  # Max age for queued requests (10 min); swept every 60s
     # Swap-velocity circuit breaker (F1/F2) + Ollama keep_alive pin detection (F4).
     swap_brake: SwapBrakeConfig = Field(default_factory=SwapBrakeConfig)
     pin_detection: PinDetectionConfig = Field(default_factory=PinDetectionConfig)
+    # Always-on sustained-load brake (ADR-012); subsumes min_inference_gap_seconds.
+    strain_governor: StrainGovernorConfig = Field(default_factory=StrainGovernorConfig)
+
+    @property
+    def gpu_unsafe_retry_after(self) -> int:
+        """``Retry-After`` for work refused on a card over its limits, in whole seconds."""
+        return max(1, math.ceil(self.gpu_unsafe_backoff_seconds))
 
 
 class AuditConfig(BaseModel):
     """Audit logging configuration.
 
-    Controls the level of detail captured in audit events.
+    The tiers say how much of an agent's ``infer`` task is kept when the answer is not
+    streamed. No other line holds a prompt or an answer, at any tier.
 
     Tiers:
-      1 — Always on: timestamps, request_id, identity hashes, model, operation,
-          token counts, latency, status.
-      2 — Default: Tier 1 + SHA-256 content hashes of prompt/response.
-      3 — Opt-in: Tier 2 + full prompt/response text (debugging only).
+      1 — no trace of what was asked or answered.
+      2 — Default: SHA-256 hashes of prompt and answer.
+      3 — Opt-in: Tier 2 + their full text (debugging only).
+
+    ``content_hashing: false`` leaves the hashes out at tiers 2 and 3.
     """
     tier: int = 2
     content_hashing: bool = True
@@ -233,6 +372,12 @@ class AuthConfig(BaseModel):
     api_keys: list[str] = Field(default_factory=list)
     require_auth_loopback: bool = False  # ADR-006: require auth even from 127.0.0.1/::1
     lockout: LockoutConfig = Field(default_factory=LockoutConfig)
+    # SHA-256 (hex) of the token that model management (pull, push, delete, copy,
+    # create, blob upload) and the safety controls (restart, drain, resume, swap
+    # brake) require from every caller, loopback included. None = open, as before.
+    # The BASTION_MANAGEMENT_TOKEN_SHA256 environment variable wins over this
+    # field. See bastion.management_gate.
+    management_token_sha256: str | None = None
 
 
 class RateLimitConfig(BaseModel):
@@ -240,6 +385,8 @@ class RateLimitConfig(BaseModel):
     enabled: bool = False
     requests_per_minute: int = 60
     burst: int = 10
+    # Whose X-Forwarded-For is believed. The auth lockout goes by it too, so it counts
+    # even while the rate limit is off.
     trusted_proxies: list[str] = Field(default_factory=list)
 
 
@@ -256,8 +403,9 @@ class PersistenceConfig(BaseModel):
     database_path: str = ""        # empty = auto (XDG data_dir / "bastion.db")
     persist_audit: bool = True
     persist_tasks: bool = True
-    persist_queue: bool = False     # opt-in, most users don't need this
-    queue_recovery_ttl: int = 300   # seconds, entries older than this discarded on startup
+    persist_queue: bool = False     # opt-in: name the requests lost in a stop
+    keep_days: int = Field(default=90, ge=0)  # older rows go at start-up; 0 keeps all
+    queue_recovery_ttl: Annotated[int, NoEffect()] = 300  # requests are no longer recovered
 
 
 class PriorityConfig(BaseModel):
@@ -277,39 +425,60 @@ class ModelInfo(BaseModel):
 
 
 class RequestOverrides(BaseModel):
-    """Safety overrides injected into ALL Ollama requests."""
-    use_mmap: bool = False  # GPU crash prevention — see CRASH_ROOT_CAUSE.md
+    """Overrides BASTION adds to Ollama requests that do not set them."""
+    use_mmap: bool = False  # Hypothesized crash mitigation, one machine: docs/crash-prevention.md
     default_num_ctx: int | None = 4096  # Global fallback context window
+
+    def with_use_mmap(self, options: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Return a copy of ``options`` with the ``use_mmap`` override applied.
+
+        ``use_mmap: false`` is added only when this switch is ``False`` (the
+        default) and the caller did not set ``use_mmap`` itself. ``null`` counts
+        as not set, as it does for Ollama. Every path that
+        sends a load or generate request to Ollama uses this one rule: the
+        proxy, the agent interface and both preload routes.
+
+        Raises ``TypeError`` when ``options`` is not a JSON object, so a
+        malformed request fails plainly instead of being coerced.
+        """
+        if options is not None and not isinstance(options, Mapping):
+            raise TypeError(
+                f"options must be a JSON object, got {type(options).__name__}"
+            )
+        result = dict(options or {})
+        if self.use_mmap is False and result.get("use_mmap") is None:
+            result["use_mmap"] = False
+        return result
 
 
 class ComplexityRoutingConfig(BaseModel):
-    """Complexity-based model routing configuration (M58).
+    """Complexity-based model routing configuration.
 
     When enabled, reads X-Task-Complexity header and routes the request
     to the configured route model.
 
     When ``override_explicit`` is False (default), an explicit ``model``
     in the request body wins and the route only fills in for requests
-    that omit the model. Set True to restore the original M58
-    force-route behavior (route model replaces the client's choice).
+    that omit the model. Set True to let the route
+    replace the client's choice.
     """
     enabled: bool = True
     routes: dict[str, str] = Field(default_factory=dict)  # "simple" -> model name
     override_explicit: bool = False  # honor explicit client model by default
-    complex_action: str = "reject"  # always "reject" -> HTTP 422
+    complex_action: Annotated[str, NoEffect()] = "reject"  # always refused with a 422
 
 
 class ThrashingDetectionConfig(BaseModel):
-    """Per-agent swap thrashing detection (M58).
+    """Per-agent swap thrashing detection.
 
     Tracks swap patterns per agent and warns or halts when swap ratio
-    exceeds thresholds. Conservative defaults based on consumer-GPU crash
-    forensics; server-GPU operators (A100/H100) should tune halt_swap_ratio
+    exceeds thresholds. The defaults are a cautious guess for one
+    consumer card; server-GPU operators (A100/H100) should tune halt_swap_ratio
     and swap_rate_critical_threshold down to reflect their swap-stress
     profiles.
     """
     enabled: bool = True
-    mode: str = "warn"  # "warn" or "strict"
+    mode: Annotated[Literal["warn", "strict"], BeforeValidator(_plain)] = "warn"
     window_size: int = 12
     warn_swap_ratio: float = 0.5  # ~4 swaps/min equivalent
     halt_swap_ratio: float = 0.75  # ~6 swaps/min (matches global critical)
@@ -340,7 +509,7 @@ class CorrelationConfig(BaseModel):
     contention_cpu_psi_threshold: float = 60.0  # cpu_psi_some_avg10 threshold
     contention_hysteresis_ticks: int = 2  # ticks above threshold before emitting
     # CPU thermal ceiling for the headroom formula (6.5). Fallback that differs
-    # by CPU (Ryzen 7000 Tjmax 95, EPYC 90, Cortex-A 105); startup INFO logs it.
+    # by CPU (Ryzen 7000 Tjmax 95, EPYC 90, ARM A-series 105); startup INFO logs it.
     cpu_safe_ceiling_c: float = 85.0
     # GPU thermal ceiling for the headroom formula. None => use
     # gpu.max_temperature_c (itself auto-detected from tlimit/shutdown); if that
@@ -387,13 +556,13 @@ class ObservabilityConfig(BaseModel):
     # List of process names or `pid:NNN` always shown in the attribution panel.
     process_watchlist: list[str] = Field(default_factory=list)
     churn_threshold: int = 5  # New-PID count per slow tick that fires a churn event
-    ecc_enabled: bool = False  # Opt-in slow-poll of GPU ECC counters (Tier 4)
-    cpu_sensor_name: str | None = None  # Pin a hwmon `name`; None => discover
+    ecc_enabled: Annotated[bool, NoEffect()] = False
+    cpu_sensor_name: Annotated[str | None, NoEffect()] = None
     rapl_domain_path: str | None = None  # Pin a RAPL energy path; None => probe
     storage_device_filter: list[str] | None = None  # Allow-list base devices; None => regex
-    disk_mount_labels: dict[str, str] | None = None  # mount->label; None => discover
-    psi_io_full_warn_pct: float = 5.0  # PSI io_full avg10 TUI warn threshold
-    psi_io_full_crit_pct: float = 25.0  # PSI io_full avg10 TUI critical threshold
+    disk_mount_labels: Annotated[dict[str, str] | None, NoEffect()] = None
+    psi_io_full_warn_pct: Annotated[float, NoEffect()] = 5.0  # the dashboard has its own 5
+    psi_io_full_crit_pct: Annotated[float, NoEffect()] = 25.0  # and its own 25
     correlation: CorrelationConfig = Field(default_factory=CorrelationConfig)
 
 
@@ -405,14 +574,15 @@ class TelemetryConfig(BaseModel):
     """OpenTelemetry instrumentation configuration.
 
     When enabled and opentelemetry packages are installed, BASTION emits
-    trace spans for task submission, queue wait, model swaps, and Ollama
-    inference calls following OTel GenAI semantic conventions.
+    trace spans for agent (A2A) tasks: one when a task comes in, one while it runs.
 
     When disabled (default) or when opentelemetry is not installed, all
     instrumentation calls become no-ops with zero overhead.
     """
     enabled: bool = False
-    exporter: str = "none"  # "none", "console", "otlp"
+    exporter: Annotated[
+        Literal["none", "console", "otlp"], BeforeValidator(_plain),
+    ] = "none"
     endpoint: str = ""  # OTLP endpoint (e.g. "http://localhost:4317")
     service_name: str = "bastion"
 
@@ -423,6 +593,9 @@ class A2AConfig(BaseModel):
     tokens: list[str] = Field(default_factory=list)
     reservation_max_requests: int = 100
     reservation_timeout_seconds: float = 600.0  # 10 minutes
+    # The longest an agent may ask for. While a reservation runs, a model that does
+    # not fit beside it can't load for anyone.
+    reservation_max_timeout_seconds: float = 3600.0
     task_ttl_seconds: float = 3600.0  # Completed tasks kept for 1 hour
     max_batch_size: int = 50
 
@@ -505,6 +678,17 @@ class PriorityTier(StrEnum):
 # Queue models
 # ---------------------------------------------------------------------------
 
+_CLOCK_AT_START = time.time() - time.monotonic()
+
+
+def steady_time() -> float:
+    """The time of day at start-up, counted on from there without looking again.
+
+    For the age of a request: somebody may set the clock while it waits.
+    """
+    return _CLOCK_AT_START + time.monotonic()
+
+
 class QueuedRequest(BaseModel):
     """A request waiting in the affinity queue."""
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
@@ -514,14 +698,14 @@ class QueuedRequest(BaseModel):
     priority: float = 50.0  # Current effective priority (increases with age)
     base_priority: float = 50.0
     tier: PriorityTier = PriorityTier.AGENT
-    submitted_at: float = Field(default_factory=time.time)
+    submitted_at: float = Field(default_factory=steady_time)
     client_info: str = ""
 
     model_config = {"arbitrary_types_allowed": True}
 
     @property
     def age_seconds(self) -> float:
-        return time.time() - self.submitted_at
+        return steady_time() - self.submitted_at
 
     def effective_priority(
         self,
@@ -534,12 +718,12 @@ class QueuedRequest(BaseModel):
         ``now`` lets callers snapshot the clock once and rank a batch of
         requests against the same reference — required to preserve the
         FIFO tie-break when several requests share an identical
-        ``submitted_at`` (otherwise two ``time.time()`` reads inside the
+        ``submitted_at`` (otherwise two ``steady_time()`` reads inside the
         comparison loop give the second-checked request a fractional
         edge and silently violate the "equal priority -> first-in-first-
         out" contract).
         """
-        age = (now if now is not None else time.time()) - self.submitted_at
+        age = (now if now is not None else steady_time()) - self.submitted_at
         return self.base_priority + (age * aging_rate) + affinity_bonus
 
 
@@ -550,20 +734,29 @@ class QueuedRequest(BaseModel):
 class LoadedModel(BaseModel):
     """A model currently loaded in Ollama's VRAM."""
     name: str
-    size_bytes: int = 0  # disk size from /api/ps (NOT runtime VRAM — see size_vram)
+    size_bytes: int = 0  # all the memory it takes, on the card and in RAM (``size`` in /api/ps)
     vram_gb: float = 0.0
     details: dict[str, Any] = Field(default_factory=dict)
     # F4 fields parsed from /api/ps — both are populated and acted on:
     # ``expires_at`` feeds the pinned set (VRAMTracker._is_pinned, read by the
-    # scheduler), and ``size_vram`` is preferred over ``size_bytes`` when
-    # deriving ``vram_gb``.
+    # scheduler), and ``vram_gb``, which admission counts on, is ``size_vram`` but never
+    # less than the model is known to take (VRAMTracker._least_gb). A model that runs
+    # fully from RAM has a ``size_vram`` of 0, and ``vram_gb`` is then its declared size,
+    # or its whole size when none is declared. To say what is on the card, read
+    # ``size_vram``.
     expires_at: str | None = None  # RFC3339 keep_alive expiry; far-future ⇒ keep_alive=-1 pin
-    size_vram: int = 0  # actual GPU-resident bytes Ollama measured; preferred over disk size_bytes
+    size_vram: int | None = None  # the part Ollama says is on the card; None: it gave no figure
+    num_ctx: int | None = None  # the context size it was loaded with; None: Ollama did not say
     # The size broker.yaml DECLARES for this model (``models[name].vram_gb``),
     # or None when it is undeclared. Carried next to the measured ``size_vram``
     # so declared-vs-actual drift is a figure on the dashboard rather than a
     # once-per-process log line nobody is watching when it fires.
     declared_vram_gb: float | None = None
+
+    @property
+    def on_card_gb(self) -> float:
+        """The memory it holds on the card; ``vram_gb`` when Ollama gave no figure."""
+        return self.vram_gb if self.size_vram is None else self.size_vram / 1024**3
 
 
 class ResidencyState(BaseModel):
@@ -621,10 +814,9 @@ class ResidencyState(BaseModel):
 # ---------------------------------------------------------------------------
 
 class SessionProfile(BaseModel):
-    """Named session profile pre-declaring a model sequence.
+    """A name for a group of requests and the priority they share.
 
-    Used by client pipelines to signal upcoming model usage
-    so the scheduler can pre-plan transitions.
+    The list of models is only recorded: the scheduler never sees it.
     """
     model_sequence: list[str] = Field(
         description="Ordered list of models used in this pipeline"
@@ -634,10 +826,10 @@ class SessionProfile(BaseModel):
 
 
 class IntentDeclaration(BaseModel):
-    """Client declaration of upcoming model usage.
+    """What a client sends to POST /broker/intent.
 
-    Sent via POST /broker/intent to inform the scheduler about
-    planned model transitions.
+    It gives one priority to the requests that name it in ``X-Broker-Intent``.
+    Nothing is loaded or reserved for it.
     """
     intent_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     profile: str | None = Field(
@@ -656,7 +848,8 @@ class IntentDeclaration(BaseModel):
         default="anonymous",
         description="Identifier for the requesting client"
     )
-    created_at: float = Field(default_factory=time.time)
+    # JSON has no way to write NaN or infinity, so one of them breaks the list of intents.
+    created_at: float = Field(default_factory=time.time, allow_inf_nan=False)
 
 
 class IntentResponse(BaseModel):
@@ -668,8 +861,20 @@ class IntentResponse(BaseModel):
     status: str = "registered"
 
 
+class GPUReading(StrEnum):
+    """What one attempt to read the GPU came back with (ADR-014)."""
+
+    OK = "ok"  # answered; the safety fields can be judged
+    UNKNOWN = "unknown"  # the query failed: nothing is known about the card now
+    UNMONITORED = "unmonitored"  # no GPU tooling, or a card that reports no safety field
+
+
 class GPUStatus(BaseModel):
     """Current GPU hardware state.
+
+    ``reading`` tells an empty status from a failed one. A failed query and a
+    host without a GPU both leave every field ``None``; only the first means the
+    card's state is unknown. ``reading_error`` then holds the cause.
 
     The eleven optional ``*_pct`` / ``*_clock_mhz`` / ``pcie_link_*`` fields and
     ``memory_junction_temp_c`` are fast-path signals populated by the
@@ -680,13 +885,16 @@ class GPUStatus(BaseModel):
     ``fan_speed_pct``) yield ``None`` as the *correct complete* value, never a
     misleading ``0``.  See observability spec Section 4.2.
     """
+    reading: GPUReading = GPUReading.UNMONITORED
+    reading_error: str | None = None
     temperature_c: int | None = None
     vram_used_mb: int | None = None
     vram_free_mb: int | None = None
     vram_total_mb: int | None = None
     power_draw_watts: float | None = None
     # --- Observability fast-path extensions (spec 4.2) ----------------------
-    gpu_index: int = 0  # which GPU this row describes (multi-GPU seam)
+    gpu_index: int = 0  # the card this reading is about (gpu.index)
+    cards_found: int | None = None  # NVIDIA cards here, watched or not; None: not known
     compute_utilization_pct: int | None = None  # utilization.gpu (NvidiaBackend)
     memory_bandwidth_utilization_pct: int | None = None  # utilization.memory
     sm_clock_mhz: int | None = None  # clocks.sm
@@ -698,6 +906,7 @@ class GPUStatus(BaseModel):
     pcie_link_gen_max: int | None = None
     pcie_link_width_current: int | None = None
     pcie_link_width_max: int | None = None
+    power_limit_watts: float | None = None  # power.limit: what the card may draw
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -736,19 +945,45 @@ class GPUStatus(BaseModel):
             or self.pcie_link_width_current < self.pcie_link_width_max  # type: ignore[operator]
         )
 
-    def is_safe(self, gpu_config: GPUConfig | None = None) -> bool:
-        """Check temperature and VRAM within safe limits.
+    def too_hot(self, limits: GPUConfig) -> str | None:
+        """The temperature and its limit when the card is hotter than allowed, or ``None``."""
+        if self.temperature_c is None or self.temperature_c <= limits.max_temperature_c:
+            return None
+        return (
+            f"GPU temperature {self.temperature_c}\u00b0C"
+            f" exceeds limit {limits.max_temperature_c}\u00b0C"
+        )
+
+    def over_limit(self, limits: GPUConfig) -> str | None:
+        """Too hot, or drawing more power than allowed: the figure and its limit, or ``None``.
+
+        The one rule for both. The scheduler, ``POST /broker/preload``, the routes that
+        skip the scheduler and the status pages all ask here, so none calls a card safe
+        on which another holds work back.
+        """
+        hot = self.too_hot(limits)
+        if hot is not None:
+            return hot
+        if self.power_draw_watts is not None and self.power_draw_watts > limits.max_power_watts:
+            return f"GPU power {self.power_draw_watts}W exceeds limit {limits.max_power_watts}W"
+        return None
+
+    def is_safe(self, gpu_config: GPUConfig | None = None) -> bool | None:
+        """Check temperature and power within safe limits; ``None`` when unknown.
+
+        A failed reading exceeds no limit, so it used to answer ``True``.
 
         Parameters
         ----------
         gpu_config : GPUConfig, optional
             If provided, uses configured thresholds. Otherwise falls back
-            to conservative defaults (82°C, 95% VRAM).
+            to a conservative default (82°C) and leaves power out.
         """
-        temp_limit = gpu_config.max_temperature_c if gpu_config else 82
-        if self.temperature_c and self.temperature_c > temp_limit:
-            return False
-        return not (self.vram_utilization_pct and self.vram_utilization_pct > 95)
+        if self.reading is GPUReading.UNKNOWN:
+            return None
+        if gpu_config is not None:
+            return self.over_limit(gpu_config) is None
+        return self.temperature_c is None or self.temperature_c <= 82
 
 
 class BrokerStatus(BaseModel):
@@ -762,6 +997,10 @@ class BrokerStatus(BaseModel):
     current_model: str | None = None
     total_requests_served: int = 0
     total_model_swaps: int = 0
+    failed_model_swaps: int = Field(
+        default=0,
+        description="How many of total_model_swaps ended in an error for the first request",
+    )
     state: str = "running"  # running, draining, stopped
     vram_state: str = Field(
         default="ok",
@@ -782,8 +1021,13 @@ class BrokerStatus(BaseModel):
     stall_duration_seconds: float | None = None
     inflight_models: dict[str, int] | None = None
     circuit_breaker: dict | None = None
-    gpu_is_safe: bool | None = None
+    gpu_is_safe: bool | None = None  # None while the GPU can't be read (ADR-014)
+    gpu_state: str | None = None  # ok, unknown, unmonitored
+    gpu_state_reason: str | None = None  # why it is unknown
     max_vram_gb: float | None = None
+    # OpenAI routes (ADR-013): which /v1 routes are scheduled, and how much /v1
+    # traffic went around the scheduler. ``warning`` is set while any did.
+    openai_routes: dict[str, Any] | None = None
     # --- Dashboard observability fields (Phase 2) ------------------
     a2a_summary: dict[str, int] | None = None
     a2a_tasks: list[dict] = Field(default_factory=list)
@@ -803,6 +1047,15 @@ class BrokerStatus(BaseModel):
     # F5 — force-release override visibility (the backstop is OFF while active).
     force_release_active: bool | None = None
     force_release_remaining_s: float | None = None
+    # Held shut by hand, or switched off in the configuration: both keep brake_state "closed".
+    force_engage_active: bool | None = None
+    brake_enabled: bool | None = None
+    # Whether a model load would be held now, which brake_state does not say, and the
+    # models it refuses for now.
+    brake_holding: bool | None = None
+    brake_hold_reason: str | None = None
+    brake_hold_remaining_s: float | None = None
+    brake_latched_models: list[str] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -840,7 +1093,9 @@ class GPUExtendedStatus(BaseModel):
     pcie_tx_kb_s: int | None = None
     pcie_rx_kb_s: int | None = None
     recent_xids: list[XidEvent] = Field(default_factory=list)  # bounded maxlen=20 at collection
-    xid_count_since_start: int = 0
+    # None = unknown: the kernel log can't be read and no error was seen before.
+    xid_count_since_start: int | None = 0
+    xid_scan_error: str | None = None  # why the kernel log could not be read
     last_polled_at: float = 0.0
 
 
@@ -888,7 +1143,10 @@ class ContentionSnapshot(BaseModel):
 class ProcessGPURow(BaseModel):
     """Per-process GPU utilization row (spec 4.5, pmon-derived)."""
     pid: int
-    name: str
+    name: str  # the kernel's short name; "" when the process can't be seen from here
+    # When it started, as the kernel counts it. A PID is handed out again after its
+    # process ends, so the dashboard compares this before it ends a program.
+    start_ticks: int | None = None
     vram_mb: int | None = None
     sm_pct: int | None = None
     mem_pct: int | None = None
@@ -929,11 +1187,14 @@ class ProcessSnapshot(BaseModel):
     """
     top_processes: list[ProcessRow] = Field(default_factory=list)
     gpu_processes: list[ProcessGPURow] = Field(default_factory=list)
-    own_pids: dict[int, str] = Field(default_factory=dict)  # pid -> role ('bastion'|'ollama')
+    # pid -> role ('bastion'|'ollama'|'runner'); no 'ollama' means that nobody can say
+    own_pids: dict[int, str] = Field(default_factory=dict)
     watchlist_hits: list[ProcessRow] = Field(default_factory=list)
     recent_churn_events: list[ProcessChurnEvent] = Field(default_factory=list)
     collected_at: float
     gpu_collected_at: float | None = None  # slow-tick GPU sub-data age
+    # Which machine, boot and container these PIDs belong to (hostproc.machine_fingerprint).
+    machine: str | None = None
 
 
 class InferenceThroughputState(BaseModel):
@@ -987,7 +1248,7 @@ class ContentionEvent(CorrelationEvent):
     """A discrete contention event joined to an inference stall (spec 6.3).
 
     Extends ``CorrelationEvent`` with attribution + the simultaneous-stall
-    confirmation that is the correlation moat.
+    confirmation.
     """
     attribution: str
     inference_was_stalled: bool = False
@@ -1069,7 +1330,7 @@ class BrokerThrashing(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# WT-C-A-06: Latency endpoint
+# Latency endpoint
 # ---------------------------------------------------------------------------
 
 
@@ -1129,7 +1390,7 @@ class BrokerLatency(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# WT-C-A-07: Catalog endpoint
+# Catalog endpoint
 # ---------------------------------------------------------------------------
 
 
@@ -1162,6 +1423,16 @@ class BrokerCatalog(BaseModel):
     """Response body for GET /broker/catalog."""
 
     models: list[CatalogEntry] = Field(default_factory=list)
+    loaded_models: list[str] = Field(
+        default_factory=list, description="Every model Ollama has loaded, registered or not",
+    )
+    installed_models: list[str] | None = Field(
+        default=None,
+        description=(
+            "Every model Ollama has installed, registered or not; "
+            "null when Ollama could not be asked"
+        ),
+    )
     total: int = Field(ge=0)
     loaded_count: int = Field(ge=0)
     evictable_count: int = Field(ge=0)
@@ -1244,6 +1515,7 @@ class ModelLease(BaseModel):
     fencing_token: int = 0  # Monotonic counter for zombie prevention
     state: LeaseState = LeaseState.ACTIVE
     created_at: float = Field(default_factory=time.time)
+    reservation_id: str | None = None  # the reservation that ends with this lease
 
     model_config = {"arbitrary_types_allowed": True}
 

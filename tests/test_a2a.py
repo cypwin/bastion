@@ -29,6 +29,7 @@ from bastion.models import (
     OllamaConfig,
     PriorityTier,
     QueuedRequest,
+    RequestOverrides,
     SchedulerConfig,
     ServerConfig,
 )
@@ -83,9 +84,11 @@ def a2a_config_open() -> BrokerConfig:
 def mock_vram_tracker():
     """Mock VRAMTracker for testing."""
     tracker = MagicMock(spec=VRAMTracker)
+    tracker.runs_elsewhere = AsyncMock(return_value=False)
     tracker.get_loaded_models = AsyncMock(return_value=[
         LoadedModel(name="qwen3:14b", size_bytes=9965000000, vram_gb=9.3),
     ])
+    tracker.has_to_load = AsyncMock(return_value=False)
     tracker.get_loaded_vram_gb = AsyncMock(return_value=9.3)
     return tracker
 
@@ -119,6 +122,50 @@ async def a2a_handler(a2a_config, mock_vram_tracker, mock_scheduler):
         scheduler=mock_scheduler,
     )
     return handler
+
+
+async def _wait_terminal(handler: A2AHandler, task_id: str) -> dict:
+    """Poll a task until it completes or fails (3 s cap)."""
+    for _ in range(30):
+        await asyncio.sleep(0.1)
+        task = await handler.get_task(task_id)
+        if task["status"]["state"] in ("completed", "failed"):
+            return task
+    return await handler.get_task(task_id)
+
+
+async def _capture_infer_payload(handler: A2AHandler, options: dict) -> dict:
+    """Run one infer task and return the JSON body it POSTed to Ollama."""
+    captured: list[dict] = []
+
+    async def capture_post(*args, **kwargs):
+        captured.append(kwargs.get("json"))
+        return httpx.Response(
+            200,
+            json={"response": "Answer", "done": True},
+            request=httpx.Request("POST", "http://mock"),
+        )
+
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, side_effect=capture_post):
+        result = await handler.create_task({
+            "skill_id": "infer",
+            "params": {"model": "qwen3:14b", "prompt": "Hi", "options": options},
+        })
+        task = await _wait_terminal(handler, result["id"])
+    assert task["status"]["state"] == "completed"
+    assert len(captured) == 1
+    return captured[0]
+
+
+def _capturing_enqueue(bodies: list[dict]):
+    """An enqueue_fn that grants at once and records each queued body."""
+    async def enqueue(request: QueuedRequest):
+        bodies.append(json.loads(request.body))
+        event = asyncio.Event()
+        event.set()
+        return event, lambda: None, lambda: None
+
+    return enqueue
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +323,21 @@ class TestInferSkill:
             assert captured_payload["options"]["use_mmap"] is False
 
     @pytest.mark.asyncio
+    async def test_infer_keeps_a_clients_explicit_use_mmap(self, a2a_handler):
+        """Like the proxy, infer leaves a client's own use_mmap value alone."""
+        captured = await _capture_infer_payload(
+            a2a_handler, {"use_mmap": True, "temperature": 0.1}
+        )
+        assert captured["options"] == {"use_mmap": True, "temperature": 0.1}
+
+    @pytest.mark.asyncio
+    async def test_infer_honours_the_config_switch(self, a2a_handler):
+        """request_overrides.use_mmap=True means infer adds no use_mmap."""
+        a2a_handler._config.request_overrides = RequestOverrides(use_mmap=True)
+        captured = await _capture_infer_payload(a2a_handler, {"temperature": 0.1})
+        assert captured["options"] == {"temperature": 0.1}
+
+    @pytest.mark.asyncio
     async def test_infer_missing_model_fails(self, a2a_handler):
         """Infer skill fails when model parameter is missing."""
         message = {
@@ -318,6 +380,31 @@ class TestInferSkill:
         task = await handler.get_task(task_id)
         assert task["status"]["state"] == "failed"
         assert "Queue full" in task["status"]["message"]
+
+    @pytest.mark.asyncio
+    async def test_infer_draining_names_the_reason(
+        self, a2a_config, mock_vram_tracker, mock_scheduler,
+    ):
+        """A task refused by a drain carries the drain cause, not 'Queue full'."""
+        async def enqueue_draining(request: QueuedRequest) -> asyncio.Event:
+            raise RuntimeError("Draining: NVIDIA driver updated without reboot")
+
+        handler = A2AHandler(
+            config=a2a_config,
+            enqueue_fn=enqueue_draining,
+            vram_tracker=mock_vram_tracker,
+            scheduler=mock_scheduler,
+        )
+        result = await handler.create_task({
+            "skill_id": "infer",
+            "params": {"model": "qwen3:14b", "prompt": "test"},
+        })
+        await asyncio.sleep(0.1)
+
+        task = await handler.get_task(result["id"])
+        assert task["status"]["state"] == "failed"
+        assert "NVIDIA driver updated without reboot" in task["status"]["message"]
+        assert "Queue full" not in task["status"]["message"]
 
     @pytest.mark.asyncio
     async def test_infer_timeout_fails_task(self, a2a_config, mock_vram_tracker, mock_scheduler):
@@ -462,6 +549,79 @@ class TestBatchInferSkill:
             assert batch_result["total"] == 3
             assert batch_result["succeeded"] == 3
             assert batch_result["failed"] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("switch", "client_options", "expected"),
+        [
+            (False, {}, {"use_mmap": False}),
+            (False, {"use_mmap": True}, {"use_mmap": True}),
+            (True, {"temperature": 0.1}, {"temperature": 0.1}),
+        ],
+        ids=["default-adds-false", "explicit-true-kept", "switch-off-adds-nothing"],
+    )
+    async def test_batch_applies_the_proxy_use_mmap_rule(
+        self, a2a_handler, switch, client_options, expected
+    ):
+        """Every batch body, queued or POSTed, follows the proxy's use_mmap rule."""
+        a2a_handler._config.request_overrides = RequestOverrides(use_mmap=switch)
+        queued: list[dict] = []
+        a2a_handler._enqueue_fn = _capturing_enqueue(queued)
+        posted: list[dict] = []
+
+        async def capture_post(*args, **kwargs):
+            posted.append(kwargs.get("json"))
+            return httpx.Response(
+                200,
+                json={"response": "ok", "done": True},
+                request=httpx.Request("POST", "http://mock"),
+            )
+
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock, side_effect=capture_post):
+            result = await a2a_handler.create_task({
+                "skill_id": "batch_infer",
+                "params": {
+                    "model": "qwen3:14b",
+                    "prompts": ["one", "two", "three"],
+                    "options": client_options,
+                },
+            })
+            task = await _wait_terminal(a2a_handler, result["id"])
+
+        assert task["status"]["state"] == "completed"
+        assert len(queued) == 1
+        assert len(posted) == 3
+        for body in queued + posted:
+            assert body["options"] == expected
+
+    @pytest.mark.asyncio
+    async def test_batch_stops_when_the_card_can_no_longer_be_read(self, a2a_handler):
+        """One grant covers the whole batch, so each later prompt checks the card."""
+        import bastion.health as health
+
+        posted: list[str] = []
+
+        async def post(*args, **kwargs):
+            posted.append(kwargs["json"]["prompt"])
+            if len(posted) == 2:  # the card drops off while prompt two runs
+                health._failing_since, health._failing_confirmed = 0.0, True
+                health._failing_cause = "Unknown Error"
+            return httpx.Response(
+                200, json={"response": "ok"}, request=httpx.Request("POST", "http://mock"),
+            )
+
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock, side_effect=post):
+            result = await a2a_handler.create_task({
+                "skill_id": "batch_infer",
+                "params": {"model": "qwen3:14b", "prompts": ["a", "b", "c", "d"]},
+            })
+            task = await _wait_terminal(a2a_handler, result["id"])
+
+        data = task["artifacts"][0]["parts"][0]["data"]
+        assert posted == ["a", "b"]
+        assert (data["total"], data["succeeded"], data["failed"]) == (4, 2, 2)
+        assert [r["index"] for r in data["results"]] == [0, 1, 2, 3]
+        assert all("Unknown Error" in r["error"] for r in data["results"][2:])
 
     @pytest.mark.asyncio
     async def test_batch_partial_failure(self, a2a_handler):
@@ -618,6 +778,39 @@ class TestPreloadSkill:
 
             # Verify reservation exists
             assert len(a2a_handler._reservations) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("switch", "expected"),
+        [(False, {"use_mmap": False}), (True, {})],
+        ids=["default-adds-false", "switch-off-adds-nothing"],
+    )
+    async def test_preload_load_body_follows_the_config_switch(
+        self, a2a_handler, mock_vram_tracker, switch, expected
+    ):
+        """The preload's queued load request honours request_overrides.use_mmap."""
+        mock_vram_tracker.can_load_model = AsyncMock(return_value=(True, ""))
+        a2a_handler._config.request_overrides = RequestOverrides(use_mmap=switch)
+        queued: list[dict] = []
+        a2a_handler._enqueue_fn = _capturing_enqueue(queued)
+        loaded = httpx.Response(
+            200,
+            json={"response": "", "done": True},
+            request=httpx.Request("POST", "http://mock"),
+        )
+
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=loaded):
+            result = await a2a_handler.create_task({
+                "skill_id": "preload",
+                "params": {"model": "qwen3:14b", "num_requests": 2},
+            })
+            task = await _wait_terminal(a2a_handler, result["id"])
+
+        assert task["status"]["state"] == "completed"
+        assert len(queued) == 1
+        options = dict(queued[0]["options"])
+        options.pop("num_ctx")  # the context-size rule; see test_a2a_grant_path.py
+        assert options == expected
 
     @pytest.mark.asyncio
     async def test_reservation_prevents_eviction(self, a2a_handler, mock_vram_tracker):
@@ -788,6 +981,14 @@ class TestAgentCard:
         model_names = [m["name"] for m in card["supported_models"]]
         assert "qwen3:14b" in model_names
         assert "mistral-nemo:12b" in model_names
+
+    @pytest.mark.asyncio
+    async def test_extended_card_names_the_login_that_opened_it(self, a2a_handler):
+        """The broker's own key opens the agent routes when they have no tokens of their own."""
+        a2a_handler._config.a2a.tokens = []
+        assert "security" not in await a2a_handler.build_extended_card()
+        a2a_handler._config.auth.enabled = True
+        assert (await a2a_handler.build_extended_card())["security"] == [{"BearerToken": []}]
 
     @pytest.mark.asyncio
     async def test_extended_card_model_details(self, a2a_handler):
@@ -1015,8 +1216,12 @@ class TestSSEStreaming:
             assert len(artifact_events) > 0
 
     @pytest.mark.asyncio
-    async def test_sse_heartbeat(self, a2a_config, mock_vram_tracker, mock_scheduler):
+    async def test_sse_heartbeat(
+        self, a2a_config, mock_vram_tracker, mock_scheduler, monkeypatch,
+    ):
         """SSE should send heartbeat when no events."""
+        monkeypatch.setattr("bastion.a2a.HEARTBEAT_SECONDS", 0.05)
+
         # Create handler with slow enqueue
         async def slow_enqueue(request: QueuedRequest):
             event = asyncio.Event()
@@ -1040,17 +1245,16 @@ class TestSSEStreaming:
         # Wait for task to be created
         await asyncio.sleep(0.05)
 
-        # Subscribe with timeout to get heartbeat
+        # The task waits for its turn and says nothing, so after the status it has now
+        # there are only signs of life
         events = []
-        count = 0
         async for event in handler.subscribe_task(task_id):
             events.append(event)
-            count += 1
-            if count >= 2:
+            if len(events) == 3:
                 break
 
-        # Should have received at least initial status
-        assert len(events) >= 1
+        assert "statusUpdate" in events[0]
+        assert events[1:] == [{"_heartbeat": True}] * 2
 
     @pytest.mark.asyncio
     async def test_streaming_infer_emits_tokens(self, a2a_handler):

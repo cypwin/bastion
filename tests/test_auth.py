@@ -78,11 +78,35 @@ class TestAuthDisabled:
         resp = client.get("/")
         assert resp.status_code == 200
 
-    def test_enabled_but_no_keys_passes(self) -> None:
-        """Auth enabled with empty api_keys list still passes all requests."""
-        client = _make_app(AuthConfig(enabled=True, api_keys=[]))
-        resp = client.get("/broker/status")
-        assert resp.status_code == 200
+    def test_enabled_but_no_keys_lets_only_this_machine_in(self, caplog) -> None:
+        """Behind a proxy the bind is loopback, so no start-up refusal guards this case."""
+        app = _make_app(AuthConfig(enabled=True, api_keys=[])).app
+        assert "no key exists yet" in caplog.text
+        here = TestClient(app, client=("127.0.0.1", 5))
+        assert here.get("/broker/status").status_code == 200
+        proxied = here.get("/broker/status", headers={"X-Forwarded-For": "192.168.1.50"})
+        elsewhere = TestClient(app, client=("192.168.1.50", 5)).get("/broker/status")
+        for refused in (proxied, elsewhere):
+            assert refused.status_code == 401
+            assert "bastion init" in refused.json()["detail"]
+
+    def test_no_key_and_auth_on_loopback_still_lets_this_machine_in(self) -> None:
+        app = _make_app(AuthConfig(enabled=True, require_auth_loopback=True)).app
+        here = TestClient(app, client=("127.0.0.1", 5))
+        assert here.get("/broker/status").status_code == 200
+        proxied = here.get("/broker/status", headers={"X-Real-IP": "127.0.0.1"})
+        assert proxied.status_code == 401
+
+    def test_a_broken_token_file_is_named_as_such(self, caplog) -> None:
+        """`bastion init` leaves an existing file alone, so that advice would lead nowhere."""
+        from bastion.paths import token_path
+
+        token_path().parent.mkdir(parents=True, exist_ok=True)
+        token_path().write_bytes("bst_\u00e9".encode())
+        app = _make_app(AuthConfig(enabled=True)).app
+        assert "can't read its token file" in caplog.text
+        refused = TestClient(app, client=("192.168.1.50", 5)).get("/broker/status")
+        assert refused.status_code == 401 and "--rotate" in refused.json()["detail"]
 
 
 class TestAuthEnabled:

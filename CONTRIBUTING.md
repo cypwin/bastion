@@ -3,8 +3,7 @@
 ## Prerequisites
 
 - **Python 3.11+** (3.12 recommended)
-- **Ollama** installed and running (for integration testing)
-- **NVIDIA GPU** with nvidia-smi (optional; BASTION gracefully degrades without a GPU)
+- **Ollama** and an **NVIDIA GPU** only to try the program itself. The tests need neither
 - **Git** for version control
 
 ## Development Setup
@@ -14,31 +13,26 @@
 git clone https://github.com/cypwin/bastion.git
 cd bastion
 
-# Install in editable mode with dev dependencies
-pip install -e ".[dev]"
+# Make an environment of its own
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Install in editable mode, with all the optional parts and the versions CI uses
+pip install -e ".[dev,dashboard,metrics,persistence]" -c constraints.txt
 
 # Verify installation
 python -m bastion --help
 ```
 
-### Optional Dependencies
-
-```bash
-# Prometheus metrics support
-pip install -e ".[metrics]"
-
-# TUI dashboard (Textual)
-pip install -e ".[dashboard]"
-
-# All optional features
-pip install -e ".[dev,metrics,dashboard]"
-```
+The tests cover the optional parts too. With `.[dev]` alone, pytest stops before the first
+test.
 
 ## Code Conventions
 
 ### Type Hints
 
-All functions require type annotations. No exceptions.
+New functions need type annotations. Some older ones, most of them in `server.py`, still lack
+them.
 
 ```python
 def process_request(model: str, timeout: float = 30.0) -> dict[str, Any]:
@@ -47,7 +41,7 @@ def process_request(model: str, timeout: float = 30.0) -> dict[str, Any]:
 
 ### Future Annotations
 
-Every `.py` file must include this as the first import:
+Every new `.py` file starts its imports with this one:
 
 ```python
 from __future__ import annotations
@@ -101,9 +95,14 @@ python -m pytest tests/test_proxy.py -v
 python -m pytest tests/ -v --cov=bastion --cov-report=term-missing
 ```
 
-Tests do not require a running Ollama instance or GPU. All external dependencies are mocked.
+The tests bring stand-ins for Ollama and the graphics card. The end-to-end tests are skipped
+unless you set `BASTION_E2E=1`. Don't set it on a machine in use: they go to the broker on
+port 11434 and unload every loaded model.
 
-## Linting and Formatting
+## Linting and Type Checks
+
+CI runs both, and a pull request has to pass them. Please don't run `ruff format`: the code
+is not formatted with it, so it would rewrite most files and bury your change.
 
 ```bash
 # Lint
@@ -112,9 +111,21 @@ ruff check src/ tests/
 # Auto-fix
 ruff check --fix src/ tests/
 
-# Format
-ruff format src/ tests/
+# Types
+mypy src/bastion --ignore-missing-imports --no-strict-optional
 ```
+
+```bash
+# Shorthand that means nothing to a reader: ticket numbers, bare commit ids
+python scripts/doc-publish-lint.py
+```
+
+## What happens to your pull request
+
+This repository is a curated copy. The work happens in a private checkout, and each
+publish arrives here as one commit. An accepted pull request is applied there first and
+comes back with the next publish. GitHub then shows it as closed, not merged, and the
+changelog names you.
 
 ## Commit Message Format
 
@@ -142,34 +153,12 @@ docs(api): update lease management examples
 
 ## Project Structure
 
-```
-src/bastion/
-├── __init__.py       # Package init, version
-├── __main__.py       # CLI entry point (argparse + uvicorn)
-├── a2a.py            # A2A protocol handler
-├── audit.py          # Structured JSONL audit logging
-├── auth.py           # API key + bearer token auth
-├── circuitbreaker.py # Three-state circuit breaker
-├── config.py         # YAML config loader
-├── dashboard/         # Textual TUI dashboard package (app, client, collectors, panels_*, modals, statusbar, widgets)
-├── health.py         # GPU health queries (nvidia-smi)
-├── metrics.py        # Prometheus metrics (no-op fallback)
-├── middleware.py      # FastAPI request metrics middleware
-├── models.py         # Pydantic models (config, queue, GPU, A2A)
-├── proxy.py          # Transparent Ollama proxy
-├── queue.py          # AffinityQueue (per-model sub-queues)
-├── ratelimit.py      # Per-IP rate limiting
-├── scheduler.py      # Scheduling loop (model swaps, cooldown)
-├── server.py         # FastAPI app factory + admin routes
-├── taskstore.py      # Dual-store A2A task store
-├── telemetry.py      # OpenTelemetry tracing (no-op fallback)
-├── vram.py           # VRAM tracker (Ollama + nvidia-smi fusion)
-└── watchdog.py       # Ollama process monitor + sd_notify
-
-config/               # Configuration files
-tests/                # Test suite
-docs/                 # Documentation
-```
+| Folder | What it holds |
+|---|---|
+| `src/bastion/` | The program. The first line of each module says what it does |
+| `config/` | The example config that `bastion --init-config` copies |
+| `tests/` | The test suite |
+| `docs/` | The guides. Start with the [architecture guide](docs/architecture.md); the [decision records](docs/adrs/README.md) say why |
 
 ## Adding a New Module
 
@@ -181,13 +170,12 @@ docs/                 # Documentation
 
 4. Add tests in `tests/test_<module>.py`.
 
-5. If the module adds new configuration options, add the corresponding Pydantic model fields in `models.py` and update `config/broker.example.yaml`.
+5. If the module adds new configuration options, add the corresponding Pydantic model fields in `models.py` and a row for each in `docs/configuration.md`: its default, what it does, and when somebody would change it. A test compares the page with the models. `config/broker.example.yaml` holds only the ten settings that open that page.
 
 6. Update `docs/architecture.md` if the module introduces a new architectural concept.
 
 ## Design Principles
 
-- **In-memory state only**: No external databases. All state (queues, tasks, leases) lives in memory. This keeps BASTION simple and fast.
-- **Graceful degradation**: Optional dependencies (prometheus-client, textual, opentelemetry) use no-op fallbacks. BASTION runs with zero optional dependencies installed.
-- **Transparent proxy**: Existing Ollama clients must work without modification. BASTION is invisible to clients except for improved scheduling behavior.
-- **Archive, never delete**: When replacing files, move the old version to `_archive/` rather than deleting it.
+- **In-memory state by default**: Queues, tasks and leases live in memory. SQLite persistence is optional and off by default (`persistence.enabled`). This keeps BASTION simple and fast.
+- **Graceful degradation**: The broker runs without any optional package. What needs one (metrics, tracing, the database, the dashboard) is off or says what to install.
+- **Transparent proxy**: Existing Ollama clients should work without changes. Where BASTION behaves differently, [Limits](README.md#limits) in the README says so.

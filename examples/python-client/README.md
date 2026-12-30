@@ -10,11 +10,8 @@ programmatically.
 
 ## Install
 
-```bash
-pip install bastion-client
-```
-
-Or install from a checkout of this repo:
+The client is not on PyPI yet, so install it from this checkout. Run this here, in the
+folder of the example, in a virtual environment:
 
 ```bash
 pip install ../../clients/bastion-client/
@@ -40,7 +37,7 @@ async with BastionClient(base_url="http://localhost:11434") as client:
     # Check VRAM status
     vram = await client.check_vram()
 
-    # Declare intent (helps the scheduler plan ahead)
+    # Tell others which models a longer run will use (nothing is loaded or reserved)
     await client.declare_intent(
         model_sequence=["llama3.1:8b", "nomic-embed-text"],
         estimated_requests=20,

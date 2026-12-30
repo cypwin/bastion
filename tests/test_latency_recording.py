@@ -1,6 +1,6 @@
 """Recording semantics feeding /broker/recent and /broker/latency.
 
-Covers the S130 review fixes: samples are recorded at TRUE completion
+Samples are recorded at TRUE completion
 (streaming records after the last byte, in the generator's finally) and
 carry the real outcome status instead of a hardcoded 200, so the latency
 endpoint's duration percentiles and error_rate reflect reality.
@@ -34,6 +34,7 @@ def _make_request(
     # `headers or default` would replace an explicit empty dict with the
     # default UA, silently breaking the no-identity test case.
     req.headers = headers if headers is not None else {"user-agent": "test-client/1.0"}
+    req.headers = {**req.headers, "content-length": str(len(json.dumps(body).encode()))}
     return req
 
 
@@ -53,6 +54,7 @@ class _FakeStream:
     def __init__(self, status_code: int = 200, chunks: list[bytes] | None = None,
                  raise_on_enter: Exception | None = None):
         self.status_code = status_code
+        self.headers: dict[str, str] = {}
         self._chunks = chunks if chunks is not None else [b'{"done": true}\n']
         self._raise = raise_on_enter
 

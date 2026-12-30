@@ -15,7 +15,6 @@ from bastion.circuitbreaker import (
     CircuitBreakerConfig,
     CircuitBreakerTransport,
     CircuitOpenError,
-    OllamaBackendError,
 )
 
 
@@ -137,6 +136,24 @@ class TestHalfOpenState:
         func = AsyncMock(side_effect=RuntimeError("still broken"))
         with pytest.raises(RuntimeError, match="still broken"):
             await cb.call(func)
+        assert cb.state == "open"
+
+
+class TestBackendSeen:
+    @pytest.mark.asyncio
+    async def test_it_ends_a_refusal(self, cb: CircuitBreaker) -> None:
+        for _ in range(3):
+            await cb.record_failure()
+        await cb.record_backend_seen()
+        assert cb.state == "closed"
+
+    @pytest.mark.asyncio
+    async def test_it_does_not_hide_requests_that_fail_one_after_the_other(
+        self, cb: CircuitBreaker,
+    ) -> None:
+        for _ in range(3):
+            await cb.record_backend_seen()
+            await cb.record_failure()
         assert cb.state == "open"
 
 
@@ -293,17 +310,17 @@ class TestCircuitBreakerTransport:
         assert breaker._consecutive_failures == 0
 
     @pytest.mark.asyncio
-    async def test_5xx_records_failure_and_raises(self, breaker: CircuitBreaker) -> None:
-        """A 5xx response should record failure and raise OllamaBackendError."""
+    async def test_5xx_is_an_answer_and_not_an_outage(self, breaker: CircuitBreaker) -> None:
+        """A 5xx shows that Ollama is there: it is handed on and ends the count."""
+        await breaker.record_failure()
         inner = AsyncMock()
         inner.handle_async_request = AsyncMock(return_value=self._make_response(502))
         transport = CircuitBreakerTransport(breaker, inner=inner)
 
-        with pytest.raises(OllamaBackendError) as exc_info:
-            await transport.handle_async_request(self._make_request())
+        resp = await transport.handle_async_request(self._make_request())
 
-        assert exc_info.value.status_code == 502
-        assert breaker._consecutive_failures == 1
+        assert resp.status_code == 502
+        assert breaker._consecutive_failures == 0
 
     @pytest.mark.asyncio
     async def test_connect_error_records_failure_and_reraises(
@@ -320,8 +337,8 @@ class TestCircuitBreakerTransport:
         assert breaker._consecutive_failures == 1
 
     @pytest.mark.asyncio
-    async def test_read_timeout_records_failure_and_reraises(self, breaker: CircuitBreaker) -> None:
-        """ReadTimeout should record failure and re-raise."""
+    async def test_read_timeout_does_not_count_and_reraises(self, breaker: CircuitBreaker) -> None:
+        """A long answer looks like a hung Ollama, so ReadTimeout says neither way."""
         inner = AsyncMock()
         inner.handle_async_request = AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
         transport = CircuitBreakerTransport(breaker, inner=inner)
@@ -329,7 +346,24 @@ class TestCircuitBreakerTransport:
         with pytest.raises(httpx.ReadTimeout):
             await transport.handle_async_request(self._make_request())
 
-        assert breaker._consecutive_failures == 1
+        assert breaker._consecutive_failures == 0
+
+    @pytest.mark.asyncio
+    async def test_a_probe_that_gets_no_answer_opens_the_circuit_again(
+        self, breaker: CircuitBreaker,
+    ) -> None:
+        for _ in range(3):
+            await breaker.record_failure()
+        breaker._opened_at = time.monotonic() - 2.0
+        assert breaker.state == "half_open"
+        inner = AsyncMock()
+        inner.handle_async_request = AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
+        transport = CircuitBreakerTransport(breaker, inner=inner)
+
+        with pytest.raises(httpx.ReadTimeout):
+            await transport.handle_async_request(self._make_request())
+
+        assert breaker.state == "open"
 
     @pytest.mark.asyncio
     async def test_remote_protocol_error_records_failure_and_reraises(

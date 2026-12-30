@@ -1,5 +1,6 @@
-"""Validate the shipped config template documents the swap-brake blocks (D2).
+"""The shipped config template leaves the swap brake and the pin detection as they are.
 
+It holds only the settings that people change; docs/configuration.md has the others.
 Parses ``config/broker.example.yaml`` (the tracked template) directly into
 ``BrokerConfig`` — bypassing ``load_config``'s GPU auto-detection and calibrated
 profile application so the assertions are deterministic in CI.
@@ -26,7 +27,7 @@ def _load_example() -> BrokerConfig:
     return BrokerConfig(**raw)
 
 
-def test_example_documents_swap_brake_block() -> None:
+def test_example_keeps_the_swap_brake_at_its_defaults() -> None:
     sb = _load_example().scheduler.swap_brake
     assert isinstance(sb, SwapBrakeConfig)
     assert sb.enabled is True
@@ -36,7 +37,7 @@ def test_example_documents_swap_brake_block() -> None:
     assert sb.count_evictions is True
 
 
-def test_example_documents_pin_detection_block() -> None:
+def test_example_keeps_pin_detection_at_its_defaults() -> None:
     pd = _load_example().scheduler.pin_detection
     assert isinstance(pd, PinDetectionConfig)
     assert pd.enabled is True

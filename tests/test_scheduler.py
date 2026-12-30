@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -303,6 +304,86 @@ class TestDrainMode:
             await sched.resume()
             assert sched.is_draining is False
             await sched.stop()
+
+    @pytest.mark.asyncio
+    async def test_drain_reason_is_kept_until_resume(
+        self, sched_config: BrokerConfig, dispatch_log: Any,
+    ) -> None:
+        _log, dispatch_fn = dispatch_log
+        sched = Scheduler(sched_config, AffinityQueue(sched_config.scheduler),
+                          VRAMTracker(sched_config), dispatch_fn)
+        assert sched.drain_reason is None
+        await sched.drain("NVIDIA driver updated without reboot")
+        assert sched.drain_reason == "NVIDIA driver updated without reboot"
+        await sched.resume()
+        assert sched.drain_reason is None
+
+    @pytest.mark.asyncio
+    async def test_watchdog_recovery_keeps_an_operator_drain(
+        self, sched_config: BrokerConfig, dispatch_log: Any,
+    ) -> None:
+        """The watchdog lifting its own drain must not cancel an operator's."""
+        _log, dispatch_fn = dispatch_log
+        sched = Scheduler(sched_config, AffinityQueue(sched_config.scheduler),
+                          VRAMTracker(sched_config), dispatch_fn)
+        await sched.drain("maintenance", holder="operator")
+        await sched.drain("GPU lockup", holder="watchdog")
+        assert set(sched.drain_holders) == {"operator", "watchdog"}
+
+        await sched.resume(holder="watchdog")
+        assert sched.is_draining is True
+        assert sched.drain_reason == "maintenance"
+        assert sched.drain_holders == ("operator",)
+
+        await sched.resume(holder="operator")
+        assert sched.is_draining is False
+        assert sched.drain_holders == ()
+
+    @pytest.mark.asyncio
+    async def test_operator_resume_lifts_every_hold(
+        self, sched_config: BrokerConfig, dispatch_log: Any,
+    ) -> None:
+        """A resume with no holder is an operator override: it lifts every hold."""
+        _log, dispatch_fn = dispatch_log
+        sched = Scheduler(sched_config, AffinityQueue(sched_config.scheduler),
+                          VRAMTracker(sched_config), dispatch_fn)
+        await sched.drain("driver mismatch", holder="watchdog")
+        await sched.resume()
+        assert sched.is_draining is False
+        assert sched.drain_holders == ()
+        assert sched.swap_brake.snapshot()["drain_active"] is False
+
+    @pytest.mark.asyncio
+    async def test_resume_when_not_draining_is_a_quiet_noop(
+        self, sched_config: BrokerConfig, dispatch_log: Any, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _log, dispatch_fn = dispatch_log
+        sched = Scheduler(sched_config, AffinityQueue(sched_config.scheduler),
+                          VRAMTracker(sched_config), dispatch_fn)
+        with caplog.at_level("INFO", logger="bastion.scheduler"):
+            await sched.resume(holder="watchdog")
+        assert sched.is_draining is False
+        assert not any("resumed" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_drain_complete_logged_once(
+        self, sched_config: BrokerConfig, dispatch_log: Any, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An idle drained loop logs 'Drain complete' once, not every pass (~10/s)."""
+        _log, dispatch_fn = dispatch_log
+        queue = AffinityQueue(sched_config.scheduler)
+        tracker = VRAMTracker(sched_config)
+
+        with patch.object(tracker, "get_loaded_models", new_callable=AsyncMock, return_value=[]):
+            sched = Scheduler(sched_config, queue, tracker, dispatch_fn)
+            with caplog.at_level("INFO", logger="bastion.scheduler"):
+                await sched.start()
+                await sched.drain()
+                await asyncio.sleep(0.5)  # ~5 loop passes at the 0.1 s default
+                await sched.stop()
+
+        done = [r for r in caplog.records if "Drain complete" in r.getMessage()]
+        assert len(done) == 1
 
 
 class TestConcurrentDispatch:
@@ -930,6 +1011,7 @@ class TestEvictForModel:
              patch.object(tracker, "unload_model", side_effect=mock_unload):
             sched = Scheduler(evict_config, queue, tracker, dispatch_fn)
             candidate = make_request(model="llama3.1:8b")
+            sched.queue.enqueue(candidate)
             result = await sched._evict_for_model(candidate)
 
         assert result is True
@@ -967,6 +1049,7 @@ class TestEvictForModel:
              patch.object(tracker, "unload_model", side_effect=mock_unload):
             sched = Scheduler(evict_config, queue, tracker, dispatch_fn)
             candidate = make_request(model="mistral-nemo:12b")
+            sched.queue.enqueue(candidate)
             await sched._evict_for_model(candidate)
 
         # nomic-embed-text is always_allowed and should never be evicted
@@ -1009,6 +1092,7 @@ class TestEvictForModel:
                 reservation_check_fn=reservation_check,
             )
             candidate = make_request(model="llama3.1:8b")
+            sched.queue.enqueue(candidate)
             await sched._evict_for_model(candidate)
 
         # qwen3:14b has a reservation, should not be evicted
@@ -1038,6 +1122,7 @@ class TestEvictForModel:
              patch.object(tracker, "unload_model", new_callable=AsyncMock):
             sched = Scheduler(evict_config, queue, tracker, dispatch_fn)
             candidate = make_request(model="qwen3:14b")
+            sched.queue.enqueue(candidate)
             result = await sched._evict_for_model(candidate)
 
         assert result is False
@@ -1089,6 +1174,7 @@ class TestEvictForModel:
             candidate = make_request(model="llama3.1:8b")
 
             # First failed eviction: streak 0 -> 1
+            sched.queue.enqueue(candidate)
             r1 = await sched._evict_for_model(candidate)
             assert r1 is False
             assert sched._eviction_stuck_streak["llama3.1:8b"] == 1
@@ -1335,7 +1421,9 @@ class TestPinAwareInfeasibleLatch:
         with patch.object(sched.vram, "get_loaded_models", AsyncMock(return_value=loaded)), \
              patch.object(sched.vram, "can_load_model", side_effect=mock_can_load), \
              patch.object(sched.vram, "unload_model", side_effect=mock_unload):
-            result = await sched._evict_for_model(make_request(model="llama3.1:8b"))
+            candidate = make_request(model="llama3.1:8b")
+            sched.queue.enqueue(candidate)
+            result = await sched._evict_for_model(candidate)
 
         assert result is True
         assert "qwen3:14b" not in unloaded         # pinned victim protected
@@ -1521,26 +1609,28 @@ class TestQueuedWorkTiering:
         assert chosen.model == "qwen3:14b"
 
     @pytest.mark.asyncio
-    async def test_backlog_ceiling_sheds(self, sched_config: BrokerConfig) -> None:
+    async def test_a_long_hold_does_not_shut_the_brake_for_good(
+        self, sched_config: BrokerConfig,
+    ) -> None:
+        """Only a swap that goes through lets an engaged brake recover.
+
+        Past 256 attempts none was let through any more, so after a long drain, or a
+        card that was hot for a while, nothing was loaded again until a restart.
+        """
         cfg = sched_config.model_copy(deep=True)
         cfg.scheduler.swap_brake = SwapBrakeConfig(min_spacing_seconds=0.0, bucket_capacity=1000.0)
         sched = _make_sched(cfg)
         sched._engage_ranking = {"qwen3:14b": 1.0}  # engaged
-        sched._brake_backlog_ceiling = 2
-        sched._brake_backlog_count = 3  # already past the ceiling
+        request = make_request(model="qwen3:14b")
+        sched.queue.enqueue(request)
+        card = AsyncMock(return_value=(False, "GPU too hot"))
         with patch.object(sched.vram, "get_loaded_models", AsyncMock(return_value=[])), \
-             patch("bastion.scheduler.check_gpu_safe", AsyncMock(return_value=(True, "OK"))), \
+             patch("bastion.scheduler.check_gpu_safe", card), \
              patch.object(sched.vram, "log_vram_snapshot", AsyncMock()):
-            result = await sched._handle_swap_dispatch(make_request(model="qwen3:14b"))
-        assert result is False
-
-    def test_swap_starvation_ceiling(self, sched_config: BrokerConfig) -> None:
-        sched = _make_sched(sched_config)
-        sched._swap_starvation_ceiling = 0.0
-        sched._note_swap_starvation("qwen3:14b")
-        assert sched._swap_starved("qwen3:14b") is True
-        sched._clear_swap_starvation("qwen3:14b")
-        assert sched._swap_starved("qwen3:14b") is False
+            for _ in range(300):
+                assert await sched._handle_swap_dispatch(request) is False
+            card.return_value = (True, "OK")
+            assert await sched._handle_swap_dispatch(request) is True
 
 
 # ---------------------------------------------------------------------------
@@ -1555,6 +1645,7 @@ class TestHardwareGateBlindForward:
     ) -> None:
         cfg = sched_config.model_copy(deep=True)
         cfg.scheduler.swap_brake = SwapBrakeConfig(min_spacing_seconds=0.0, bucket_capacity=100.0)
+        cfg.scheduler.cooldown_seconds = 0.0  # two swaps in a row below
         queue = AffinityQueue(cfg.scheduler)
         tracker = VRAMTracker(cfg)
         mgr = VRAMManager(tracker, 32 * 1024 * 1024 * 1024, safety_margin_pct=10.0)
@@ -1718,7 +1809,6 @@ class TestAbortProbeWiring:
             raise RuntimeError("dispatch failed")  # _dispatch_for_model → returns False
 
         sched = Scheduler(cfg, queue, tracker, failing_dispatch, vram_manager=mgr)
-        sched._last_swap_time = 0.0
         assert sched._brake._last_load_t is None  # fresh brake — nothing issued yet
         queue.enqueue(make_request(model="qwen3:14b"))
         with patch.object(tracker, "get_loaded_models", AsyncMock(return_value=[])), \
@@ -1771,7 +1861,6 @@ class TestBrakeObservabilityWiring:
         sched._brake = fake
         with patch("bastion.scheduler.record_swap_brake_engaged") as rec, \
              patch("bastion.scheduler.update_swap_brake_state") as ust, \
-             patch("bastion.scheduler.update_pinned_vram_gb") as upg, \
              patch("bastion.audit.emit") as aem:
             sched._update_brake_engage_snapshot()      # CLOSED→engaged edge
             sched._update_brake_engage_snapshot()      # still engaged (no new edge)
@@ -1781,7 +1870,6 @@ class TestBrakeObservabilityWiring:
 
         assert rec.call_count == 1                     # engage counted exactly once
         assert ust.call_count == 3                     # state gauge pushed each tick
-        assert upg.call_count == 3                     # pinned gauge pushed each tick
         sb = [c for c in aem.call_args_list if c.args and c.args[0] == audit.EVENT_SWAP_BRAKE]
         assert [c.args[1]["transition"] for c in sb] == ["engaged", "released"]
         released = sb[1].args[1]
@@ -1795,7 +1883,6 @@ class TestBrakeObservabilityWiring:
         sched._brake = _FakeBrake(_brake_snap("open", latched=["big27b"]))
         with patch("bastion.scheduler.record_swap_brake_engaged"), \
              patch("bastion.scheduler.update_swap_brake_state"), \
-             patch("bastion.scheduler.update_pinned_vram_gb"), \
              caplog.at_level("WARNING"):
             sched._update_brake_engage_snapshot()
         assert any("big27b" in r.message for r in caplog.records)
@@ -1808,8 +1895,7 @@ class TestBrakeObservabilityWiring:
         sched = _make_sched(sched_config)
         with patch("bastion.scheduler.update_swap_brake_force_active") as gfa, \
              patch("bastion.scheduler.record_swap_brake_engaged"), \
-             patch("bastion.scheduler.update_swap_brake_state"), \
-             patch("bastion.scheduler.update_pinned_vram_gb"):
+             patch("bastion.scheduler.update_swap_brake_state"):
             sched._brake = _FakeBrake(_brake_snap("closed", force_release_active=True))
             sched._update_brake_engage_snapshot()
             sched._brake = _FakeBrake(_brake_snap("closed", force_release_active=False))

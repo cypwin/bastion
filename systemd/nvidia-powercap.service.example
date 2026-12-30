@@ -1,5 +1,6 @@
 # nvidia-powercap — Set GPU power limit on boot
-# Prevents sustained high-power inference from crashing the GPU.
+# A lower limit means less heat and noise. It is no cure for crashes: on the machine in
+# docs/crash-prevention.md the failures came with a 425 W limit in place.
 # Adjust the power limit (-pl) value for your specific GPU model.
 #
 # Install: sudo cp nvidia-powercap.service.example /etc/systemd/system/nvidia-powercap.service

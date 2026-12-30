@@ -1,7 +1,7 @@
 """Regression: ``_cleanup_inflight`` must decrement ``_inflight_models`` even
 when the upstream ``done_event.wait()`` raises an unexpected exception.
 
-Per KNOWN_ISSUES.md (Important, resolved in v0.4.1):
+The fault:
 
     "The task is responsible for decrementing `_inflight_models` and calling
     `_scheduler.notify()`. If `_inflight_lock` is None unexpectedly or any
@@ -137,7 +137,7 @@ class TestCleanupInflightResilience:
         # the fix, the cleanup task died and the counter stayed at 1 forever.
         assert model not in bsrv._inflight_models, (
             f"inflight counter stuck: {bsrv._inflight_models}. "
-            "The cleanup task died before decrementing — KNOWN_ISSUES regression."
+            "The cleanup task died before decrementing."
         )
 
     @pytest.mark.asyncio

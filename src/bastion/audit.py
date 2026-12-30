@@ -14,14 +14,19 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
 import logging
 import logging.handlers
 import os
+import stat
+import tempfile
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+from bastion.paths import open_private
 
 # Audit event types
 EVENT_SWAP = "swap"
@@ -82,6 +87,7 @@ def build_audit_event(
     source_ip: str | None = None,
     prompt: str | None = None,
     response: str | None = None,
+    content_hashing: bool = True,
 ) -> dict[str, Any]:
     """Construct a tiered audit event with dual-identity tracking.
 
@@ -105,6 +111,8 @@ def build_audit_event(
         Raw prompt text. Included as hash at tier 2, raw at tier 3.
     response : str, optional
         Raw response text. Included as hash at tier 2, raw at tier 3.
+    content_hashing : bool
+        ``False`` keeps the hashes out at every tier.
 
     Returns
     -------
@@ -128,7 +136,7 @@ def build_audit_event(
         entry["source_ip"] = source_ip
 
     # --- Tier 2: content hashes ---
-    if tier >= 2:
+    if tier >= 2 and content_hashing:
         if prompt is not None:
             entry["prompt_hash"] = hash_content(prompt)
         if response is not None:
@@ -147,6 +155,10 @@ def build_audit_event(
 # Ring buffer of recent audit events (newest last, capped at 50)
 _recent_events: deque = deque(maxlen=50)
 
+# What an event says about a prompt or an answer. It is for the log file, which only
+# its owner can read; ``/broker/status`` shows the recent events to every local program.
+_CONTENT_FIELDS = frozenset({"prompt_text", "response_text", "prompt_hash", "response_hash"})
+
 # Monotonic sequence number incremented on EVERY append to ``_recent_events``.
 # It is a stable cursor for consumers (the correlation engine) that need an
 # index which survives the bounded ring discarding its left end on overflow —
@@ -160,9 +172,10 @@ def _append_event(entry: dict) -> None:
 
     The single funnel for every ``_recent_events.append`` so ``_event_seq``
     stays strictly monotonic regardless of which emit path produced the event.
+    The ring gets a copy without the content fields.
     """
     global _event_seq
-    _recent_events.append(entry)
+    _recent_events.append({k: v for k, v in entry.items() if k not in _CONTENT_FIELDS})
     _event_seq += 1
 
 
@@ -213,6 +226,54 @@ def get_events_since(cursor: int) -> tuple[list[dict], int]:
     return retained[skip:], latest
 
 
+class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """A rotating log whose files are 0600 from the start, each new one included."""
+
+    _extra_flags = 0
+
+    def _open(self) -> io.TextIOWrapper:
+        def opener(path: str, flags: int) -> int:
+            return open_private(path, flags | self._extra_flags)
+
+        stream = open(  # noqa: SIM115 — the handler owns and closes the stream
+            self.baseFilename, self.mode, encoding=self.encoding, errors=self.errors,
+            opener=opener,
+        )
+        return cast(io.TextIOWrapper, stream)
+
+
+class _NoFollowRotatingFileHandler(_PrivateRotatingFileHandler):
+    """The same, and it refuses to open a symbolic link."""
+
+    _extra_flags = os.O_NOFOLLOW
+
+
+def _owner(info: os.stat_result) -> int:
+    return info.st_uid
+
+
+def _private_temp_dir() -> Path:
+    """This user's own folder in the shared temp folder, created if missing.
+
+    Raises ``OSError`` too when the host has no temp folder that can be written.
+
+    Anyone can write to the shared folder, so a fixed file name there could be
+    planted in advance as a link to a file of ours. Raises ``OSError`` when the
+    folder is a link, belongs to someone else, or can be written by others.
+    """
+    folder = Path(tempfile.gettempdir()) / f"bastion-{os.getuid()}"
+    with contextlib.suppress(FileExistsError):
+        folder.mkdir(mode=0o700)
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"{folder} is not a folder")
+    if _owner(info) != os.getuid():
+        raise OSError(f"{folder} belongs to another user")
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        raise OSError(f"{folder} can be written by other users")
+    return folder
+
+
 def _open_audit_handler(
     primary_path: str,
     max_bytes: int,
@@ -222,23 +283,31 @@ def _open_audit_handler(
 
     Audit logs default to the XDG data dir but the root filesystem may be
     mounted read-only (e.g., immutable-base setups, error remounts).  Try the
-    configured path first; on OSError fall back to ``$XDG_RUNTIME_DIR`` then
-    ``/tmp``.  As a last resort return a NullHandler so emit() never crashes
-    the caller, and log a clear error so the operator can see audit is off.
+    configured path first; on OSError fall back to ``$XDG_RUNTIME_DIR`` then to
+    a private folder in the temp folder.  The two fallbacks never follow a
+    symbolic link; the configured path may be one, as the operator set it up.
+    As a last resort return a NullHandler so emit() never crashes the caller,
+    and log a clear error so the operator can see audit is off.
     """
     candidates = [primary_path]
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
         candidates.append(os.path.join(runtime, "bastion-audit.jsonl"))
-    candidates.append("/tmp/bastion-audit.jsonl")
+    # Only a label until its turn comes: finding the temp folder can itself fail.
+    private_temp = "a private temp folder"
+    candidates.append(private_temp)
 
     audit_log = logging.getLogger("bastion.audit")
     for idx, candidate in enumerate(candidates):
+        handler_type = _PrivateRotatingFileHandler if idx == 0 else (
+            _NoFollowRotatingFileHandler
+        )
         try:
-            Path(candidate).parent.mkdir(parents=True, exist_ok=True)
-            handler = logging.handlers.RotatingFileHandler(
-                candidate, maxBytes=max_bytes, backupCount=backup_count,
-            )
+            if candidate == private_temp:
+                candidate = str(_private_temp_dir() / "bastion-audit.jsonl")
+            else:
+                Path(candidate).parent.mkdir(parents=True, exist_ok=True)
+            handler = handler_type(candidate, maxBytes=max_bytes, backupCount=backup_count)
         except OSError as exc:
             audit_log.warning(
                 "Audit path %s unwritable (%s)%s",
@@ -275,6 +344,8 @@ class AuditLogger:
         Number of backup files to keep (default: 5).
     tier : int
         Default audit tier (1, 2, or 3).
+    content_hashing : bool
+        ``False`` keeps hashes of prompts and answers out at every tier.
     """
 
     def __init__(
@@ -283,6 +354,7 @@ class AuditLogger:
         max_bytes: int = 10 * 1024 * 1024,
         backup_count: int = 5,
         tier: int = 2,
+        content_hashing: bool = True,
     ) -> None:
         from bastion.paths import audit_log_path as _default_audit_path
 
@@ -292,6 +364,7 @@ class AuditLogger:
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False  # Don't propagate to root logger
         self.tier = tier
+        self.content_hashing = content_hashing
 
         # Remove existing handlers to avoid duplicates
         self.logger.handlers.clear()
@@ -363,6 +436,7 @@ class AuditLogger:
             source_ip=source_ip,
             prompt=prompt,
             response=response,
+            content_hashing=self.content_hashing,
         )
         _append_event(entry)
         self.logger.info(json.dumps(entry))
@@ -388,6 +462,7 @@ def init_audit_logger(
     max_bytes: int = 10 * 1024 * 1024,
     backup_count: int = 5,
     tier: int = 2,
+    content_hashing: bool = True,
 ) -> None:
     """Initialize the global audit logger.
 
@@ -404,9 +479,13 @@ def init_audit_logger(
         Number of backup files to keep (default: 5).
     tier : int
         Default audit tier (1, 2, or 3).
+    content_hashing : bool
+        ``False`` keeps hashes of prompts and answers out at every tier.
     """
     global _audit_logger
-    _audit_logger = AuditLogger(log_path, max_bytes, backup_count, tier=tier)
+    _audit_logger = AuditLogger(
+        log_path, max_bytes, backup_count, tier=tier, content_hashing=content_hashing,
+    )
     if _preinit_events:
         flushed = len(_preinit_events)
         while _preinit_events:

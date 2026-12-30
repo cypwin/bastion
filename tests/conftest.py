@@ -10,6 +10,8 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 import time
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -27,11 +29,17 @@ from bastion.models import (
     QueuedRequest,
     SchedulerConfig,
     ServerConfig,
+    StrainGovernorConfig,
     SwapBrakeConfig,
 )
 from bastion.queue import AffinityQueue
+from bastion.rebindguard import LOOPBACK_HOSTS
+from bastion.scheduler import StrainGovernor
 from bastion.swapbrake import SwapBrake
 from bastion.vram import VRAMTracker
+
+# The Host that Starlette's TestClient sends. The shipped guard refuses it.
+LOOPBACK_HOSTS.add("testserver")
 
 # ---------------------------------------------------------------------------
 # Configuration fixtures
@@ -343,6 +351,52 @@ def _isolate_bastion_config_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_nvidia_smi(monkeypatch):
+    """No test asks this machine's own card: nvidia-smi is missing, as it is in CI.
+
+    Loading a config or running ``--validate`` asks for the card's size and name.
+    A test that wants an answer patches ``subprocess.run`` itself.
+    """
+    real_run = subprocess.run
+    real_exec = asyncio.create_subprocess_exec
+
+    def is_smi(program) -> bool:
+        return os.path.basename(str(program)) == "nvidia-smi"
+
+    def run(args, *rest, **kwargs):
+        if isinstance(args, (list, tuple)) and args and is_smi(args[0]):
+            raise FileNotFoundError("nvidia-smi")
+        return real_run(args, *rest, **kwargs)
+
+    async def create_subprocess_exec(program, *rest, **kwargs):
+        if is_smi(program):
+            raise FileNotFoundError("nvidia-smi")
+        return await real_exec(program, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gpu_readings():
+    """Start every test with no GPU tooling, no readings and no blind override.
+
+    Auto-detection would pick up the host's own nvidia-smi, and a card that can't
+    be read now pauses work: the same test would pass or fail with the machine.
+    A test about the NVIDIA backend installs one itself.
+    """
+    import bastion.gpu as gpu
+    import bastion.health as health
+
+    before = gpu._backend
+    gpu._backend = gpu.StubBackend()
+    health.reset_gpu_readings()
+    yield
+    gpu._backend = before
+    health.reset_gpu_readings()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_telemetry():
     """Reset telemetry module state between tests."""
     import bastion.telemetry as telem
@@ -415,12 +469,15 @@ def _build_scheduler_stub() -> AsyncMock:
     sched.total_dispatched = 0
     sched.is_running = True
     sched.is_draining = False
+    sched.drain_reason = None
+    sched.drain_holders = ()
     sched._swap_rate_level = "normal"
     sched.stall_reason = ""
+    sched.stall_detail = ""
     sched.stall_time = 0.0
-    sched._last_swap_time = time.time()
+    sched._last_swap_time = time.monotonic()  # the scheduler stamps swaps on this clock
     # Cooldown lookup is sync, not async.
-    sched._get_swap_cooldown = lambda: 0.1
+    sched._get_swap_cooldown = lambda: 5.0
     # Async methods used by /broker/unload, /drain, /resume.
     sched.unload_model_admin = AsyncMock(return_value=("unloaded", {"model": "test"}))
     sched.drain = AsyncMock(return_value=None)
@@ -431,6 +488,9 @@ def _build_scheduler_stub() -> AsyncMock:
     # objects so acquire()/snapshot()/force() behave, not AsyncMock coroutines.
     sched.swap_brake = SwapBrake(SwapBrakeConfig())
     sched.load_serializer = asyncio.Semaphore(1)
+    # Strain governor (ADR-012): a real object so snapshot()/shed_retry_after()
+    # return concrete values on /broker/status + admission, not AsyncMock coroutines.
+    sched.strain_governor = StrainGovernor(StrainGovernorConfig())
     return sched
 
 
@@ -439,6 +499,7 @@ def _build_vram_tracker_stub() -> AsyncMock:
     vram = AsyncMock(name="StubVRAMTracker")
     vram.get_loaded_models = AsyncMock(return_value=[])
     vram.can_load_model = AsyncMock(return_value=(True, "ok"))
+    vram.ollama_is_gone = lambda after=0.0: False  # sync, not async
     vram.close = AsyncMock(return_value=None)
     return vram
 
@@ -459,6 +520,7 @@ def _build_process_monitor_stub() -> Any:
     from unittest.mock import MagicMock
 
     monitor = MagicMock(name="StubProcessMonitor")
+    monitor.is_healthy = True
     monitor.status = MagicMock()
     monitor.status.model_dump.return_value = {
         "ollama_healthy": True,

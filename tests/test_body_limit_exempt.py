@@ -1,11 +1,12 @@
-"""ESTATE finding 1: local model-import uploads must pass through the broker.
+"""Local model-import uploads must pass through the broker.
 
-Importing a multi-GB GGUF runs ``ollama create``, which PUTs the blob to
+Importing a multi-GB GGUF runs ``ollama create``, which sends the file to
 ``/api/blobs/sha256:…``. BASTION's request-body cap used to reject that upload
 with 413, forcing operators to stop the broker for every import. These paths
-are now exempt from the cap, and PUT uploads are *streamed* straight through
+are now exempt from the cap, and uploads are *streamed* straight through
 instead of buffered — so the broker never spikes RSS by gigabytes (an OOM on
-the very process meant to keep the host alive).
+the very process meant to keep the host alive). ``test_upload_memory.py`` drives
+the same path with a real app and client.
 """
 
 from __future__ import annotations
@@ -58,8 +59,9 @@ class TestBodyLimitExemptConfig:
 
 class TestLargeBlobUploadStreams:
     @pytest.mark.asyncio
-    async def test_large_blob_put_streams_not_413(self) -> None:
-        """A blob PUT larger than the cap routes to the streaming-upload path,
+    @pytest.mark.parametrize("method", ["PUT", "POST"])
+    async def test_large_blob_streams_not_413(self, method: str) -> None:
+        """A blob larger than the cap routes to the streaming-upload path,
         not the 413 branch, and never buffers the body."""
         cfg = BrokerConfig()
         cfg.proxy.max_request_body_bytes = 8  # tiny cap → any real blob exceeds it
@@ -68,7 +70,7 @@ class TestLargeBlobUploadStreams:
         sentinel = object()
         proxy._stream_upload_passthrough = AsyncMock(return_value=sentinel)
 
-        req = _make_request("/api/blobs/sha256:deadbeef", "PUT", b"x" * 1024)
+        req = _make_request("/api/blobs/sha256:deadbeef", method, b"x" * 1024)
         result = await proxy.handle_request(req)
 
         assert result is sentinel
@@ -83,6 +85,7 @@ class TestLargeBlobUploadStreams:
 
         class _FakeStream:
             status_code = 200
+            headers: dict[str, str] = {}
 
             async def __aenter__(self):
                 return self
@@ -95,7 +98,7 @@ class TestLargeBlobUploadStreams:
 
         captured: dict = {}
 
-        def _stream(method, url, content, headers):
+        def _stream(method, url, content, headers, timeout):
             captured.update(method=method, url=url, content=content)
             return _FakeStream()
 
@@ -139,16 +142,43 @@ class TestNonExemptStillCapped:
         assert result.status_code == 413
 
     @pytest.mark.asyncio
-    async def test_create_body_exempt_from_cap(self) -> None:
-        """POST /api/create with an over-cap body is exempt (not 413); it stays
-        on the normal passthrough path."""
+    async def test_a_body_that_says_it_is_too_large_is_not_read(self) -> None:
+        """Reading 200 MB first, to refuse it then, is the memory the cap is there to save."""
         cfg = BrokerConfig()
         cfg.proxy.max_request_body_bytes = 8
         proxy = OllamaProxy(cfg)
-        proxy._handle_passthrough = AsyncMock(return_value=object())
+        req = _make_request(
+            "/api/generate", "POST", b"y" * 100, headers={"content-length": "100"},
+        )
+        result = await proxy.handle_request(req)
+        assert result.status_code == 413
+        assert "100 bytes" in json.loads(result.body)["error"]
+        req.body.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("length", ["", "8", "-1", "abc", "\u0661\u0662\u0663", "9" * 5000])
+    async def test_control_other_lengths_are_judged_on_the_body(self, length: str) -> None:
+        cfg = BrokerConfig()
+        cfg.proxy.max_request_body_bytes = 8
+        proxy = OllamaProxy(cfg)
+        req = _make_request(
+            "/api/generate", "POST", b"y" * 100, headers={"content-length": length},
+        )
+        assert (await proxy.handle_request(req)).status_code == 413
+        assert req.body.await_count + req.stream.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_create_body_exempt_from_cap(self) -> None:
+        """POST /api/create with an over-cap body is exempt (not 413). No limit
+        means it must be streamed too: read first, it could take any amount."""
+        cfg = BrokerConfig()
+        cfg.proxy.max_request_body_bytes = 8
+        proxy = OllamaProxy(cfg)
+        proxy._stream_upload_passthrough = AsyncMock(return_value=object())
 
         req = _make_request("/api/create", "POST", b"y" * 1024)
         result = await proxy.handle_request(req)
 
         assert getattr(result, "status_code", None) != 413
-        proxy._handle_passthrough.assert_awaited_once()
+        proxy._stream_upload_passthrough.assert_awaited_once()
+        req.body.assert_not_awaited()

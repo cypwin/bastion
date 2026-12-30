@@ -22,6 +22,8 @@ convergence tests) still override this default within their own ``with`` block.
 """
 from __future__ import annotations
 
+import errno
+import socket
 from unittest.mock import AsyncMock
 
 import pytest
@@ -52,3 +54,26 @@ def _isolate_bastion_data_dir(tmp_path, monkeypatch):
     ``bastion.paths.data_dir()`` and is re-read on every call.
     """
     monkeypatch.setenv("BASTION_DATA_DIR", str(tmp_path / "bastion-data"))
+
+
+# The usual ports of BASTION and of the Ollama behind it.
+_LIVE_PORTS = (11434, 11435)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_ollama(request, monkeypatch):
+    """Answer for the Ollama of this machine as if there were none.
+
+    A test that forgets to replace a call would otherwise ask the real one, and its result
+    would depend on what is loaded there. The end-to-end tests want the real one.
+    """
+    if request.node.get_closest_marker("e2e"):
+        return
+    connect = socket.socket.connect
+
+    def refuse(self, address):
+        if isinstance(address, tuple) and address[1] in _LIVE_PORTS:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "no live Ollama in the tests")
+        return connect(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", refuse, raising=False)

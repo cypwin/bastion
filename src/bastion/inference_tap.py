@@ -1,17 +1,16 @@
 """Inference-native stream tap (spec Section 5.4).
 
 A single :class:`InferenceTapCollector` instance is captured per request by the
-proxy's inference streaming generator (``_stream_response.generate()``). It is an
-**O(1) tap**: ``on_chunk`` parses one small JSON object per NDJSON chunk and
-returns immediately — it never buffers the stream, and the proxy keeps yielding
-each chunk before and after the parse. Only the final ``done:true`` chunk carries
-Ollama's token accounting; every other chunk is ignored.
+proxy's inference streaming generator (``_stream_response.generate()``). It never
+holds the stream back: the proxy yields each chunk as it arrives, and the tap
+only looks. A network chunk is not a line: one can hold several NDJSON lines, or
+end in the middle of one. So the tap splits on newlines and keeps the unfinished
+tail (its own copy) until the rest arrives. Only the final ``done:true`` line
+carries Ollama's token accounting; every other line is ignored.
 
-This module centralizes the token extraction that previously lived inline in
-``proxy._extract_streaming_tokens`` (which captured only ``prompt_eval_count``
-and ``eval_count``) and EXTENDS it to also capture ``eval_duration`` and
-``prompt_eval_duration`` so tokens/sec can be computed. Ollama reports durations
-in **nanoseconds**, so they are divided by ``1e9`` to obtain seconds.
+It captures the two token counts and the two durations, so tokens/sec can be
+computed. Ollama reports durations in **nanoseconds**, so they are divided by
+``1e9`` to obtain seconds.
 
 Derived signals (all model-agnostic — whatever model and counts Ollama returns
 for any model the user runs are used as-is):
@@ -41,6 +40,10 @@ from bastion import metrics
 
 # Ollama reports prompt_eval_duration / eval_duration in nanoseconds.
 _NS_PER_S = 1_000_000_000.0
+
+# Give up on a line longer than this. Ollama's last line on /api/generate lists
+# the context as token numbers, so a long context makes it a megabyte or more.
+_MAX_LINE_BYTES = 32 * 1024 * 1024
 
 
 def _rate(count: int | None, duration_ns: int | None) -> float | None:
@@ -85,22 +88,47 @@ class InferenceTapCollector:
     # raw accounting (e.g. token-count response headers).
     done_fields: dict[str, Any] = field(default_factory=dict)
 
+    # The start of a line whose end has not arrived yet.
+    _partial: bytearray = field(default_factory=bytearray, repr=False)
+
     # ------------------------------------------------------------------ ingest
 
     def on_chunk(self, chunk: bytes | str, now: float | None = None) -> None:
-        """Tap a single streaming chunk. O(1); never buffers.
+        """Tap a single streaming chunk; the caller has it back at once.
 
-        Records the first-chunk time on the first non-empty chunk, then attempts
-        to parse the chunk as the final ``done:true`` object. Non-final, empty,
-        and unparseable chunks are ignored without mutating the captured fields.
+        Records the first-chunk time on the first non-empty chunk, then looks for
+        the final ``done:true`` object among the lines the chunk completes.
+        Non-final, empty and unparseable lines are ignored without changing the
+        captured fields.
         """
-        if now is not None and self.first_chunk_time is None and chunk:
+        if not chunk:
+            return
+        if now is not None and self.first_chunk_time is None:
             self.first_chunk_time = now
 
-        data = self._loads(chunk)
-        if data is None or not data.get("done"):
-            return
-        self._capture_done(data)
+        partial = self._partial
+        searched = len(partial)
+        partial += chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+        end = partial.rfind(b"\n", searched)
+        if end >= 0:
+            for line in bytes(partial[:end]).split(b"\n"):
+                self._on_line(line)
+            del partial[: end + 1]
+        # The last line may come without a newline. A tail that ends in "}" but is
+        # not a whole object yet fails to parse and stays.
+        if partial[-1:] == b"}" and self._on_line(bytes(partial)):
+            partial.clear()
+        if len(partial) > _MAX_LINE_BYTES:
+            partial.clear()  # what follows, up to the newline, then fails to parse
+
+    def _on_line(self, line: bytes) -> bool:
+        """Take one line; return whether it was a whole JSON object."""
+        data = self._loads(line)
+        if data is None:
+            return False
+        if data.get("done"):
+            self._capture_done(data)
+        return True
 
     def on_complete_response(self, resp_json: dict[str, Any]) -> None:
         """Non-streaming path: feed the already-parsed full response JSON."""
@@ -108,20 +136,6 @@ class InferenceTapCollector:
             self._capture_done(resp_json)
 
     # --------------------------------------------------------------- accessors
-
-    @property
-    def eval_duration_s(self) -> float | None:
-        """Decode duration in seconds (ns / 1e9), or ``None`` if absent."""
-        if self.eval_duration_ns is None:
-            return None
-        return self.eval_duration_ns / _NS_PER_S
-
-    @property
-    def prompt_eval_duration_s(self) -> float | None:
-        """Prefill duration in seconds (ns / 1e9), or ``None`` if absent."""
-        if self.prompt_eval_duration_ns is None:
-            return None
-        return self.prompt_eval_duration_ns / _NS_PER_S
 
     @property
     def decode_tps(self) -> float | None:

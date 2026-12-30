@@ -1,6 +1,6 @@
 """Tests for the extended ``GPUBackend`` status query (T3-backend).
 
-Covers spec ``docs/design/specs/2026-06-19-observability-expansion.md`` Section
+Covers the observability design, section
 5.1: ``NvidiaBackend.query_status()`` extends its single async ``nvidia-smi
 --query-gpu`` call from 5 to 16 fields and populates the eleven new
 ``GPUStatus`` fast-path fields with per-field ``_safe_int``/``_safe_float``

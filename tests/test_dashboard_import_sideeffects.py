@@ -1,7 +1,7 @@
 """Importing the dashboard package (and its submodules) must be side-effect-free.
 
-Regression guard for the argv-parsing entrypoint introduced in commit acd8f65:
-``bastion.dashboard.__main__`` ran ``main()`` at module scope, so merely
+Regression guard for the argv-parsing entrypoint:
+``bastion.dashboard.__main__`` once ran ``main()`` at module scope, so merely
 *importing* it parsed ``sys.argv`` and could call ``sys.exit()`` / print usage.
 That bites any code (tests, Phase 3 panels) that imports the package under a
 foreign ``argv``.

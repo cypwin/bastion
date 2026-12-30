@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Mondays. The packages this one builds on change without a push here.
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -24,7 +30,8 @@ jobs:
       - name: Install dependencies
         # -c constraints.txt pins the known-good closure so CI reproduces the
         # env where the suite is green (interim; uv/pip-tools lockfile to follow).
-        run: pip install -e ".[dev,dashboard,a2a,metrics,persistence]" -c constraints.txt
+        # hatchling lets the tests build a source package and look inside it.
+        run: pip install -e ".[dev,dashboard,metrics,persistence]" hatchling -c constraints.txt
 
       - name: Lint
         run: ruff check src/ tests/
@@ -34,19 +41,85 @@ jobs:
         # fails the build on any per-PID/per-id label in metrics.py.
         run: python scripts/check_metric_cardinality.py
 
+      - name: Publish lint
+        # Session numbers, bare commit ids and other shorthand that means nothing
+        # to a reader. The list of private names is not in the repository, so here
+        # only the general patterns run.
+        run: python scripts/doc-publish-lint.py
+
       - name: Type check
         run: mypy src/bastion --ignore-missing-imports --no-strict-optional
 
       - name: Test
-        # Coverage gate ratchet across the test campaign:
-        #   Phase 0  (CI hardening)     : 58 — honest floor, prevents regression
-        #   Phase 1  (P1 fills)         : 64
-        #   Phase 2  (dashboard)        : 78
-        #   Phase 3  (behavioral depth) : 79 — current actual ~79.9%
-        # Future work raises this further as server.py /a2a/* and the
-        # remaining dashboard collectors get exercised.
-        run: pytest tests/ -v --ignore=tests/test_e2e_stress.py --cov=src/bastion --cov-report=term-missing --cov-fail-under=79
+        # The gate sits a little under the real figure, so that lost tests show.
+        run: pytest tests/ -v --ignore=tests/test_e2e_stress.py --cov=src/bastion --cov-report=term-missing --cov-fail-under=90
 
       - name: Test bastion-client package
         working-directory: clients/bastion-client
         run: pip install -e . && pytest tests/ -v
+
+  newest-packages:
+    # The same tests on what `pip install` brings today: no pins. A new release of
+    # another project can break this job. That must not hold up a push, so there it only
+    # shows; the weekly run fails, so that somebody hears of it.
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ github.event_name != 'schedule' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.14 is only tried here until it has passed.
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install without the pins
+        run: |
+          pip install -e ".[dev,dashboard,metrics,persistence]" hatchling
+          pip list
+
+      - name: Test
+        run: pytest tests/ -q --ignore=tests/test_e2e_stress.py
+
+  first-run:
+    # What `pip install bastion-broker` gives a stranger: the built wheel, in an
+    # environment with nothing else, on a machine with no GPU and no Ollama.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the wheel
+        run: |
+          pip install build
+          python -m build --wheel
+
+      - name: Install only the wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/pip" install dist/*.whl
+
+      - name: Walk the first run
+        working-directory: ${{ runner.temp }}
+        run: clean/bin/python "$GITHUB_WORKSPACE/scripts/check_wheel_first_run.py"
+
+  docker-image:
+    # Builds the image the compose files run, runs `bastion --validate` in it, and starts
+    # it without a key and with one. The runner has no GPU and no Ollama, and needs none.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the image
+        run: docker build -t bastion:ci .
+
+      - name: Check the image
+        run: python3 scripts/check_docker_image.py bastion:ci

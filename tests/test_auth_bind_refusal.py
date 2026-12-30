@@ -46,6 +46,9 @@ def test_public_enabled_without_credential_is_refused():
     # isolated config dir → no token file present
     err = public_bind_auth_error(AuthConfig(enabled=True), "0.0.0.0")
     assert err is not None and "Refusing to start" in err
+    # Auth is on already, so the way out is a key, in either of its two forms.
+    assert "BASTION_API_KEYS" in err and "bastion init" in err
+    assert "auth.enabled" not in err
 
 
 def test_public_enabled_with_token_is_allowed():

@@ -5,6 +5,291 @@ All notable changes to BASTION are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.7.0] - 2026-12-24
+
+### Upgrading from 0.6.0
+
+```bash
+pip install --upgrade bastion-broker
+bastion --validate
+```
+
+`--validate` says what would stop the start, which settings do nothing and which models
+don't fit. Then restart the broker and the dashboard together. A config from 0.6.0 still
+loads, except for the cases under "If BASTION does not start".
+
+#### Requests that worked and are refused now
+
+- **A model larger than the memory budget gets a 503, on `/v1` as well.** 0.6.0 passed
+  `/v1` straight to Ollama. The budget now also keeps `gpu.headroom_gb` free, 6 GB by
+  default, so it is smaller for `/api` too. The code is `vram_budget_exceeded`.
+
+  | Card | Room for models in 0.6.0 | In 0.7.0 | Set this under `gpu:` | Room then |
+  |---|---|---|---|---|
+  | 8 GB | 6 GB | 2 GB | `headroom_gb: 2` and `hardware_margin_gb: 1` | 6 GB |
+  | 12 GB | 10 GB | 6 GB | `headroom_gb: 3` | 9 GB |
+  | 16 GB | 14 GB | 10 GB | `headroom_gb: 4` | 12 GB |
+  | 24 GB | 21.6 GB | 18 GB | | |
+  | 32 GB | 28.8 GB | 26 GB | | |
+
+  A model you don't declare is booked at 1.25 times its file size. Paste the output of
+  `bastion --detect-models` into your config, or declare a smaller `vram_gb` for a model
+  that may run partly from RAM.
+- **Some `/v1` requests get a 400 from BASTION:** `n` or `best_of` above 1, `logprobs`, `echo`, several
+  prompts in one request, token lists, and pictures given as a web address.
+- **`proxy.openai_translation: false` sends `/v1` straight to Ollama again.** Then neither
+  the queue nor the budget covers it.
+- **A model loaded with a `keep_alive` of more than an hour is not unloaded for another
+  one, now for `/v1` too.** `OLLAMA_KEEP_ALIVE` counts as well. A second model that doesn't
+  fit beside it gets a 503. Use an hour or less.
+- **A `keep_alive` of 0 makes every request a model load,** and those are now at least 8
+  seconds apart, about five a minute. The end of a large burst gets a 504. A minute or
+  more avoids that.
+- **Other web pages and browser extensions get a 403.** Pages on `localhost` and desktop
+  apps work. If you set `OLLAMA_ORIGINS`, copy its list to `server.allowed_origins`.
+- **With `auth.enabled`, more callers need the key:** other machines on `/a2a` (unless you
+  set `a2a.tokens`) and on `/broker/docs`, and everyone behind a reverse proxy on the same
+  machine. If no key exists yet, only local programs get in, so run `bastion init`.
+- **List your reverse proxy:** `rate_limit.trusted_proxies: ["127.0.0.1"]`. Otherwise all
+  its callers share one rate limit and one lockout. With `auth.enabled` off, the default, a
+  proxy still lets in everyone who reaches it.
+- **`/api/embeddings`, `/v1/messages` and `/v1/responses` get a 503 while the card is too
+  hot, over its power limit or can't be read.** At full load that can happen now and then.
+  Try again after the seconds in `Retry-After`. `/api/embed` waits in line instead.
+
+#### What changes without an error
+
+- **`/v1` requests run with 4,096 tokens of context unless they name a size.** 0.6.0 left
+  that to Ollama. Ollama cuts a longer prompt silently, so raise `default_num_ctx` for the
+  model, and its `vram_gb` with it. For models you don't declare,
+  `request_overrides.default_num_ctx` counts; `null` there leaves the size to Ollama.
+- **`/v1` requests wait in line,** one at a time for each model, whatever
+  `OLLAMA_NUM_PARALLEL` says. After 300 seconds they get a 504
+  (`proxy.queue_timeout_seconds`).
+- **`scheduler.cooldown_seconds` and `vram_gb` weigh more.** The cooldown is now kept, so a
+  value above 8 slows model changes. With a `vram_gb` that is too high, two models that ran
+  side by side may push each other out.
+- **A `gpu-profile.yaml` from an old stress test can only tighten limits.** Its figures were
+  never measured. Run `bastion --stress-test` again, or move the file away.
+- **`POST /broker/preload` no longer keeps a model loaded for good.** It unloads after
+  Ollama's idle time, 5 minutes by default. Preload it again every few minutes to keep it.
+- **A stop ends running answers after 10 seconds**
+  (`scheduler.shutdown_timeout_seconds`). Requests still in line get a 503.
+- **With `persistence` on, rows older than 90 days are deleted at the start.** Set
+  `persistence.keep_days: 0` to keep them.
+
+#### If BASTION does not start
+
+- **The config that 0.6.0 wrote after a `pip install` is still refused.** 0.6.0 did not start
+  on it either, although its own `--init-config` made it. Under `server:`, change
+  `host: "0.0.0.0"` to `"127.0.0.1"`. Or move the file away and run `--init-config` again.
+- **A config that 0.6.0 never read may count now.** `$BASTION_CONFIG_DIR/broker.yaml` is
+  looked for first, and `$XDG_CONFIG_HOME/bastion/broker.yaml` is read too.
+- **Three mistakes now stop the start:** a setting that stands twice in one section, a 0 for
+  `scheduler.max_queue_size` or `scheduler.max_concurrent_dispatches`, and an unknown word
+  for `thrashing_detection.mode` or `telemetry.exporter`.
+
+#### Scripts, monitors and service files
+
+- **Model names are complete in metrics, audit events and `/broker/recent`:**
+  `qwen3:latest`, no longer `qwen3`. Check your graphs and alerts.
+- **`null` means "not known"** for `gpu_is_safe`, `size_vram` and `xid_count_since_start`.
+- **`/broker/readyz` answers 503** also while BASTION drains, the card can't be read or
+  Ollama is not there.
+- **`POST /broker/preload` tells failures apart:** 409 when the model doesn't fit, 503 while
+  the card or the swap limit holds it, 502 when Ollama refuses or is gone, 504 when it takes
+  too long.
+- **Copy the systemd unit again** if you use the old example for the system service; its
+  audit log and database are now in `/var/lib/bastion`. The Docker Compose files need
+  `BASTION_API_KEYS`.
+- **Fan control from the dashboard needs `sudo scripts/install-fan-helper.sh`** from a
+  checkout. Remove the old sudo rule; the script finds it.
+- **Three lines from the 0.6.0 example config log a warning.** Delete `metrics_path`,
+  `scrape_interval_seconds` and `otlp_endpoint_env`; they never did anything.
+
+### Added
+
+- **The OpenAI routes go through the queue.** `/v1/chat/completions`, `/v1/completions` and
+  `/v1/embeddings` get the same line, memory check and swap limit as `/api`. Extra fields
+  that llama.cpp and vLLM clients send, such as `top_k`, work too.
+  `proxy.openai_unscheduled: refuse` closes the other `/v1` routes that run a model.
+- **A token can guard your models and the safety controls.** Set
+  `BASTION_MANAGEMENT_TOKEN_SHA256`, and every pull, push, delete, copy and create, and
+  every restart, drain, resume and brake override, needs the token. That holds for programs
+  on the same machine too. It is off by default.
+- **See what uses the CPU and RAM, and why.** `[c]` in the dashboard lists the busiest
+  programs, with who started them. `bastion diagnose` prints the same in a terminal, also
+  without a broker.
+- **Four warnings about the machine:** a model runs from RAM, RAM is short, the system
+  ended a program for lack of RAM, or another program holds the card's memory.
+- **`--validate` says what will run.** It shows the limits in force, the models that don't
+  fit, and those that get less context than their model file sets.
+- **`gpu.index` chooses the card to watch** when there are several. BASTION watches one
+  card only.
+- **A Protection box in the dashboard** shows what holds model loads back and for how long.
+  `/broker/status` says the same, and gains `gpu_state`, `failed_model_swaps`,
+  `openai_routes` and more.
+- **`--api-key-file` and `BASTION_API_KEY`** for the dashboard and `bastion diagnose`. Every
+  local user can read a key given with `--api-key`.
+- **`docs/configuration.md` lists every setting.** `--init-config` writes a short file with
+  the ten that people change.
+- **More settings:** `a2a.reservation_max_timeout_seconds` limits how long an agent may hold
+  a model, and `scheduler.min_inference_gap_seconds` adds a pause between answers. There is
+  also `bastion --version`.
+
+### Changed
+
+- **New work stops when the card can't be read.** 0.6.0 took a failed `nvidia-smi` for a
+  safe card and went on for about half a minute. Now two failed readings in a row pause new
+  work, and one stops a model load. After an NVIDIA driver update that lasts until you
+  reboot. `gpu.hardware_gate_fail_mode: open` runs without readings.
+- **The card gets short rests under steady work.** After 30 seconds without a break, BASTION
+  holds the next request for half a second, about every 20 seconds.
+  `scheduler.strain_governor.enabled: false` turns that off.
+- **While requests wait, the card is read about once a second,** no longer 8 to 18 times. A
+  card that is lost or too hot may be noticed up to a second later. A model load still takes
+  its own reading.
+- **The dashboard's first line says whether work flows, and if not, why:** WORKING, WAITING,
+  STOPPED or NO BROKER. Alerts come right below it, and every dialog starts on Cancel.
+- **The dashboard's fan curve only runs the fan faster than the card would.** The card gets
+  its fan back when a reading is missing, a write fails or you quit. With several cards or a
+  broker elsewhere the curve is off.
+- **Requests may be up to 100 MB,** no longer 10 (`proxy.max_request_body_bytes`). A chat
+  sends its pictures again with every turn.
+- **Config mistakes are named.** A misspelled key gets a likely correction, and a setting
+  without effect is listed, at the start and by `--validate`. An error is one sentence, no
+  longer a traceback.
+- **`bastion --stress-test` writes only what it measured.** It copied limits from a table
+  before. It now writes the swap rate the card held, and only if it found a limit.
+- **`persist_queue` no longer runs old requests after a restart.** The log names what was
+  waiting.
+- **The Docker example starts on the first try, and only with a key.** Ollama has no port on
+  the host there. The container's user has the fixed number 999.
+- **The base install brings `psutil`, and the `a2a` extra installs nothing.** Without
+  `psutil`, 0.6.0 logged an error every two seconds. The interface for agents is built in.
+- **Metrics keep to fixed labels.** Made-up paths and models count as `other`, and
+  `bastion_request_duration_seconds` runs to the last byte. `bastion_a2a_queue_depth` is
+  gone; nothing ever set it.
+- **BASTION is not described as a cure for crashes.** The machine it was written for rebooted
+  again with BASTION running, and the cause is not known. The README and
+  `docs/crash-prevention.md` say what the logs show.
+- **`bastion-client` sends a key and no longer repeats a slow request.** Install it from a
+  checkout; it is not on PyPI.
+
+### Fixed
+
+#### Requests and answers
+
+- **Half an answer no longer looks like a whole one.** When Ollama's answer breaks off, a
+  `/v1` client now gets an error before the end.
+- **`/v1` answers stream.** 0.6.0 wrapped them in one piece of JSON with status 200, on
+  `/v1/messages` and `/v1/responses` too, so coding agents showed nothing.
+- **Work ends with its client.** A request whose client had gone still ran to its end, and a
+  client that stopped reading could block everyone for six minutes. A long stream no longer
+  loses its model halfway.
+- **A mistyped model name no longer unloads the model in use.** A model that isn't installed
+  gets Ollama's 404 at once. `ollama stop` and `ollama rm` unload nothing else either.
+- **One broken model no longer shuts out the others.** Five errors in a row used to block
+  every program for half a minute. Now only a failed connection to Ollama counts.
+- **Without Ollama a request is refused within seconds,** with what to do. An answer that
+  takes too long gets a 504 that names the setting. Work goes on soon after Ollama is back.
+- **What Ollama answers arrives as it was sent.** A failed `ollama pull` without streaming is
+  an error again, and `HEAD` requests work. A wrong type of field is a 400, no longer a 500.
+- **Field names count in any case, and `null` counts as not set,** as in Ollama. Requests
+  from C# programs and from LangChain missed BASTION's defaults.
+- **Large downloads and imports go through.** They have no time limit, and a model file is no
+  longer read into memory first.
+
+#### Models and memory
+
+- **Every model load by a request in the queue counts as a swap,** except one that only a new
+  `num_ctx` causes. Loads after Ollama had dropped a model by itself went unchecked before.
+- **A model that doesn't fit is refused every time,** or waits with the reason. It used to be
+  loaded on the third try when another program held the memory.
+- **Making room unloads no more than it has to.** An unload gets time to show, and a failed
+  reading or a card that is too hot stops the unloading.
+- **A nearly full card no longer holds up the model that fills it.** Above 95 % of the card's
+  memory every request waited, until Ollama dropped the model by itself.
+- **The swap limit can't stay shut for good.** After a long pause with work in the queue, no
+  model was loaded any more until a restart.
+- **Two large models used in turn are both served.** One was refused as too large after about
+  three rounds.
+- **A loaded model counts for at least its declared size,** or its file size. Ollama's figure
+  can be far too low.
+- **Two spellings of a model are one model.** `qwen3` and `qwen3:latest` counted as a swap on
+  every call.
+- **`total_vram_gb: 0` finds the size of the card.** With that line from the example, 0.6.0
+  worked with 0 GB. A card that can't be read at the start is measured later.
+- **A busy model gets its next request at once,** and Ollama's cloud models don't wait for the
+  card.
+
+#### Start, stop and service
+
+- **The first start after `pip install` works.** `--init-config` writes a config that listens
+  on this machine only.
+- **A start that can't work says why in one sentence,** as when Ollama still has port 11434.
+  `--validate` says the same.
+- **`--detect-models` prints a section you can paste as it is.** It asks the Ollama that your
+  config names, and books what the broker would book.
+- **A stop no longer hangs.** 0.6.0 worked through its whole queue first.
+- **A proxy in the environment no longer breaks BASTION.** With `http_proxy` set, 0.6.0 sent
+  prompts to that proxy.
+- **A long model load no longer makes systemd restart the broker.** The example units start
+  after the documented steps, and stop trying when they can't.
+- **`--host` and `--port` count everywhere,** also for the checks on who may connect.
+- **`telemetry` and `audit.content_hashing: false` work.** Neither had any effect.
+- **A drained broker says so, and why.** `/broker/health` called it healthy. The watchdog no
+  longer lifts a drain that you set.
+
+#### Agents (A2A)
+
+- **An agent's task ends when it is cancelled, refused or done,** and frees the card then.
+  With `persistence` on, its result can be read, also after a restart; 0.6.0 lost it.
+- **A batch takes the same rests as single requests,** and keeps its finished answers when
+  Ollama stops.
+- **A model that an agent keeps no longer blocks the others.** While a big model waited for
+  its place, small ones that fit beside it waited too, for up to five minutes.
+- **`preload` loads the model,** any that is installed. A lease ends after a minute without a
+  heartbeat or a request.
+
+#### Dashboard and guides
+
+- **Fan control works with current NVIDIA drivers,** and a refused write is no longer reported
+  as done. A speed picked in `[f]` is now the least the curve asks for, and with the curve
+  off it stays.
+- **`[p]` lists the installed models, and `[g]` ends the program you picked or nothing.** `[p]`
+  always said that there was nothing to load.
+- **The Safety row, the limits and the memory figures come from the broker.** The row always
+  said OK. An answer that can't be read no longer ends the dashboard.
+- **The setup guides work in the order they are written.** They leave your own Ollama settings
+  alone, start with a try that changes nothing, and end with the way back.
+
+### Security
+
+- **A web page can no longer unload your model.** A picture tag on any page was enough. On a
+  network address, a page whose name was made to point at your machine now needs the key.
+- **A request through a reverse proxy is not local.** With the nginx example from the old
+  security guide, its callers got in without a key although `auth.enabled` was on. A made-up
+  `X-Forwarded-For` no longer escapes the rate limit or the lockout either.
+- **`auth.enabled` without a key lets nobody in from outside.** Until `bastion init` had run,
+  it let everyone in. The agent routes and `/broker/docs` now ask for the key too.
+- **The port no longer hands out command lines or prompts.** `/broker/processes` could show a
+  key in a program's title. `/broker/status` showed prompts at audit tier 3.
+- **Log, database and new configs are private to your account.** The audit log became readable
+  for every local user when it rotated. Run `chmod 600` on an older config with keys in it.
+- **`persist_queue` no longer stores prompts.** The next start with `persistence` on
+  clears those that 0.6.0 stored. If you switched it off, remove `bastion.db` yourself.
+- **The fan helper no longer needs sudo rights on files you can edit.** The old rule gave root
+  to any program running as you. `sudo scripts/install-fan-helper.sh --scan-legacy` finds it.
+- **A restart from the dashboard runs no Python files from the current folder.** A `queue.py`
+  there used to run in place of BASTION's own.
+- **BASTION's key is no longer passed on to Ollama.**
+- **A name sent by a client can't write into the log or control the dashboard's terminal.**
+- **Paths and `Host` headers must be in plain form,** or get a 400. A doubled slash, or one at
+  the end, is redirected. `/v1/models` can only be read.
+
 ## [0.6.0] - 2026-08-07
 
 First stable release. Consolidates the ADR-006 authentication model, the
@@ -180,6 +465,9 @@ honestly (n=1) in the README and `docs/crash-prevention.md`.
   `auth.require_auth_loopback: true`; repeated failures trip a per-IP 30s
   lockout (`auth.lockout`). **A non-loopback bind refuses to start while
   auth is disabled** — the fatal error includes the remediation.
+  *Correction, 2026-12-24: the broker does not check the owner or the mode of the token
+  file. `bastion init` creates it with mode 0600, but a file that other accounts can read
+  is not refused. If yours was ever open to them, run `bastion init --rotate`.*
 - **Default bind is now loopback-only** (`server.host: "127.0.0.1"`). LAN
   exposure is a deliberate, auth-gated decision instead of the default.
 - **DNS-rebinding guard.** Requests with a foreign `Host` header are

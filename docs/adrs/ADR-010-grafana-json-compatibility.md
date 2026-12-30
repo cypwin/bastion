@@ -1,14 +1,22 @@
 # ADR-010: Grafana JSON compatibility — schema-validated CI fixtures, pinned-compose for dev, drop-on-breakage policy
 
-**Status:** Accepted (v0.5 ship-blocker for any `dashboards/grafana/*.json`)
+**Status:** Never built. Accepted on 2026-05-19 as a condition for shipping any `dashboards/grafana/*.json`
 **Date:** 2026-05-19
 **Deciders:** BASTION maintainer
 
+> **Status on 24 December 2026: BASTION ships no Grafana dashboard, and nothing here was
+> built.** There is no `dashboards/` folder, no test of Grafana files and no compose file for
+> Grafana. What exists is the source for one: the Prometheus metrics at `/broker/metrics`,
+> listed in the [API guide](../api.md#get-brokermetrics). You can build your own panels on
+> them. If a dashboard is ever shipped, this record says how it has to be tested.
+>
+> For a new reader: Grafana draws dashboards from JSON files and changes their format over
+> time. This record asked how shipped files would be kept from breaking unnoticed. "Vision
+> C" was the plan to use Grafana ([index](README.md#words-in-the-older-records)).
+
 ## Context
 
-Vision C (v0.4) ships Grafana JSON in-tree at `dashboards/grafana/*.json`. A failure-mode review raised an unambiguous concern:
-
-> *"Shipping [Grafana JSON] in-tree without a CI-enforced compatibility fixture guarantees that `dashboards/grafana/*.json` silently stops rendering within two Grafana minor releases."*
+Vision C (v0.4) ships Grafana JSON in-tree at `dashboards/grafana/*.json`. The design review raised a clear concern: files shipped without an automatic test against Grafana would stop rendering within about two of its minor releases, and nobody would notice.
 
 The mechanism: Grafana evolves dashboard JSON shape across minor releases. Panel-plugin renames, query-shape changes, deprecated JSON keys silently dropped. Without compatibility validation, the dashboards in-tree become a slowly-rotting artifact. Operators who installed BASTION 6 months ago run a Grafana version that no longer renders BASTION's dashboards. Nobody files a bug because nobody is paid to maintain JSON they didn't write.
 
@@ -22,9 +30,7 @@ Three credible compatibility approaches:
 
 **(c) Drop in-tree, provide provisioning guide:** Ship a markdown guide showing operators how to construct equivalent dashboards in their own Grafana instance.
 
-The falsifiable guardrail from the design review:
-
-> *"5. Grafana CI fixture fails >1×/quarter. Drop JSON in-tree; ship provisioning guide instead."*
+The design review also set a limit: if that test fails more than once a quarter, drop the files and ship a guide instead.
 
 This implies the preferred state is (b), with (c) as the drop-on-breakage fallback.
 

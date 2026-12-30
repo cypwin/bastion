@@ -38,6 +38,7 @@ def _make_request(
     req.method = "POST"
     req.body = AsyncMock(return_value=json.dumps(body).encode())
     req.headers = headers if headers is not None else {"user-agent": "test-client/1.0"}
+    req.headers = {**req.headers, "content-length": str(len(json.dumps(body).encode()))}
     return req
 
 
@@ -56,6 +57,7 @@ class _FakeStream:
 
     def __init__(self, status_code: int = 200, chunks: list[bytes] | None = None):
         self.status_code = status_code
+        self.headers: dict[str, str] = {}
         self._chunks = chunks if chunks is not None else [b'{"done": true}\n']
 
     async def __aenter__(self):

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -38,6 +39,7 @@ from bastion.dashboard.modals import (
     HelpModal,
     ModelSelectModal,
 )
+from bastion.hostproc import machine_fingerprint
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -55,6 +57,7 @@ def _stub_client() -> MagicMock:
     client.get_watchdog = AsyncMock(return_value={})
     client.get_counters = AsyncMock(return_value={})
     client.get_thrashing = AsyncMock(return_value={})
+    client.fetch_catalog = AsyncMock(return_value={"models": [], "installed_models": []})
     client.post_preload = AsyncMock(return_value={"status": "loaded"})
     client.post_unload = AsyncMock(return_value={"status": "unloaded"})
     client.post_drain = AsyncMock(return_value={"status": "draining"})
@@ -127,6 +130,7 @@ async def _mounted_dashboard(
 
     async with app.run_test() as pilot:
         app._last_data = last_data
+        app._fan_was_released = True  # the card surely runs its own fan
         # Patch push_screen now (it's set up on the App instance after mount).
         app.push_screen = runner  # type: ignore[assignment]
         app._notifications = notifications  # type: ignore[attr-defined]
@@ -159,45 +163,88 @@ async def test_action_preload_no_broker_data_notifies() -> None:
         assert any("No broker data" in m for m in msgs)
 
 
-async def test_action_preload_no_candidates_notifies() -> None:
-    async with _mounted_dashboard(
-        last_data={"available_models": [], "loaded_models": []}
-    ) as (app, _pilot, runner):
-        app.action_preload()
-        assert runner.pushed == []
-        assert any(
-            "No models available" in n["message"] for n in app._notifications
-        )
+def _catalog(
+    installed: list[str] | None, loaded: Sequence[str] = (), registered: Sequence[str] = (),
+) -> dict[str, Any]:
+    return {
+        "models": [{"name": n, "currently_loaded": n in loaded} for n in registered],
+        "loaded_models": list(loaded),
+        "installed_models": installed,
+    }
 
 
-async def test_action_preload_success_calls_client() -> None:
+@pytest.mark.parametrize(
+    ("catalog", "words"),
+    [
+        (_catalog([]), "no models installed"),
+        (_catalog(["a:1"], loaded=["a:1"]), "already loaded"),
+        (_catalog(None), "could not be listed"),
+    ],
+)
+async def test_action_preload_no_candidates_says_why(catalog: dict, words: str) -> None:
     client = _stub_client()
-    client.post_preload = AsyncMock(return_value={"status": "loaded"})
-    async with _mounted_dashboard(
-        last_data={
-            "available_models": ["qwen3:14b", "llama3.1:8b"],
-            "loaded_models": [],
-        },
-        client=client,
-    ) as (app, _pilot, runner):
+    client.fetch_catalog = AsyncMock(return_value=catalog)
+    async with _mounted_dashboard(last_data={"state": "running"}, client=client) as (
+        app, _pilot, runner,
+    ):
+        app.action_preload()
+        await _drain_workers(app)
+        assert runner.pushed == []
+        assert any(words in n["message"] for n in app._notifications), app._notifications
+
+
+async def test_action_preload_offers_installed_models_that_are_not_loaded() -> None:
+    client = _stub_client()
+    client.fetch_catalog = AsyncMock(return_value=_catalog(
+        ["qwen3:14b", "llama3.1:8b", "new:1b"], loaded=["llama3.1:8b"], registered=["gone:7b"],
+    ))
+    async with _mounted_dashboard(last_data={"state": "running"}, client=client) as (
+        app, _pilot, runner,
+    ):
         runner.next_value = "qwen3:14b"
         app.action_preload()
         await _drain_workers(app)
-        client.post_preload.assert_awaited_once_with("qwen3:14b")
-        assert any("Preload" in n["message"] for n in app._notifications)
+        await _drain_workers(app)
         assert isinstance(runner.pushed[0], ModelSelectModal)
+        assert runner.pushed[0].model_list == ["new:1b", "qwen3:14b"]
+        client.post_preload.assert_awaited_once_with("qwen3:14b")
+
+
+async def test_action_preload_falls_back_to_the_registry_when_ollama_cannot_be_asked() -> None:
+    client = _stub_client()
+    client.fetch_catalog = AsyncMock(return_value=_catalog(
+        None, loaded=["b:1"], registered=["a:1", "b:1"],
+    ))
+    async with _mounted_dashboard(last_data={"state": "running"}, client=client) as (
+        app, _pilot, runner,
+    ):
+        app.action_preload()
+        await _drain_workers(app)
+        assert runner.pushed[0].model_list == ["a:1"]
 
 
 async def test_action_preload_cancelled_no_client_call() -> None:
     client = _stub_client()
-    async with _mounted_dashboard(
-        last_data={"available_models": ["qwen3:14b"], "loaded_models": []},
-        client=client,
-    ) as (app, _pilot, runner):
+    client.fetch_catalog = AsyncMock(return_value=_catalog(["qwen3:14b"]))
+    async with _mounted_dashboard(last_data={"state": "running"}, client=client) as (
+        app, _pilot, runner,
+    ):
         runner.next_value = ""  # cancel
         app.action_preload()
         await _drain_workers(app)
         client.post_preload.assert_not_called()
+
+
+async def test_action_preload_names_the_cause_when_the_broker_does_not_answer() -> None:
+    client = _stub_client()
+    client.fetch_catalog = AsyncMock(side_effect=RuntimeError("connection refused"))
+    async with _mounted_dashboard(last_data={"state": "running"}, client=client) as (
+        app, _pilot, runner,
+    ):
+        app.action_preload()
+        await _drain_workers(app)
+        assert runner.pushed == []
+        assert any("connection refused" in n["message"] for n in app._notifications)
 
 
 async def test_do_preload_error_response_warning() -> None:
@@ -334,6 +381,21 @@ async def test_do_drain_unknown_status_warning() -> None:
         assert any(n["severity"] == "warning" for n in msgs)
 
 
+async def test_do_drain_resume_surfaces_override_warning() -> None:
+    """Resuming through a live watchdog fault says so, at warning severity."""
+    client = _stub_client()
+    client.post_resume = AsyncMock(return_value={
+        "status": "running",
+        "warning": "resumed during a watchdog fault: GPU lockup",
+    })
+    async with _mounted_dashboard(client=client) as (app, _pilot, _runner):
+        await app._do_drain(current_state="draining")
+        msgs = app._notifications
+        assert any(
+            "GPU lockup" in n["message"] and n["severity"] == "warning" for n in msgs
+        )
+
+
 async def test_do_drain_exception_error_severity() -> None:
     client = _stub_client()
     client.post_drain = AsyncMock(side_effect=RuntimeError("oops"))
@@ -359,6 +421,26 @@ async def test_action_help_pushes_help_modal() -> None:
 # ---------------------------------------------------------------------------
 # action_fan_control
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _fan_that_follows_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One reading shows the card's choice. A real fan first has to settle."""
+    monkeypatch.setattr("bastion.dashboard.app._FAN_SETTLES_S", 0.0)
+
+
+def _card(heat: float = 40, fan: float = 20) -> dict[str, Any]:
+    """The broker's answer: the card's temperature, and how fast its fan runs."""
+    return {"gpu": {"temperature_c": heat, "fan_speed_pct": fan}}
+
+
+def _see_the_cards_choice(app: BastionDashboard, heat: float = 40, fan: float = 20) -> None:
+    """While the CPU is cool the card runs its own fan, and the curve sees what it chooses.
+
+    The curve holds a speed only where it knows that the card would not choose more.
+    """
+    app._collector.read_cpu_temp = MagicMock(return_value=40.0)
+    app._check_auto_fan(_card(heat, fan))
 
 
 async def test_action_fan_control_empty_speed_noop() -> None:
@@ -410,6 +492,105 @@ async def test_action_fan_control_failure_notifies_error() -> None:
             msgs = app._notifications
             assert any("Fan control failed" in n["message"] for n in msgs)
             assert any(n["severity"] == "error" for n in msgs)
+
+
+async def test_manual_fan_pick_holds_against_the_curve() -> None:
+    """A hand-picked speed must survive the curve's next band change.
+
+    The curve used to overwrite it as soon as the CPU crossed a band — a
+    spike from 62C to 71C dropped a hand-picked 90% to the curve's 50%.
+    """
+    with patch(
+        "bastion.dashboard.app.set_fan_speed", return_value=(True, "ok")
+    ) as set_fan, patch(
+        "bastion.dashboard.app.fan_control_available", return_value=True
+    ):
+        async with _mounted_dashboard() as (app, _pilot, runner):
+            app._auto_fan_enabled = True
+            _see_the_cards_choice(app)
+            app._auto_fan_speed = "30"
+            app._auto_fan_state = "cooling"
+            runner.next_value = "90"
+            app.action_fan_control()
+            assert app._manual_fan_speed == "90"
+            for temp in (71.0, 81.0, 50.0):
+                app._collector.read_cpu_temp = MagicMock(return_value=temp)
+                app._check_auto_fan(_card())
+            set_fan.assert_called_once_with("90")
+
+
+async def test_curve_raises_above_a_hand_pick_and_returns_to_it() -> None:
+    """The pick is a floor: heat may raise the fan, cooling brings it back
+    to the pick — never below it, and never back to BIOS auto."""
+    with patch(
+        "bastion.dashboard.app.set_fan_speed", return_value=(True, "ok")
+    ) as set_fan, patch(
+        "bastion.dashboard.app.fan_control_available", return_value=True
+    ):
+        async with _mounted_dashboard() as (app, _pilot, runner):
+            app._auto_fan_enabled = True
+            _see_the_cards_choice(app)
+            runner.next_value = "30"
+            app.action_fan_control()
+            app._collector.read_cpu_temp = MagicMock(return_value=81.0)
+            app._check_auto_fan(_card())
+            app._collector.read_cpu_temp = MagicMock(return_value=40.0)
+            app._check_auto_fan(_card())
+            app._check_auto_fan(_card())
+            assert [c.args[0] for c in set_fan.call_args_list] == ["30", "90", "30"]
+            assert app._manual_fan_speed == "30"
+
+
+async def test_hand_pick_still_honours_the_gpu_floor_with_a_cool_cpu() -> None:
+    """While a pick holds, the GPU firmware curve is suspended, so a hot GPU
+    must raise the fan even when the CPU is off the curve."""
+    with patch(
+        "bastion.dashboard.app.set_fan_speed", return_value=(True, "ok")
+    ) as set_fan, patch(
+        "bastion.dashboard.app.fan_control_available", return_value=True
+    ):
+        async with _mounted_dashboard() as (app, _pilot, runner):
+            app._auto_fan_enabled = True
+            runner.next_value = "30"
+            app.action_fan_control()
+            app._collector.read_cpu_temp = MagicMock(return_value=40.0)
+            app._check_auto_fan({"gpu": {"temperature_c": 86.0}})
+            assert set_fan.call_args_list[-1].args == ("100",)
+
+
+async def test_auto_button_releases_the_hold_and_restarts_the_curve() -> None:
+    """Auto clears the hand-picked hold; the curve starts again from idle."""
+    with patch(
+        "bastion.dashboard.app.set_fan_speed", return_value=(True, "ok")
+    ) as set_fan, patch(
+        "bastion.dashboard.app.fan_control_available", return_value=True
+    ):
+        async with _mounted_dashboard() as (app, _pilot, runner):
+            app._auto_fan_enabled = True
+            _see_the_cards_choice(app)
+            app._manual_fan_speed = "90"
+            app._auto_fan_speed = "50"
+            app._auto_fan_state = "cooling"
+            runner.next_value = "auto"
+            app.action_fan_control()
+            assert app._manual_fan_speed is None
+            assert app._auto_fan_speed is None
+            assert app._auto_fan_state == "idle"
+            app._collector.read_cpu_temp = MagicMock(return_value=62.0)
+            app._card_decides_until = 0.0  # the card has had its fan back for a while
+            app._check_auto_fan(_card())
+            assert set_fan.call_args_list[-1].args == ("30",)
+
+
+async def test_failed_manual_pick_leaves_the_curve_running() -> None:
+    """A pick that never reached the fan must not pause the curve."""
+    with patch(
+        "bastion.dashboard.app.set_fan_speed", return_value=(False, "no sudo")
+    ):
+        async with _mounted_dashboard() as (app, _pilot, runner):
+            runner.next_value = "90"
+            app.action_fan_control()
+            assert app._manual_fan_speed is None
 
 
 # ---------------------------------------------------------------------------
@@ -543,15 +724,25 @@ async def test_action_gpu_kill_empty_pid_noop() -> None:
             os_kill.assert_not_called()
 
 
+_STARTED = 4242
+
+
+def _same_program() -> Any:
+    """Every PID is still the program that the broker listed."""
+    return patch("bastion.dashboard.app.start_ticks", return_value=_STARTED)
+
+
 def _gpu_snapshot(rows: list[dict]) -> dict:
     """Build a ProcessSnapshot-shaped dict with the given gpu_processes rows.
 
     The kill flow now reads ``app._last_process_snapshot`` (spec 5.3), not a
-    subprocess, so the action tests seed the cached snapshot directly.
+    subprocess, so the action tests seed the cached snapshot directly. Its programs
+    run on this machine and started at :data:`_STARTED`, as ``_same_program`` says too.
     """
     return {
         "top_processes": [],
-        "gpu_processes": rows,
+        "gpu_processes": [{**row, "start_ticks": _STARTED} for row in rows],
+        "machine": machine_fingerprint(),
         "own_pids": {},
         "watchlist_hits": [],
         "recent_churn_events": [],
@@ -574,7 +765,7 @@ async def test_action_gpu_kill_pid_not_found_warns() -> None:
 
 async def test_action_gpu_kill_sigterm_sent() -> None:
     rows = [{"pid": 12345, "name": "ollama", "vram_mb": 8192}]
-    with patch("os.kill") as os_kill:
+    with _same_program(), patch("os.kill") as os_kill:
         async with _mounted_dashboard() as (app, _pilot, runner):
             app._last_process_snapshot = _gpu_snapshot(rows)
             runner.values = ["12345", "kill"]
@@ -586,7 +777,7 @@ async def test_action_gpu_kill_sigterm_sent() -> None:
 
 async def test_action_gpu_kill_sigkill_sent_on_force() -> None:
     rows = [{"pid": 67890, "name": "python", "vram_mb": 2048}]
-    with patch("os.kill") as os_kill:
+    with _same_program(), patch("os.kill") as os_kill:
         async with _mounted_dashboard() as (app, _pilot, runner):
             app._last_process_snapshot = _gpu_snapshot(rows)
             runner.values = ["67890", "kill-9"]
@@ -597,7 +788,7 @@ async def test_action_gpu_kill_sigkill_sent_on_force() -> None:
 
 async def test_action_gpu_kill_permission_error_notifies() -> None:
     rows = [{"pid": 12345, "name": "ollama", "vram_mb": 8192}]
-    with patch("os.kill", side_effect=PermissionError("denied")):
+    with _same_program(), patch("os.kill", side_effect=PermissionError("denied")):
         async with _mounted_dashboard() as (app, _pilot, runner):
             app._last_process_snapshot = _gpu_snapshot(rows)
             runner.values = ["12345", "kill"]
@@ -668,7 +859,7 @@ async def test_check_auto_fan_escalation_curve(temp, expected_speed) -> None:
         async with _mounted_dashboard() as (app, _pilot, _runner):
             app._auto_fan_enabled = True
             app._collector.read_cpu_temp = MagicMock(return_value=temp)
-            app._check_auto_fan({})
+            app._check_auto_fan(_card())
             if expected_speed is None:
                 set_fan.assert_not_called()
                 assert app._auto_fan_state == "idle"
@@ -687,10 +878,11 @@ async def test_check_auto_fan_escalates_from_lower_band() -> None:
     ):
         async with _mounted_dashboard() as (app, _pilot, _runner):
             app._auto_fan_enabled = True
+            _see_the_cards_choice(app)
             app._auto_fan_speed = "30"
             app._auto_fan_state = "cooling"
             app._collector.read_cpu_temp = MagicMock(return_value=81.0)
-            app._check_auto_fan({})
+            app._check_auto_fan(_card())
             set_fan.assert_called_once_with("90")
             assert app._auto_fan_speed == "90"
 
@@ -704,10 +896,11 @@ async def test_check_auto_fan_holds_band_within_hysteresis() -> None:
     ):
         async with _mounted_dashboard() as (app, _pilot, _runner):
             app._auto_fan_enabled = True
+            _see_the_cards_choice(app)
             app._auto_fan_speed = "90"
             app._auto_fan_state = "cooling"
             app._collector.read_cpu_temp = MagicMock(return_value=76.0)
-            app._check_auto_fan({})
+            app._check_auto_fan(_card())
             set_fan.assert_not_called()
             assert app._auto_fan_speed == "90"
 
@@ -721,10 +914,11 @@ async def test_check_auto_fan_steps_down_past_hysteresis() -> None:
     ):
         async with _mounted_dashboard() as (app, _pilot, _runner):
             app._auto_fan_enabled = True
+            _see_the_cards_choice(app)
             app._auto_fan_speed = "90"
             app._auto_fan_state = "cooling"
             app._collector.read_cpu_temp = MagicMock(return_value=74.0)
-            app._check_auto_fan({})
+            app._check_auto_fan(_card())
             set_fan.assert_called_once_with("50")
             assert app._auto_fan_speed == "50"
             assert app._auto_fan_state == "cooling"
@@ -742,7 +936,7 @@ async def test_check_auto_fan_returns_to_bios_auto_when_cool() -> None:
             app._auto_fan_speed = "30"
             app._auto_fan_state = "cooling"
             app._collector.read_cpu_temp = MagicMock(return_value=54.0)
-            app._check_auto_fan({})
+            app._check_auto_fan(_card())
             set_fan.assert_called_once_with("auto")
             assert app._auto_fan_speed is None
             assert app._auto_fan_state == "idle"
@@ -760,7 +954,7 @@ async def test_check_auto_fan_gpu_floor_raises_engagement_speed() -> None:
         async with _mounted_dashboard() as (app, _pilot, _runner):
             app._auto_fan_enabled = True
             app._collector.read_cpu_temp = MagicMock(return_value=62.0)
-            app._check_auto_fan({"gpu": {"temperature_c": 84.0}})
+            app._check_auto_fan(_card(84.0, fan=70))
             set_fan.assert_called_once_with("90")
 
 
@@ -789,6 +983,7 @@ async def test_check_auto_fan_gpu_floor_holds_within_hysteresis() -> None:
     ):
         async with _mounted_dashboard() as (app, _pilot, _runner):
             app._auto_fan_enabled = True
+            _see_the_cards_choice(app, 80, 65)
             app._auto_fan_speed = "90"
             app._auto_fan_state = "cooling"
             app._collector.read_cpu_temp = MagicMock(return_value=62.0)
@@ -812,6 +1007,32 @@ async def test_check_auto_fan_cpu_release_wins_over_hot_gpu() -> None:
             app._check_auto_fan({"gpu": {"temperature_c": 84.0}})
             set_fan.assert_called_once_with("auto")
             assert app._auto_fan_speed is None
+
+
+async def test_check_auto_fan_failure_warns_and_backs_off() -> None:
+    """A failed curve write is shown, and not retried on the very next tick.
+
+    The write blocks the UI for up to the wrapper's timeout, and a broken
+    setup fails every time, so retrying each 2 s refresh would freeze it. Only
+    the way back to the card is tried at once, as the fan may be half taken.
+    """
+    with patch(
+        "bastion.dashboard.app.set_fan_speed",
+        return_value=(False, "Error: GPUFanControlState refused"),
+    ) as set_fan, patch(
+        "bastion.dashboard.app.fan_control_available", return_value=True
+    ):
+        async with _mounted_dashboard() as (app, _pilot, _runner):
+            app._auto_fan_enabled = True
+            app._collector.read_cpu_temp = MagicMock(return_value=62.0)
+            app._check_auto_fan(_card())
+            app._check_auto_fan(_card())
+            assert [c.args[0] for c in set_fan.call_args_list] == ["30", "auto"]
+            assert any(
+                "GPUFanControlState refused" in n["message"]
+                and n["severity"] == "warning"
+                for n in app._notifications
+            )
             assert app._auto_fan_state == "idle"
 
 
@@ -840,7 +1061,7 @@ async def test_check_auto_fan_failed_set_keeps_state() -> None:
         async with _mounted_dashboard() as (app, _pilot, _runner):
             app._auto_fan_enabled = True
             app._collector.read_cpu_temp = MagicMock(return_value=82.0)
-            app._check_auto_fan({})
+            app._check_auto_fan(_card())
             assert app._auto_fan_speed is None  # retried next tick
             assert app._auto_fan_state == "idle"
 

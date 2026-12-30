@@ -1,6 +1,8 @@
 """Tests startup banner warns on insecure bind + auth disabled."""
 from __future__ import annotations
 
+import pytest
+
 from bastion.__main__ import _security_banner_lines
 from bastion.models import AuthConfig, BrokerConfig, RateLimitConfig, ServerConfig
 
@@ -64,3 +66,33 @@ def test_banner_warns_on_rate_limit_off_with_public_bind():
     lines = _security_banner_lines(cfg)
     text = "\n".join(lines).lower()
     assert "rate limit" in text
+
+
+def test_a_token_from_bastion_init_is_a_key_too():
+    """The documented public setup used to be called open."""
+    from bastion.auth import issue_token
+
+    issue_token()
+    cfg = BrokerConfig()
+    cfg.server = ServerConfig(host="0.0.0.0")
+    cfg.auth = AuthConfig(enabled=True)
+    cfg.rate_limit = RateLimitConfig(enabled=True)
+    assert _security_banner_lines(cfg) == []
+
+
+@pytest.mark.parametrize("entry", ["*", "192.168.1.0/24", "fd00::/8"])
+def test_banner_names_a_trusted_proxy_entry_that_covers_many_addresses(entry: str) -> None:
+    """Every machine such an entry covers can make up its address, on any bind."""
+    cfg = BrokerConfig()
+    cfg.rate_limit = RateLimitConfig(trusted_proxies=["10.0.0.1", entry])
+    [line] = _security_banner_lines(cfg)
+    assert "rate_limit.trusted_proxies" in line
+    assert entry in line
+    assert "10.0.0.1" not in line
+
+
+@pytest.mark.parametrize("entry", ["127.0.0.1", "::1", "10.0.0.1/32", "2001:db8::1/128", "proxy"])
+def test_banner_silent_when_a_trusted_proxy_is_one_address(entry: str) -> None:
+    cfg = BrokerConfig()
+    cfg.rate_limit = RateLimitConfig(trusted_proxies=[entry])
+    assert _security_banner_lines(cfg) == []

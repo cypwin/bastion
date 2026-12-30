@@ -1,13 +1,13 @@
-"""Swap-velocity circuit breaker — the sensor-independent crash backstop (F1/F2/F4).
+"""Swap-velocity circuit breaker — the swap limit that needs no sensor (F1/F2/F4).
 
-The 2026-06-26 hard lockup was a physical power/driver transient produced by the
-*velocity* of (individually correct) model swaps, not a logical VRAM over-commit.
-This module bounds that velocity by counting BASTION's OWN residency transitions
-on an injected monotonic clock — so it keeps working when every nvidia-smi /
-``/api/ps`` sensor is dark, which is exactly when the host is most likely to die.
+One machine rebooted hard in 2026-06 while models were swapped fast. Each swap was
+correct on its own and the card's memory was not over-booked. The cause is not known
+(docs/crash-prevention.md); bounding the swap rate is a cautious guess.
+This module counts BASTION's OWN residency transitions on an injected monotonic
+clock, so it keeps working when nvidia-smi and ``/api/ps`` both give no answer.
 
 Three composed layers (see the design spec, §1):
-  1. **Min-spacing floor** between cold *loads* — the inrush guarantee.
+  1. **Min-spacing floor** between cold *loads*.
   2. **Token bucket** — bounds the sustained average (drains *during* a burst).
   3. **CLOSED→THROTTLED→OPEN→HALF_OPEN** state machine — a hard pause with
      hysteresis + exponential backoff.
@@ -29,6 +29,7 @@ Design contract (load-bearing):
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from collections.abc import Callable
@@ -36,9 +37,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
+from bastion.modelname import model_key
 from bastion.models import SwapBrakeConfig
 
 _WINDOW_SECONDS = 60.0  # rolling window for the per-minute rate (release hysteresis)
+_PAUSE = "pause between two loads"  # the configured one, scheduler.cooldown_seconds
 
 
 class BrakeState(StrEnum):
@@ -82,11 +85,22 @@ class SwapBrake:
         Monotonic clock source. Injected for deterministic testing; defaults to
         ``time.monotonic`` (NEVER ``time.time`` — a wall-clock step would disarm
         the brake).
+    pause : Callable[[], float]
+        The configured pause between two loads now, in seconds. It holds whatever
+        state the brake is in, and also when the brake is switched off.
+    on_load : Callable[[str], None]
+        Told of every load the broker begins, a swap or a preload.
     """
 
-    def __init__(self, cfg: SwapBrakeConfig, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, cfg: SwapBrakeConfig, clock: Callable[[], float] = time.monotonic,
+        *, pause: Callable[[], float] = lambda: 0.0,
+        on_load: Callable[[str], None] = lambda model: None,
+    ) -> None:
         self._cfg = cfg
         self._clock = clock
+        self._pause = pause
+        self._on_load = on_load
         now = clock()
 
         self._state: BrakeState = BrakeState.CLOSED
@@ -107,7 +121,10 @@ class SwapBrake:
         self._half_open_probe_used: bool = False
 
         # Candidate-keyed set-level infeasible latch: model -> TTL-expiry (monotonic)
+        # Keyed by model_key: Ollama ignores capitals, so a latch must hold for
+        # every spelling of the model it was set for.
         self._infeasible: dict[str, float] = {}
+        self._latched_as: dict[str, str] = {}
         self._latch_baseline: dict[str, frozenset[str]] = {}
         self._last_resident: frozenset[str] | None = None
 
@@ -156,6 +173,19 @@ class SwapBrake:
         if self._last_load_t is None:
             return 0.0
         return max(0.0, self._cfg.min_spacing_seconds - (now - self._last_load_t))
+
+    @property
+    def last_load_at(self) -> float:
+        """When the last load was issued or, once it was over, ended (monotonic)."""
+        return -math.inf if self._last_load_t is None else self._last_load_t
+
+    @last_load_at.setter
+    def last_load_at(self, at: float) -> None:
+        self._last_load_t = at
+
+    def _in_pause(self, now: float) -> BrakeDecision | None:
+        left = self._pause() - (now - self.last_load_at)
+        return self._dec("stall", _PAUSE, left) if left > 0 else None
 
     def _tokens_eta(self, now: float) -> float:
         rate = self._refill_rate_per_sec()
@@ -215,11 +245,15 @@ class SwapBrake:
     def _expire_infeasible(self, now: float) -> None:
         expired = [m for m, ttl in self._infeasible.items() if now >= ttl]
         for m in expired:
-            self._infeasible.pop(m, None)
-            self._latch_baseline.pop(m, None)
+            self._drop_latch(m)
+
+    def _drop_latch(self, key: str) -> None:
+        self._infeasible.pop(key, None)
+        self._latch_baseline.pop(key, None)
+        self._latched_as.pop(key, None)
 
     def _latch_retry_after(self, now: float, model: str) -> float:
-        return max(0.0, self._infeasible.get(model, now) - now)
+        return max(0.0, self._infeasible.get(model_key(model), now) - now)
 
     def _dec(
         self, action: Literal["proceed", "stall", "shed"], reason: str, retry: float
@@ -262,7 +296,7 @@ class SwapBrake:
         self._expire_infeasible(now)
 
         if not self._cfg.enabled:
-            return self._dec("proceed", "brake disabled", 0.0)
+            return self._in_pause(now) or self._dec("proceed", "brake disabled", 0.0)
 
         # Admin overrides (highest priority, auto-expiring).
         if self._force_engage_until and now < self._force_engage_until:
@@ -274,9 +308,12 @@ class SwapBrake:
         # NOT re-authorize evicting a caller's pin (the actual storm-stopper). A
         # pin evicted by a force-released swap is the exact storm restart the latch
         # exists to prevent.
-        if model in self._infeasible:
+        if model_key(model) in self._infeasible:
             return self._dec("shed", "demanded resident set exceeds VRAM capacity",
                              self._latch_retry_after(now, model))
+        held = self._in_pause(now)
+        if held is not None:
+            return held
         if forced_release:
             return self._dec("proceed", "force-released", 0.0)
 
@@ -309,22 +346,30 @@ class SwapBrake:
         # CLOSED / THROTTLED
         return self._throttle_or_reopen(now, allow_proceed=True)
 
-    def peek(self, model: str) -> BrakeDecision:
-        """Pure, side-effect-free preview of ``acquire`` — for the pre-eviction early-reject."""
+    def peek(self, model: str | None = None) -> BrakeDecision:
+        """Pure, side-effect-free preview of ``acquire`` — for the pre-eviction early-reject.
+
+        Without a *model*: what any model is told that is not latched.
+        """
         now = self._clock()
         if not self._cfg.enabled:
-            return self._dec("proceed", "brake disabled", 0.0)
+            return self._in_pause(now) or self._dec("proceed", "brake disabled", 0.0)
         if self._force_engage_until and now < self._force_engage_until:
             return self._dec("stall", "force-engaged", max(0.0, self._force_engage_until - now))
         forced_release = bool(self._force_release_until and now < self._force_release_until)
         # Infeasible shed holds even under force-release (see acquire) — never
         # re-authorize evicting a pin.
-        if model in self._infeasible and now < self._infeasible[model]:
+        if model is not None and self.is_latched(model):
             return self._dec("shed", "demanded resident set exceeds VRAM capacity",
                              self._latch_retry_after(now, model))
+        held = self._in_pause(now)
+        if held is not None:
+            return held
         if forced_release:
             return self._dec("proceed", "force-released", 0.0)
-        if self._state == BrakeState.OPEN and now < self._brake_until:
+        # What acquire would still stop has to be stopped here. Between the two the
+        # scheduler reads the card and unloads idle models, at every tick.
+        if self._state == BrakeState.OPEN and not self._can_enter_halfopen(now):
             return self._dec(
                 "stall", "swap brake OPEN (cooloff)", max(0.0, self._brake_until - now)
             )
@@ -332,21 +377,57 @@ class SwapBrake:
             return self._dec("stall", "min-spacing", self._spacing_remaining(now))
         if self._effective_tokens(now) < 1.0:
             return self._dec("stall", "token bucket empty", self._tokens_eta(now))
+        if self._state == BrakeState.HALF_OPEN and (
+            self._probe_outstanding or (self._half_open_probe_used and not self._can_close(now))
+        ):
+            return self._dec("stall", "half-open settling", 0.0)
         return self._dec("proceed", "ok", 0.0)
+
+    def _next_load(self, now: float) -> BrakeDecision:
+        """What holds the next load for longest, without the changes that ``acquire`` makes.
+
+        A load has to pass ``peek`` and then ``acquire``, which alone knows when a hard pause
+        may end and whether the trial load has settled. Each names the first hold it meets,
+        and another may last longer.
+        """
+        seen = self.peek()
+        if not self._cfg.enabled or now < self._force_release_until:
+            return seen  # switched off, or released by hand: only the configured pause holds
+        # These two do not end with the clock alone, so no time is given for them.
+        if self._state == BrakeState.HALF_OPEN and (
+            self._probe_outstanding or (self._half_open_probe_used and not self._can_close(now))
+        ):
+            return self._dec("stall", "half-open settling", 0.0)
+        if self._state == BrakeState.OPEN and self._drain_active:
+            return self._dec("stall", "swap brake OPEN (cooloff)", 0.0)
+
+        holds = {
+            "force-engaged": self._force_engage_until - now,
+            "min-spacing": self._spacing_remaining(now),
+            _PAUSE: self._pause() - (now - self.last_load_at),
+        }
+        if self._effective_tokens(now) < 1.0:
+            holds["token bucket empty"] = self._tokens_eta(now)
+        if self._state == BrakeState.OPEN:
+            settled = self._state_entered_t + self._cfg.min_state_hold_seconds
+            holds["swap brake OPEN (cooloff)"] = max(self._brake_until, settled) - now
+        reason = max(holds, key=lambda name: holds[name])
+        return self._dec("stall", reason, holds[reason]) if holds[reason] > 0 else seen
 
     # ── recording API ──────────────────────────────────────────────────
 
     def note_load_issued(self, model: str) -> None:
         """Advance the min-spacing floor at the GPU-I/O ISSUE point.
 
-        The inrush power transient happens when a cold load is *issued*, not when
+        The card starts to work when a cold load is *issued*, not when
         it succeeds — so the spacing floor must advance even if the load later FAILS
         (Ollama error / timeout). ``record_load`` debits the token + window only on
         SUCCESS; this stamps just the spacing clock at issue, so a failed load still
-        spaces the next attempt instead of permitting an immediate retry inrush. On
+        spaces the next attempt instead of permitting an immediate second load. On
         success ``record_load`` re-stamps ``_last_load_t`` to the (later) completion
         time, so the success path is unchanged."""
         self._last_load_t = self._clock()
+        self._on_load(model)
 
     def record_load(self, model: str) -> None:
         """Debit a token for a completed BASTION-initiated cold load (at the GPU-I/O point)."""
@@ -384,7 +465,7 @@ class SwapBrake:
 
         Idempotent and safe to call unconditionally on the no-``record_load`` path:
         a no-op unless a probe is genuinely outstanding. Fails SAFE either way (a
-        stalled swap = no inrush); this restores liveness on the post-storm path.
+        stalled swap loads nothing); this restores liveness on the post-storm path.
         """
         if self._state == BrakeState.HALF_OPEN and self._probe_outstanding:
             self._open(self._clock())
@@ -394,26 +475,40 @@ class SwapBrake:
     def note_infeasible(self, model: str) -> None:
         """Latch a candidate whose load would require evicting an externally pinned model."""
         now = self._clock()
+        key = model_key(model)
         # monotonic TTL backstop
-        self._infeasible[model] = now + self._cfg.infeasible_window_seconds
+        self._infeasible[key] = now + self._cfg.infeasible_window_seconds
+        self._latched_as[key] = model
         # Baseline excludes the latched model itself: when the latch pairs with
         # an admin force-unload of that model, the unload's OWN residency delta
         # (model leaving) must not clear the latch one tick later — only a real
         # subsequent change (including the model REAPPEARING) should. For the
         # swap-candidate path the model is non-resident, so this is a no-op.
-        self._latch_baseline[model] = (self._last_resident or frozenset()) - {model}
+        self._latch_baseline[key] = (self._last_resident or frozenset()) - {key}
 
     def clear_on_residency_delta(self, resident: set[str]) -> None:
         """Clear latches when the resident set changes (never on a pure time advance)."""
-        rs = frozenset(resident)
-        for model, baseline in list(self._latch_baseline.items()):
+        rs = frozenset(model_key(name) for name in resident)
+        for key, baseline in list(self._latch_baseline.items()):
             if rs != baseline:
-                self._infeasible.pop(model, None)
-                self._latch_baseline.pop(model, None)
+                self._drop_latch(key)
         self._last_resident = rs
 
+    def unlatch(self, model: str) -> None:
+        """Let a model in again whose hold has lost its reason."""
+        self._drop_latch(model_key(model))
+
+    def latched_for(self, model: str) -> float:
+        """The seconds until the latch on *model* ends by itself; 0 when there is none."""
+        return self._latch_retry_after(self._clock(), model)
+
     def is_latched(self, model: str) -> bool:
-        return model in self._infeasible and self._clock() < self._infeasible[model]
+        return self._clock() < self._infeasible.get(model_key(model), -math.inf)
+
+    def latched_models(self) -> list[str]:
+        """The models latched now, under the names they were latched with."""
+        now = self._clock()
+        return sorted(self._latched_as[m] for m, ttl in self._infeasible.items() if now < ttl)
 
     # ── hardware-degrade, drain, admin override ────────────────────────
 
@@ -453,9 +548,17 @@ class SwapBrake:
 
     def snapshot(self) -> dict:
         now = self._clock()
+        load = self._next_load(now)
+        holding = load.action != "proceed"
         return {
+            "enabled": self._cfg.enabled,
             "state": self._state,
             "reason": self._state.value,
+            # The state does not say it: the spacing between two loads and an empty bucket
+            # both leave it "closed".
+            "holding": holding,
+            "hold_reason": load.reason if holding else None,
+            "hold_remaining_s": load.retry_after_s,
             "cooloff_remaining_s": (
                 max(0.0, self._brake_until - now) if self._state == BrakeState.OPEN else 0.0
             ),
@@ -464,7 +567,7 @@ class SwapBrake:
             "tokens": round(self._effective_tokens(now), 4),
             "hardware_gate_blind": self._hw_degraded,
             "drain_active": self._drain_active,
-            "latched": sorted(m for m, ttl in self._infeasible.items() if now < ttl),
+            "latched": self.latched_models(),
             "force_release_active": bool(
                 self._force_release_until and now < self._force_release_until
             ),

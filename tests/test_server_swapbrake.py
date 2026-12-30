@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import pytest
 from fastapi.testclient import TestClient
@@ -32,6 +32,14 @@ _BRAKE_STATUS_KEYS = (
     # F-5 — force-release visibility (was dropped by _embed_brake_snapshot).
     "force_release_active",
     "force_release_remaining_s",
+    # Both leave brake_state at "closed", so the state alone would say that all is well.
+    "force_engage_active",
+    "brake_enabled",
+    # What the state leaves out: whether a load would be held now, and which models are refused.
+    "brake_holding",
+    "brake_hold_reason",
+    "brake_hold_remaining_s",
+    "brake_latched_models",
 )
 
 
@@ -39,13 +47,19 @@ _BRAKE_STATUS_KEYS = (
 def _client(factory, client_addr: tuple[str, int] = ("127.0.0.1", 50000), config=None):
     # Default to a loopback peer: force-release is loopback-gated when auth is
     # not enforced (NH-5), and these tests run with the default (auth-off) config.
-    app = factory(config if config is not None else BrokerConfig())
+    config = config if config is not None else BrokerConfig()
+    config.ollama.port = 9  # nothing answers there; this machine may run an Ollama
+    app = factory(config)
+    # The admin app starts nothing itself: in two-port mode the proxy app does.
+    # Without it these tests lived off the scheduler an earlier test had left.
+    broker = TestClient(create_app(config)) if factory is create_admin_app else nullcontext()
     with tempfile.TemporaryDirectory() as tmpdir:
         audit_path = os.path.join(tmpdir, "bastion-audit.jsonl")
         from unittest.mock import patch
 
         with (
             patch("bastion.paths.audit_log_path", return_value=audit_path),
+            broker,
             TestClient(app, client=client_addr) as client,
         ):
             yield client
@@ -66,6 +80,29 @@ def test_status_exposes_brake_snapshot(factory):
     assert isinstance(data["pinned_models"], list)
     assert data["cooloff_remaining_s"] == 0.0
     assert isinstance(data["hardware_gate_blind"], bool)
+    assert (data["force_engage_active"], data["brake_enabled"]) == (False, True)
+    # A broker that has just started counts as one that has just loaded a model.
+    assert (data["brake_holding"], data["brake_hold_reason"]) == (True, "min-spacing")
+    assert data["brake_latched_models"] == []
+
+
+@pytest.mark.parametrize("factory", [create_app, create_admin_app])
+def test_status_tells_a_brake_held_by_hand_from_a_free_one(factory):
+    with _client(factory) as client:
+        client.post("/broker/swap-brake", json={"release": False, "ttl_s": 30.0})
+        data = client.get("/broker/status").json()
+    assert (data["brake_state"], data["force_engage_active"]) == ("closed", True)
+    assert (data["brake_holding"], data["brake_hold_reason"]) == (True, "force-engaged")
+    assert 0 < data["brake_hold_remaining_s"] <= 30.0
+
+
+@pytest.mark.parametrize("factory", [create_app, create_admin_app])
+def test_status_sends_the_power_limit_beside_the_heat_limit(factory):
+    config = BrokerConfig()
+    config.gpu.max_power_watts, config.gpu.max_temperature_c = 451.0, 81
+    with _client(factory, config=config) as client:
+        data = client.get("/broker/status").json()
+    assert (data["max_power_watts"], data["max_temperature_c"]) == (451.0, 81)
 
 
 @pytest.mark.parametrize("factory", [create_app, create_admin_app])
@@ -154,16 +191,15 @@ def test_force_release_from_loopback_allowed_when_auth_disabled(factory):
 
 @pytest.mark.parametrize("factory", [create_app, create_admin_app])
 def test_force_release_loopback_gate_applies_when_auth_enabled_but_no_keys(factory):
-    """NH-5 hardening — auth.enabled=True with EMPTY api_keys leaves the admin
-    surface unauthenticated (make_admin_key_dependency passes through when keys are
-    empty). The loopback gate must key on the REAL enforcement predicate (enabled
-    AND keys), not enabled alone — else a remote peer can still disarm the backstop."""
+    """NH-5 hardening — auth.enabled=True with EMPTY api_keys must not leave the brake
+    open to a remote peer. The key check refuses it first now, because there is no key it
+    could have. The loopback gate behind it still stands for a broker with auth off."""
     from bastion.models import AuthConfig
     cfg = BrokerConfig(auth=AuthConfig(enabled=True, api_keys=[]))
     with _client(factory, client_addr=("10.0.0.5", 1234), config=cfg) as client:
         resp = client.post("/broker/swap-brake", json={"release": True, "ttl_s": 30.0})
-    assert resp.status_code == 403
-    assert resp.json()["reason_code"] == "force_release_forbidden"
+    assert resp.status_code == 401
+    assert "bastion init" in resp.json()["detail"]
 
 
 @pytest.mark.parametrize("factory", [create_app, create_admin_app])
@@ -224,3 +260,11 @@ def test_force_release_remote_allowed_with_disk_token_auth() -> None:
         )
     assert resp.status_code == 200
     assert resp.json()["status"] == "force_release"
+
+
+@pytest.mark.parametrize("factory", [create_app, create_admin_app])
+def test_failed_swaps_are_on_the_status_page_and_in_the_snapshot(factory):
+    with _client(factory) as client:
+        srv._scheduler._failed_swaps = 3
+        assert client.get("/broker/status").json()["failed_model_swaps"] == 3
+        assert client.portal.call(srv._collect_broker_status_lite).failed_model_swaps == 3

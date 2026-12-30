@@ -1,27 +1,27 @@
-# BASTION + Ollama — one-command full-stack deployment
+# BASTION and Ollama in containers, with BASTION built from this checkout.
 #
-# Usage:
-#   docker compose up              # Start both services
-#   docker compose up -d           # Detached mode
-#   docker compose down            # Stop and remove containers
-#   docker compose down -v         # Also remove volumes (data loss!)
+# Make a key of your own first; without one nothing starts:
 #
-# Prerequisites:
-#   - Docker with Compose v2
-#   - NVIDIA Container Toolkit (for GPU access)
-#     Install: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html
+#   (umask 077; echo "BASTION_API_KEYS=$(openssl rand -hex 32)" >> .env)
+#   docker compose up -d
 #
-# Custom config:
-#   Mount your broker.yaml to override the default:
-#     volumes:
-#       - ./my-broker.yaml:/etc/bastion/broker.yaml:ro
+# Keep the key in that .env file. Compose reads it for every command, `logs` and
+# `down` included, and each of them stops when it is missing.
+#
+# Needs Docker with Compose v2 and the NVIDIA Container Toolkit:
+#   https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html
+# The guide, with troubleshooting: docs/deployment.md
+#
+# examples/docker-compose/docker-compose.yml is the same stack with the published
+# image, for a folder without a checkout. Only `build` and `image` differ; change
+# both files together.
 
 services:
   ollama:
     image: ollama/ollama
     restart: unless-stopped
-    ports:
-      - "11435:11434"
+    # No port on the host: Ollama asks for no key, so a port of its own would go
+    # around BASTION's queue and its key. BASTION reaches it over the Docker network.
     volumes:
       - ollama_data:/root/.ollama
     deploy:
@@ -42,13 +42,19 @@ services:
     build: .
     restart: unless-stopped
     ports:
+      # On every address of this machine; callers need the key. To keep it to this
+      # machine, write "127.0.0.1:11434:11434".
       - "11434:11434"
     environment:
       BASTION_OLLAMA_HOST: ollama
       BASTION_OLLAMA_PORT: "11434"
+      BASTION_AUTH_ENABLED: "true"
+      BASTION_API_KEYS: "${BASTION_API_KEYS:?Set BASTION_API_KEYS to a key of your own, for example in a .env file beside docker-compose.yml.}"
       BASTION_PERSISTENCE_ENABLED: "true"
     volumes:
-      - bastion_data:/home/bastion/.local/share/bastion
+      - bastion_data:/home/bastion/.local/share/bastion  # home-path-ok: the container user
+      # Your own config instead of the one in the image:
+      # - ./my-broker.yaml:/etc/bastion/broker.yaml:ro
     depends_on:
       ollama:
         condition: service_healthy

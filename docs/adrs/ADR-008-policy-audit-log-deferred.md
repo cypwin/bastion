@@ -5,17 +5,23 @@
 **Deciders:** BASTION maintainer
 **Related:** ADR-007 (MCP adapter — Vision A "emerges as AI-client behavior")
 
+> **Status on 24 December 2026: still deferred.** There is no `policy.py`, and no AI client
+> reaches the broker through an adapter, so there is nothing to log. The two fields this
+> record would have added to the audit log, `source` and `mcp_caller_id`, were not built, and
+> neither was the `bastion audit` command. What the log holds is in the
+> [security guide](../security.md#6-audit-log-security).
+>
+> For a new reader: the question was whether decisions that an AI makes about the broker need
+> a log of their own. The answer was no, because each one is an ordinary call. The
+> [index](README.md#words-in-the-older-records) explains "Vision A" and "Vision D".
+
 ## Context
 
-An earlier design review (2026-05-14) queued ADR-BASTION-03 for "policy decision audit log format — reuse audit_event or new subtype." This anticipated **Vision A — Autonomous Self-Healing Broker** where a `policy.py` module emits decisions like *"queue_depth > 50 → restart qwen3:30b"* with one-line justifications written to an audit log.
+An earlier design review (2026-05-14) planned a record on how policy decisions are logged: with the existing audit event, or with a new kind of event. This anticipated **Vision A — Autonomous Self-Healing Broker** where a `policy.py` module emits decisions like *"queue_depth > 50 → restart qwen3:30b"* with one-line justifications written to an audit log.
 
-A subsequent design review (2026-05-19) **explicitly punted Vision A as a designed module**:
+A subsequent design review (2026-05-19) **decided against Vision A as a module**. The MCP adapter (Vision D) gives AI clients the broker's tools. An AI client then decides and calls a tool, and its question to the operator before each call is the veto.
 
-> *"Vision D MCP adapter exposes broker tools to AI clients; Vision A emerges as AI-client behavior — no `policy.py` module required; autonomous decisions are AI-client-initiated tool calls with the operator confirmation prompt as the veto."*
-
-A failure-mode analysis (2026-05-19) reinforced this:
-
-> *"Vision A compounds [the watchdog blindspot] maximally — `policy.py` calls the local LLM to decide whether to restart the local LLM. Bootstrap failure is guaranteed during the exact incident class BASTION exists to prevent."*
+A look at how it could fail (2026-05-19) pointed the same way. Such a module would ask the local model whether to restart the local model, so it would fail just when it is needed.
 
 Therefore: there is no `policy.py` to audit in v0.5. Policy decisions become MCP tool calls audited via the existing audit_event subsystem under their inherent tool-call shape (caller identity, tool name, arguments, outcome).
 

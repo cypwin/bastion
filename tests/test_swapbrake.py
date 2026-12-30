@@ -10,6 +10,11 @@ force override, snapshot, and restart "just-swapped" seeding.
 
 from __future__ import annotations
 
+import copy
+import random
+
+import pytest
+
 from bastion.models import SwapBrakeConfig
 from bastion.swapbrake import BrakeState, SwapBrake
 
@@ -31,6 +36,37 @@ def _cfg(**overrides: object) -> SwapBrakeConfig:
 
 def _brake(clock: FakeClock, **overrides: object) -> SwapBrake:
     return SwapBrake(_cfg(**overrides), clock=clock)
+
+
+class TestConfiguredPause:
+    """scheduler.cooldown_seconds. The operator's own figure, so nothing lifts it."""
+
+    @pytest.mark.parametrize("brake_enabled", [True, False])
+    @pytest.mark.parametrize("released_by_hand", [True, False])
+    def test_it_holds_whatever_state_the_brake_is_in(
+        self, brake_enabled: bool, released_by_hand: bool,
+    ) -> None:
+        clk = FakeClock()
+        cfg = _cfg(enabled=brake_enabled, min_spacing_seconds=1.0, bucket_capacity=100.0)
+        b = SwapBrake(cfg, clock=clk, pause=lambda: 30.0)
+        if released_by_hand:
+            b.force(release=True, ttl_s=300.0)
+        assert b.acquire("m").action == "proceed", "nothing was loaded yet"
+        b.note_load_issued("m")
+        clk.advance(20.0)
+        b.record_load("m")  # the pause starts anew when the load is over
+        clk.advance(29.0)
+        for held in (b.peek("n"), b.acquire("n")):
+            assert held.action == "stall"
+            assert held.retry_after_s == pytest.approx(1.0)
+        clk.advance(1.0)
+        assert b.acquire("n").action == "proceed"
+
+    def test_a_model_that_can_not_fit_is_still_turned_away_at_once(self) -> None:
+        b = SwapBrake(_cfg(), clock=FakeClock(), pause=lambda: 30.0)
+        b.record_load("m")
+        b.note_infeasible("n")
+        assert b.peek("n").action == b.acquire("n").action == "shed"
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +286,36 @@ class TestMonotonicSafety:
 
 
 class TestPeekPurity:
+    @pytest.mark.parametrize("seed", range(40))
+    def test_peek_lets_nothing_through_that_acquire_then_stops(self, seed: int) -> None:
+        """Between the two the scheduler reads the card and unloads idle models.
+
+        So a peek that is too kind costs that work at every tick, for as long as a hard
+        pause lasts or its trial load settles. And no hold lasts for ever.
+        """
+        rng, clk = random.Random(seed), FakeClock()
+        b = _brake(clk, min_spacing_seconds=2.0, bucket_capacity=2.0, cooloff_seconds=20.0)
+        for _ in range(150):
+            clk.advance(rng.choice([0.1, 0.5, 2.0, 8.0]))
+            seen = b.peek("m")
+            told = b.acquire("m") if rng.random() < 0.9 else None
+            if told is not None and seen.action == "proceed":
+                assert told.action == "proceed", (seen, told, b.snapshot())
+            if told is not None and told.action == "proceed":
+                b.note_load_issued("m")
+                if rng.random() < 0.8:
+                    b.record_load("m")
+                else:
+                    b.abort_probe()
+            if rng.random() < 0.1:
+                b.set_drain(rng.random() < 0.5)
+        b.set_drain(False)
+        for _ in range(600):  # five minutes without a load
+            clk.advance(0.5)
+            if b.peek("m").action == "proceed":
+                break
+        assert b.acquire("m").action == "proceed"
+
     def test_peek_does_not_mutate(self) -> None:
         clk = FakeClock()
         b = _brake(clk, min_spacing_seconds=0.0, bucket_capacity=3.0)
@@ -571,3 +637,71 @@ class TestAdminUnloadLatchBaseline:
         assert b.is_latched("candidate:z") is True
         b.clear_on_residency_delta({"pinned:a", "other:b"})  # real delta
         assert b.is_latched("candidate:z") is False
+
+
+# ---------------------------------------------------------------------------
+# What the snapshot says about a load now
+# ---------------------------------------------------------------------------
+
+
+def _holds_a_load(brake: SwapBrake, after: float = 0.0) -> bool:
+    """The scheduler asks peek() and then acquire(). The second changes the brake, so a copy
+    is asked, with a clock of its own that may be *after* seconds ahead."""
+    later = copy.deepcopy(brake)
+    later._clock.advance(after)  # type: ignore[attr-defined]
+    return later.peek("m").action != "proceed" or later.acquire("m").action != "proceed"
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_the_snapshot_says_whether_a_load_is_held_and_until_when(seed: int) -> None:
+    """Compared with the brake's own gates after every step of a random life."""
+    chance, clk = random.Random(seed), FakeClock()
+    brake = _brake(clk, bucket_capacity=2.0, cooloff_seconds=4.0)
+    seen = set()
+    for _ in range(300):
+        step = chance.choice(["load", "load", "wait", "wait", "unload", "abort", "drain", "force"])
+        if step == "load" and brake.acquire("m").action == "proceed" and chance.random() < 0.8:
+            brake.record_load("m")
+        elif step == "wait":
+            clk.advance(chance.choice([0.1, 1.0, 5.0, 20.0]))
+        elif step == "unload":
+            brake.record_unload("m")
+        elif step == "abort":
+            brake.abort_probe()
+        elif step == "drain":
+            brake.set_drain(chance.random() < 0.2)
+        elif step == "force" and chance.random() < 0.2:
+            brake.force(release=chance.random() < 0.5, ttl_s=5.0)
+        before = dict(vars(brake))
+        told = brake.snapshot()
+        assert dict(vars(brake)) == before, "looking changes nothing"
+        held = _holds_a_load(brake)
+        assert told["holding"] is held, (told, vars(brake))
+        assert (told["hold_reason"] is None) is not held
+        left = told["hold_remaining_s"]
+        assert held or left == 0.0
+        if left > 0:
+            assert _holds_a_load(brake, max(0.0, left - 0.01)), (told, vars(brake))
+            assert not _holds_a_load(brake, left + 0.01), (told, vars(brake))
+        seen.add(held)
+    assert seen == {True, False}
+
+
+def test_swaps_in_a_row_are_held_until_the_bucket_has_a_token_again() -> None:
+    """The spacing between two loads ends sooner, and used to be all that was told."""
+    clk = FakeClock()
+    brake = _brake(clk)
+    for _ in range(2):
+        clk.advance(8.0)
+        brake.record_unload("old")
+        brake.record_load("new")
+    told = brake.snapshot()
+    assert told["hold_remaining_s"] == pytest.approx(12.0)
+    assert told["hold_reason"] == "token bucket empty"
+
+
+def test_a_refused_model_is_no_hold_on_the_others() -> None:
+    brake = _brake(FakeClock())
+    brake.note_infeasible("a:1b")
+    told = brake.snapshot()
+    assert (told["holding"], told["latched"]) == (False, ["a:1b"])

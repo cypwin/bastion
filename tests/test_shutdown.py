@@ -124,16 +124,15 @@ class TestQueueDrain:
 # ---------------------------------------------------------------------------
 
 
+SERVICE_FILE = Path(__file__).resolve().parent.parent / "systemd" / "bastion.service.example"
+
+
 class TestSystemdServiceFile:
     """Validate systemd service file configuration."""
 
     def test_timeout_stop_sec_exceeds_scheduler_timeout(self) -> None:
         """TimeoutStopSec must be > scheduler shutdown_timeout_seconds."""
-        service_path = Path(__file__).resolve().parent.parent / "systemd" / "bastion.service"
-        if not service_path.exists():
-            pytest.skip("Service file not found")
-
-        content = service_path.read_text()
+        content = SERVICE_FILE.read_text()
 
         # Extract TimeoutStopSec
         timeout_stop = None
@@ -155,21 +154,13 @@ class TestSystemdServiceFile:
 
     def test_service_type_is_notify(self) -> None:
         """Service must be Type=notify for sd_notify integration."""
-        service_path = Path(__file__).resolve().parent.parent / "systemd" / "bastion.service"
-        if not service_path.exists():
-            pytest.skip("Service file not found")
-
-        content = service_path.read_text()
-        assert "Type=notify" in content
+        content = SERVICE_FILE.read_text()
+        assert "Type=notify" in content.splitlines()
 
     def test_watchdog_sec_configured(self) -> None:
         """WatchdogSec must be configured for health monitoring."""
-        service_path = Path(__file__).resolve().parent.parent / "systemd" / "bastion.service"
-        if not service_path.exists():
-            pytest.skip("Service file not found")
-
-        content = service_path.read_text()
-        assert "WatchdogSec=" in content
+        content = SERVICE_FILE.read_text()
+        assert any(line.startswith("WatchdogSec=") for line in content.splitlines())
 
 
 # ---------------------------------------------------------------------------

@@ -1,10 +1,10 @@
-"""GPU profile table -- known-safe defaults for common NVIDIA GPUs.
+"""GPU profile table -- starting guesses for common NVIDIA GPUs.
 
-Maps GPU names (from nvidia-smi) to safe operating parameters. Used by
-``bastion validate`` for pre-flight checks and ``bastion stress-test``
-as initial estimates before calibration.
+Maps GPU names (from nvidia-smi) to figures that ``bastion --stress-test``
+starts from. Only the RTX 5090 was ever tested. The other rows are guesses
+from a card's memory size and class.
 
-Unknown GPUs receive conservative defaults. Users can contribute profiles
+Unknown GPUs get the lowest guesses. Users can contribute profiles
 for their hardware via pull request.
 """
 
@@ -15,11 +15,11 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class GPUProfile:
-    """Safe operating parameters for a specific GPU model."""
+    """Starting guesses for a specific GPU model."""
 
     name: str
     vram_total_mb: int
-    safe_swap_rate: int          # Max safe model swaps per minute
+    safe_swap_rate: int          # Model swaps per minute to start from
     vram_headroom_mb: int        # VRAM to reserve for OS/CUDA/display
     thermal_ceiling_c: int       # Max temp before pausing scheduling
     cooldown_seconds: int        # Minimum seconds between model swaps
@@ -47,7 +47,7 @@ _PROFILES: list[tuple[str, GPUProfile]] = [
         vram_headroom_mb=8192,
         thermal_ceiling_c=80,
         cooldown_seconds=2,
-        notes="use_mmap: false mandatory -- memory-mapped loading causes instability",
+        notes="use_mmap: false injected by default (hypothesized mitigation, one machine)",
     )),
     ("RTX 4090", GPUProfile(
         name="RTX 4090",
@@ -146,6 +146,21 @@ _PROFILES: list[tuple[str, GPUProfile]] = [
         cooldown_seconds=2,
     )),
 ]
+
+
+def suggested_cushion(total_vram_gb: float) -> tuple[float, float]:
+    """``headroom_gb`` and ``hardware_margin_gb`` to suggest for a card of this size.
+
+    The defaults suit a card of 24 GB or more. On a smaller one they leave too
+    little for models: 2 of 8 GB. docs/hardware-guide.md gives the same figures.
+    """
+    if total_vram_gb < 10:
+        return 2.0, 1.0
+    if total_vram_gb < 14:
+        return 3.0, 2.0
+    if total_vram_gb < 20:
+        return 4.0, 2.0
+    return 6.0, 2.0
 
 
 def lookup_profile(gpu_name: str) -> GPUProfile:

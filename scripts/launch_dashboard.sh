@@ -110,7 +110,8 @@ fi
 # 3. Last resort: a named env exists but is missing deps — try to install them.
 if ! _deps_ok && [ -n "${BASTION_CONDA_ENV:-}" ] && command -v python &>/dev/null; then
     echo "[..] Installing dashboard dependencies into '${BASTION_CONDA_ENV}'..."
-    python -m pip install "textual>=1.0" "httpx>=0.27" "psutil>=5.9" -q || true
+    # The same limits as in pyproject.toml
+    python -m pip install "textual>=1.0,<8.0" "httpx>=0.27,<1.0" "psutil>=5.9,<8.0" -q || true
 fi
 
 # 4. Still no usable interpreter — fail loudly, window stays open.
@@ -122,7 +123,7 @@ if ! _deps_ok; then
      or run 'conda activate <your-env>' before launching from a terminal."
     fi
     die "Python ($(command -v python)) is missing required packages: ${_DASH_DEPS}.
-     Install them:  python -m pip install textual httpx psutil
+     Install them:  python -m pip install -e '${PROJECT_DIR}[dashboard]'
      or point BASTION_CONDA_ENV at an environment that has them."
 fi
 
@@ -143,9 +144,16 @@ BASTION_PORT=11434
 STARTED_OLLAMA=""
 STARTED_BASTION=""
 
-# Helper: curl Ollama through bastion group (nftables blocks other GIDs on 11435)
+# The optional firewall rule lets only the group `bastion` reach Ollama on 11435, so
+# members go through sg. Everyone else must not: sg fails when there is no such
+# group, and asks for a password when the user is not in it.
+AS_BASTION=(/bin/sh -c)
+if id -nG "$(id -un)" 2>/dev/null | tr ' ' '\n' | grep -qx bastion; then
+    AS_BASTION=(sg bastion -c)
+fi
+
 ollama_check() {
-    sg bastion -c "curl -sf http://127.0.0.1:${OLLAMA_PORT}/" >/dev/null 2>&1
+    "${AS_BASTION[@]}" "curl -sf http://127.0.0.1:${OLLAMA_PORT}/" >/dev/null 2>&1
 }
 
 # ---------------------------------------------------------------------------
@@ -196,12 +204,8 @@ elif systemctl is-enabled --quiet ollama 2>/dev/null; then
 else
     # No systemd service — launch manually
     echo "[..] Starting Ollama on port ${OLLAMA_PORT} (no systemd service found)..."
+    # Only the port: the user's own Ollama settings hold.
     OLLAMA_HOST="127.0.0.1:${OLLAMA_PORT}" \
-    OLLAMA_MAX_LOADED_MODELS=4 \
-    OLLAMA_NUM_PARALLEL=1 \
-    OLLAMA_GPU_OVERHEAD=2147483648 \
-    OLLAMA_FLASH_ATTENTION=1 \
-    OLLAMA_KV_CACHE_TYPE=q8_0 \
         nohup ollama serve >> "${LOG_DIR}/ollama-serve.log" 2>&1 &
     STARTED_OLLAMA=$!
 
@@ -230,7 +234,7 @@ if curl -sf "http://127.0.0.1:${BASTION_PORT}/broker/health" >/dev/null 2>&1; th
     echo "[ok] BASTION already running on port ${BASTION_PORT}"
 else
     echo "[..] Starting BASTION broker..."
-    sg bastion -c "PYTHONPATH=src python -m bastion --config config/broker.yaml >> '${LOG_DIR}/bastion-broker.log' 2>&1" &
+    "${AS_BASTION[@]}" "PYTHONPATH=src exec python -m bastion >> '${LOG_DIR}/bastion-broker.log' 2>&1" &
     STARTED_BASTION=$!
 
     for i in $(seq 1 20); do
@@ -259,8 +263,17 @@ echo ""
 cleanup() {
     if [ -n "${STARTED_BASTION}" ] && kill -0 "${STARTED_BASTION}" 2>/dev/null; then
         echo "Stopping BASTION (PID ${STARTED_BASTION})..."
-        kill "${STARTED_BASTION}" 2>/dev/null
-        wait "${STARTED_BASTION}" 2>/dev/null || true
+        # sg only waits in front of the broker: ending sg alone leaves the broker running.
+        local pids
+        pids="${STARTED_BASTION} $(pgrep -P "${STARTED_BASTION}" | tr '\n' ' ')"
+        # shellcheck disable=SC2086
+        kill ${pids} 2>/dev/null
+        for i in $(seq 1 30); do
+            # shellcheck disable=SC2086
+            kill -0 ${pids} 2>/dev/null || { pids=""; break; }
+            sleep 0.5
+        done
+        [ -z "$pids" ] || echo "[!!] BASTION is still finishing a request. To end it now: kill -9 ${pids}"
     fi
     rm -f "$LOCK_FILE"
 }

@@ -300,7 +300,7 @@ class TestReconcileTrueUp:
 
 
 # ---------------------------------------------------------------------------
-# registry_lookup — tag-aware /api/ps name → registry resolution (S130)
+# registry_lookup — tag-aware /api/ps name → registry resolution
 # ---------------------------------------------------------------------------
 
 class TestRegistryLookup:
@@ -360,7 +360,7 @@ class TestReconcileTagAwareAlwaysAllowed:
 
 
 # ---------------------------------------------------------------------------
-# ResidencyCache bounded stale-OK (S130)
+# ResidencyCache bounded stale-OK
 # ---------------------------------------------------------------------------
 
 class TestResidencyStaleness:

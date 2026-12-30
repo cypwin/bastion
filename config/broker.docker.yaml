@@ -1,0 +1,13 @@
+# The config inside the Docker image, at /etc/bastion/broker.yaml.
+#
+# Everything it does not name is at its default; docs/configuration.md lists it all.
+# The two docker-compose.yml files say where Ollama is and pass the key on.
+
+server:
+  # Every address of the container. On 127.0.0.1 nothing outside it would get in.
+  host: "0.0.0.0"
+
+auth:
+  # With an address like that, BASTION starts only once a key is set. This file has none:
+  # give the container your own in BASTION_API_KEYS.
+  enabled: true

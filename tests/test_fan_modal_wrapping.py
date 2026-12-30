@@ -95,3 +95,19 @@ async def test_auto_trigger_detail_keeps_its_tail() -> None:
 
     assert "GPU-safe floor" in text
     assert text.rstrip().endswith(")")
+
+
+@pytest.mark.asyncio
+async def test_auto_trigger_detail_says_when_a_hand_pick_is_the_floor() -> None:
+    """A hand-picked speed is the curve's minimum; the dialog must say so."""
+    with patch("bastion.dashboard.modals.fan_control_available", return_value=True):
+        app = _AutoFanHarness()
+        app._manual_fan_speed = "90"
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            modal = next(
+                s for s in app.screen_stack if isinstance(s, FanControlModal)
+            )
+            text = str(_auto_detail_label(modal).content)
+
+    assert "90% minimum" in text

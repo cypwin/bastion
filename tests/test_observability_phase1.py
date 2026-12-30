@@ -38,6 +38,7 @@ from bastion.models import (
 )
 from bastion.server import create_admin_app, create_app
 from bastion.taskstore import TaskStore
+from tests.routes import routes_of
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -187,7 +188,7 @@ class TestA2AStatsRouteRegistration:
     def test_stats_route_on_single_port_app(self, obs_config: BrokerConfig) -> None:
         """create_app() includes /a2a/stats route."""
         app = create_app(obs_config)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         assert "/a2a/stats" in paths
 
     def test_stats_route_on_admin_app(
@@ -195,19 +196,13 @@ class TestA2AStatsRouteRegistration:
     ) -> None:
         """create_admin_app() includes /a2a/stats route."""
         app = create_admin_app(obs_config_two_port)
-        paths = {r.path for r in app.routes if hasattr(r, "path")}
+        paths = set(routes_of(app))
         assert "/a2a/stats" in paths
 
     def test_stats_route_is_get(self, obs_config: BrokerConfig) -> None:
         """/a2a/stats is a GET endpoint."""
         app = create_app(obs_config)
-        for route in app.routes:
-            if hasattr(route, "path") and route.path == "/a2a/stats":
-                methods = getattr(route, "methods", set())
-                assert "GET" in methods
-                break
-        else:
-            pytest.fail("/a2a/stats route not found")
+        assert "GET" in routes_of(app).get("/a2a/stats", set())
 
 
 # ---------------------------------------------------------------------------
@@ -504,11 +499,11 @@ class TestSafetyLimitsBarBudget:
     """Verify SafetyLimitsBar threshold management via update_limits()."""
 
     def test_default_budget(self) -> None:
-        """Default VRAM limit is the fallback value (26.0 GB)."""
+        """No built-in VRAM limit: the figure is the broker's, or unknown."""
         from bastion.dashboard.statusbar import SafetyLimitsBar
 
         bar = SafetyLimitsBar()
-        assert bar._max_vram_gb == 26.0
+        assert bar._max_vram_gb is None
 
     def test_update_limits_from_api(self) -> None:
         """update_limits sets the VRAM limit from the API value."""
@@ -518,21 +513,21 @@ class TestSafetyLimitsBarBudget:
         bar.update_limits(24.0, None)
         assert bar._max_vram_gb == 24.0
 
-    def test_update_limits_none_keeps_default(self) -> None:
+    def test_update_limits_none_keeps_the_last_value(self) -> None:
         """update_limits(None, None) does not change limits."""
         from bastion.dashboard.statusbar import SafetyLimitsBar
 
-        bar = SafetyLimitsBar()
+        bar = SafetyLimitsBar(max_vram_gb=24.0)
         bar.update_limits(None, None)
-        assert bar._max_vram_gb == 26.0
+        assert bar._max_vram_gb == 24.0
 
-    def test_update_limits_zero_keeps_default(self) -> None:
+    def test_update_limits_zero_keeps_the_last_value(self) -> None:
         """update_limits(0, 0) does not change limits (zero guard)."""
         from bastion.dashboard.statusbar import SafetyLimitsBar
 
-        bar = SafetyLimitsBar()
+        bar = SafetyLimitsBar(max_vram_gb=24.0)
         bar.update_limits(0.0, 0)
-        assert bar._max_vram_gb == 26.0
+        assert bar._max_vram_gb == 24.0
 
     def test_update_limits_updates_render(self) -> None:
         """Rendered bar reflects the updated VRAM limit value."""
@@ -544,12 +539,13 @@ class TestSafetyLimitsBarBudget:
         assert "20.0GB" in text.plain
 
     def test_render_with_default_budget(self) -> None:
-        """Rendered bar uses default limit when no update is called."""
+        """Rendered bar claims no limit before the broker has answered."""
         from bastion.dashboard.statusbar import SafetyLimitsBar
 
         bar = SafetyLimitsBar()
         text = bar.render()
-        assert "26.0GB" in text.plain
+        assert "unknown" in text.plain
+        assert "GB" not in text.plain
 
     def test_render_shows_temp_threshold(self) -> None:
         """Rendered bar includes temperature threshold."""

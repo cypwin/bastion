@@ -1,4 +1,4 @@
-"""Tests for S6 session profiles, intent declarations, and /broker/intent API.
+"""Tests for session profiles, intent declarations, and /broker/intent API.
 
 Tests cover:
   - SessionProfile and IntentDeclaration Pydantic model parsing
@@ -6,8 +6,8 @@ Tests cover:
   - GET /broker/intents listing
   - Priority mapping: council->INTERACTIVE, extraction->PIPELINE, embedding->BACKGROUND
   - Integration with BrokerConfig session_profiles
-  - Intent-based priority resolution in the proxy (S11)
-  - Intent lifecycle: declare -> active -> complete/delete (S11)
+  - Intent-based priority resolution in the proxy
+  - Intent lifecycle: declare -> active -> complete/delete
 """
 
 from __future__ import annotations
@@ -284,7 +284,7 @@ class TestPriorityMapping:
 
 
 # ---------------------------------------------------------------------------
-# Intent-based priority resolution in proxy (S11)
+# Intent-based priority resolution in proxy
 # ---------------------------------------------------------------------------
 
 
@@ -369,7 +369,7 @@ class TestIntentPriorityResolution:
 
 
 # ---------------------------------------------------------------------------
-# Intent lifecycle: declare -> active -> complete/delete (S11)
+# Intent lifecycle: declare -> active -> complete/delete
 # ---------------------------------------------------------------------------
 
 

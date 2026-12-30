@@ -36,7 +36,6 @@ coverage.xml
 # Project-specific ignores
 CLAUDE.md
 _archive/
-ARCHIVE/
 prompts/
 plans/
 logs/
@@ -63,17 +62,14 @@ config/broker.yaml
 /objects
 /refs
 
-# Session notes (personal)
-CRASH_ROOT_CAUSE.md
-CRASH_most_recent_chat.md
-BASTION_LLM_INVENTORY.md
-QUERIES_DRs.txt
-TO_ADD_TO_DASHBOARD_BUTTONS_OPTION_TO_OPEN_NEW_TMUX.txt
-
-# Personal / interview / session artifacts (never commit)
+# Working notes at the top of the checkout
+/*.txt
+!/constraints.txt
+/CRASH_*.md
+/LATEST_*.md
+/*_INVENTORY.md
+/*-chunk-*.md
 *.pdf
-LATEST_BASTION.md
-interview-aid-chunk-bastion.md
 
 # Raw screen captures dropped into docs/demo/ while iterating on the TUI.
 # Deliberately-named demo assets (dashboard-*.png/svg, *.gif, *.cast) still
@@ -81,18 +77,17 @@ interview-aid-chunk-bastion.md
 # cannot sweep megabytes of unnamed stills into the history.
 docs/demo/Screenshot*.png
 
-# Git worktree pointer files. Under the bwrap sandbox these are bind-mounted to
-# /dev/null and surface as character-special files; they do not exist outside
-# it. Mirrors the matching sdist exclude in pyproject.toml.
+# Some sandboxes leave these behind in place of git's worktree files.
 config.lock
 config.worktree
 
-# Internal design specs — kept locally, never published. These document HOW
-# features were designed (dev rationale), not how to run BASTION; they carry no
-# product-runtime value and are not shipped. ADRs (docs/adrs/) stay tracked.
+# Design notes stay local. What was decided, and why, is in docs/adrs/.
 docs/design/specs/
 
-# Session-scoped artifacts (transient plans, council runs, visual companions)
+# A status record of the maintainer's own checkout.
+.estate/
+
+# Scratch files
 tmp/
 tmp_*.md
 tmp_*.sh

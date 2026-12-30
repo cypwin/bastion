@@ -1,50 +1,175 @@
 # BASTION Architecture
 
-## Three-Layer Design
+BASTION is one Python process between your programs and [Ollama](https://ollama.com). It
+decides which request runs next, and whether the graphics card may take it. The tour below
+follows one request through it. The sections after the tour hold the details.
 
-BASTION is structured as three cooperating layers sharing in-memory state:
+## The Tour
 
-### Layer 1: Ollama Proxy (`/api/*`)
+```
+   programs, agents                other agents            you: curl, dashboard
+        │ /api  /v1                     │ /a2a                    │ /broker
+        ▼                               ▼                         ▼
+ ┌── 1 the door ────────────────────────────────────────────────────────────────┐
+ │   web pages from elsewhere: out    key: for other machines, once you set one │
+ │   management token: for deleting models and for the brakes, once you set one │
+ └──────┬───────────────────────────────┬─────────────────────────┬─────────────┘
+        ▼                               │                         ▼
+   2 translation                        │                 status, metrics,
+     /v1 becomes /api                   │                 drain, preload
+        ▼                               ▼
+ ┌── 3 the queue ───────────────────────────────┐
+ │   one line per model, by priority            │
+ └──────┬───────────────────────────────────────┘
+        ▼
+   4 the rests         has the card worked without a break?
+        ▼
+   5 the card          can it be read? too hot? too much power?
+        ▼
+   is the model loaded? ── yes ───────────────────────────────┐
+        │ no                                                  │
+        ▼                                                     │
+   6 the swap brake    was the last load long enough ago?     │
+        ▼                                                     │
+   7 the booking       is there room? if not, unload others   │
+        ▼                                                     ▼
+ ┌──────────────────────────────────────────────────────────────────────────────┐
+ │   Ollama, on port 11435, with one NVIDIA card                                │
+ └──────────────────────────────────────────────────────────────────────────────┘
+```
 
-The transparent reverse proxy that makes BASTION invisible to Ollama clients. Every request to `localhost:11434/api/*` passes through here.
+A request that has to wait stays in the queue. The scheduler looks again about ten times a
+second, and the answer to "why?" is on `/broker/queue`.
 
-**Responsibilities:**
-- Parse request body to extract model name and streaming flag
-- Inject safety overrides (`use_mmap: false`, default `num_ctx`)
-- Detect priority tier from `X-Broker-Priority` header or User-Agent heuristics
-- For scheduled endpoints (`/api/generate`, `/api/chat`, `/api/embed`): enqueue in the AffinityQueue and await scheduler grant
-- For passthrough endpoints (`/api/tags`, `/api/ps`, `/api/show`, etc.): forward directly
-- Stream NDJSON responses without buffering (critical for `ollama run`)
-- Record circuit breaker success/failure for backend health tracking
-- Cache `/api/tags` response for graceful degradation when Ollama is down
+### 1. The Door
 
-### Layer 2: Admin API (`/broker/*`)
+Four checks come before anything is queued:
 
-Management and monitoring endpoints for operators and the TUI dashboard.
+| Check | Who it stops | On by default |
+|---|---|---|
+| Web pages | Pages from elsewhere that your browser has open. Pages that Ollama itself would let in may use `/api` and `/v1` | Yes |
+| Key | Callers from other machines. A start on a network address without a key is refused | No |
+| Management token | Anyone who wants to pull or delete a model, restart BASTION, or lift a brake. Programs on the same machine too | No |
+| Rate limit | One address that sends too much | No |
 
-**Responsibilities:**
-- Expose broker status, queue depth, GPU health, VRAM ledger
-- Model management (preload, unload)
-- Scheduler control (drain, resume)
-- Kubernetes-compatible health probes (`/broker/livez`, `/broker/readyz`)
-- Prometheus metrics endpoint
-- Intent declaration for scheduler optimization
-- Recent request trace viewer
+The [security guide](security.md) says what each one keeps out, and what none of them does.
+Decision record: [ADR-006](adrs/ADR-006-auth-model.md). Code: `rebindguard.py`, `auth.py`,
+`management_gate.py`, `ratelimit.py`.
 
-### Layer 3: A2A Agent Interface (`/a2a/*`, `/.well-known/*`)
+### 2. The Translation
 
-Agent-to-Agent protocol endpoints for machine-to-machine communication.
+Many programs speak OpenAI's language, not Ollama's. BASTION turns `/v1/chat/completions`,
+`/v1/completions` and `/v1/embeddings` into Ollama's own requests, and the answers back. So
+they wait in the same queue and count in the same budget as all others.
 
-**Responsibilities:**
-- Agent card discovery (three-tier disclosure: public, extended, admin)
-- Task lifecycle management (create, get, cancel, stream)
-- Skill routing (infer, batch_infer, preload, status)
-- Model leases with hybrid eviction triggers
-- SSE streaming for real-time task updates
+Decision record: [ADR-013](adrs/ADR-013-openai-route-translation.md). Code:
+`openai_compat.py`.
+
+### 3. The Queue
+
+Every model has a line of its own. The model that is loaded goes first, which saves swaps.
+Loaded models can answer side by side, but each one answers one request at a time. Waiting
+raises a request's priority. That does not promise it a turn: a model that is kept busy
+can hold up another one ([Priority System](#priority-system)).
+
+On its way in, a request gets `use_mmap: false` and a context size of 4,096 tokens or what
+you set for the model, unless it names its own.
+Code: `proxy.py`, `queue.py`, `scheduler.py`.
+
+### 4. The Rests
+
+After 30 seconds of steady work, BASTION holds new requests back for half a second in every
+20 seconds. Near the card's power limit it begins after 15 seconds and does it a little more
+often. An answer that is already running is never interrupted. Longer rests exist too, but
+you have to turn them on.
+
+Decision record: [ADR-012](adrs/ADR-012-gpu-strain-governor.md). Code: `StrainGovernor` in
+`scheduler.py`.
+
+### 5. The Card, and the Unknown
+
+BASTION reads the card with `nvidia-smi`. A reading that fails is not a safe one, so there
+are three states:
+
+| State | When | New work |
+|---|---|---|
+| `ok` | The card answered | Runs, unless the card is too hot or draws too much power |
+| `unknown` | The reading failed, hung or came back as an error | One failure refuses a model load. A second one, at least a second later, pauses all new work |
+| `unmonitored` | No `nvidia-smi`, or a card that gives no figures | Runs, and nothing is watched |
+
+The first good reading ends the pause. You can also end it by hand and work blind
+(`POST /broker/resume`).
+
+Decision record: [ADR-014](adrs/ADR-014-unreadable-gpu-is-unknown.md). Code: `health.py`.
+
+### 6. The Swap Brake
+
+Loading a model into the card, often in place of another one, is a swap. The brake limits
+how fast swaps follow each other:
+
+- at least 8 seconds between two loads,
+- over time about 2.5 swaps a minute, when each has to unload another model first,
+- and when they still come too fast, a stop of 30 to 60 seconds. Then one load goes through
+  as a trial.
+
+It counts BASTION's own loads and unloads and needs no reading from the card. So it still
+works when the card can't be read, and then allows half as many over time. A model that
+would only be swapped in and out is refused with a 503 instead of waiting. The figures are a
+cautious guess, not a measured limit.
+
+Code: `swapbrake.py`. Settings: `scheduler.swap_brake`.
+
+### 7. The Booking
+
+A model's memory is booked before it loads. The check for room and the booking are one
+step, so two loads can't both count on the same free space. The size comes from your
+config, or else from the size of the model's file plus a margin. If there is no room,
+BASTION unloads idle models. It leaves alone a model that is answering, one that an agent
+has reserved, one you marked `always_allowed`, and one that a program asked Ollama to keep.
+A model that is bigger than the whole budget is refused at once.
+
+After the load, Ollama's own figure counts if it is the larger one. A load that fails gives
+its booking back. A load that you ask for with `POST /broker/preload` passes steps 5 to 7 as
+well, but it is refused where a request would wait, and it unloads nothing to make room. If
+the model does not fit beside what is loaded, the answer is a 409. More in
+[VRAM Management](#vram-management). Code: `vram.py`.
+
+### What Goes Around the Queue
+
+| What | What happens to it |
+|---|---|
+| Lists and questions, such as `/api/tags` | Passed on at once |
+| Pull, push, delete, copy, create | Passed on, behind the management token if there is one |
+| `/api/embeddings`, `/v1/messages`, `/v1/responses` and any other `/v1` route that runs a model | Passed on without booking or brake. Refused with a 503 only while BASTION takes no new work, or while the card is over its limits. `proxy.openai_unscheduled: refuse` closes the `/v1` ones |
+| Models that Ollama runs in its cloud or on another machine | Passed on, because they take no place on the card |
+| Programs that talk to Ollama's own port, 11435 | BASTION does not see them. A [firewall rule](security.md#nftables-port-lockdown) can stop them |
+
+### When Something Is Down
+
+- **Ollama does not answer.** A [circuit breaker](#circuit-breaker) refuses requests at once
+  instead of letting them pile up.
+- **Ollama or the card hangs.** A [watchdog](#watchdog-process-monitor) looks every ten
+  seconds. After three failures in a row it stops new work, and lets it go on when both
+  answer again.
+
+### The Agent Interface
+
+Other programs can hand BASTION whole tasks over `/a2a`: one prompt, a batch, or a request
+to load and reserve a model. The work waits in the same queue. The routes borrow ideas from
+the A2A protocol, but BASTION is [not an A2A server](api.md#a2a-routes-a2a). They are off by
+default. Code: `a2a.py`, `taskstore.py`.
+
+### What Is Remembered
+
+The queue, the bookings, the tasks and the reservations live in memory, and a restart
+clears them. With `persistence.enabled: true`, agent tasks and the audit log also go to a
+SQLite file. A request that waited when BASTION stopped has to be sent again.
 
 ---
 
 ## Request Flow
+
+The way of an `/api` request once more, with the names used in the code.
 
 ```
 Client (ollama run / curl / agent)
@@ -57,23 +182,27 @@ OllamaProxy.handle_request()
   |-- Inject use_mmap: false, default num_ctx
   |-- Detect priority tier (header / User-Agent)
   |-- Is scheduled endpoint? (/api/generate, /api/chat, /api/embed)
+  |     |    (one that only unloads a model goes straight to Ollama)
   |     |
-  |     YES: Create QueuedRequest
+  |     YES: Refuse with 503 if Ollama can't be reached (or the breaker is open)
+  |     |    Create QueuedRequest
   |     |    Call _enqueue_fn() -> (grant_event, done_fn)
+  |     |    Is the model installed? If not, answer Ollama's 404 here
   |     |    AffinityQueue.enqueue() -> model sub-queue
   |     |    Scheduler.notify() -> wake scheduler loop
   |     |    await grant_event (blocks until scheduler grants)
   |     |
   |     |    [Scheduler loop runs in background]
   |     |    Scheduler._process_tick()
-  |     |      |-- Check GPU health (nvidia-smi)
+  |     |      |-- Check GPU health (nvidia-smi, about once a second)
   |     |      |-- Phase 1: dispatch to co-resident models (non-blocking)
   |     |      |     |-- For each model with queued work:
   |     |      |     |     Is model resident? (ResidencyCache)
   |     |      |     |     Has in-flight request? (serialize same-model)
+  |     |      |     |     Still loaded? (asks Ollama again; if not -> phase 2)
   |     |      |     |     -> Dispatch concurrently (up to max_concurrent)
   |     |      |-- Phase 2: handle non-resident model (swap needed)
-  |     |      |     |-- Check cooldown (dynamic swap rate limiter)
+  |     |      |     |-- Pause since the last load over? Swap brake free?
   |     |      |     |-- VRAM reservation (assume/confirm/forget)
   |     |      |     |-- Evict models if needed (least-useful first)
   |     |      |     |-- Dispatch (blocking -- serialized swap)
@@ -84,7 +213,7 @@ OllamaProxy.handle_request()
   |     |
   |     NO: Forward directly to Ollama (passthrough)
   |
-  |-- Check circuit breaker (fast-fail if open)
+  |-- Check circuit breaker again (it may have opened during the wait)
   |-- Forward to Ollama backend (http://127.0.0.1:11435)
   |     |
   |     |-- Streaming: _stream_response() -> NDJSON passthrough
@@ -103,19 +232,19 @@ Response returned to client
 
 ## VRAM Management
 
-BASTION uses a multi-layer VRAM management strategy to prevent overcommit and crashes.
+BASTION uses several checks to keep the loaded models within the card's memory.
 
 ### VRAM Budget
 
 ```
-Total VRAM:     32 GB (example — adjust for your GPU)
-Headroom:       -3.5 GB (OS, display, CUDA overhead, KV cache)
-                ------
-Usable budget:  28.5 GB (max_vram_gb, computed = total - headroom)
-Safety margin:  10% of total (VRAMManager)
+Total VRAM:         32 GB (example — adjust for your GPU)
+Cushion:           -3.5 GB (max(headroom_gb, hardware_margin_gb))
+Non-Ollama reserve: -3.5 GB (desktop compositor, other CUDA work)
+                    ------
+Usable budget:      25.0 GB (max_vram_gb)
 ```
 
-`max_vram_gb` is a computed property (`total_vram_gb - headroom_gb`), not a settable config key — tune the budget via `gpu.total_vram_gb` and `gpu.headroom_gb`. The values above match the shipped `config/broker.yaml` (`headroom_gb: 3.5`); the model-level default headroom is 6.0 GB (→ 26 GB usable).
+`max_vram_gb` is a computed property, not a settable config key: `total_vram_gb - max(headroom_gb, hardware_margin_gb) - non_ollama_reserve_gb`. It is the one budget every gate reads: the `VRAMManager` ledger (built with `VRAMManager.for_config`), admission, eviction, the pinned-set check, the usage alert and `/broker/status`. The values above are an example; the model-level defaults are 6.0 GB headroom and no reserve (→ 26 GB usable on a 32 GB card).
 
 ### Data Sources
 
@@ -143,7 +272,7 @@ The VRAMManager eliminates TOCTOU (Time-of-Check-Time-of-Use) races by atomicall
 
 **Concurrency safety:** The Lock in `reserve()` is defense-in-depth. Python's asyncio cooperative scheduling already makes synchronous code between await points atomic, but the lock prevents bugs from future refactoring.
 
-**TTL safety net:** Reservations expire after 120 seconds (configurable). A background sweep reclaims expired reservations to prevent permanent VRAM leaks from crashed load operations.
+**TTL safety net:** Reservations expire after 120 seconds. A background sweep reclaims expired reservations to prevent permanent VRAM leaks from crashed load operations.
 
 ### VRAM Convergence
 
@@ -151,7 +280,7 @@ After unloading a model, Ollama's scheduler doesn't free VRAM instantly. `VRAMMa
 
 ### ResidencyCache
 
-The scheduler needs to know which models are currently loaded. To avoid hammering Ollama's `/api/ps` on every scheduling tick, a `ResidencyCache` wraps the query with a 1-second TTL. The cache is explicitly invalidated after BASTION-initiated load/unload operations.
+The scheduler needs to know which models are currently loaded. To avoid hammering Ollama's `/api/ps` on every scheduling tick, a `ResidencyCache` wraps the query with a 1-second TTL. The cache is explicitly invalidated after BASTION-initiated load/unload operations, and right before work goes to a loaded model, because Ollama also drops models by itself. Ollama may leave a busy model out of its list for a moment, so a model with a running request counts as loaded until that request ends.
 
 ---
 
@@ -170,12 +299,13 @@ The scheduler needs to know which models are currently loaded. To avoid hammerin
 
 Priority is determined in order of precedence:
 1. **Explicit header**: `X-Broker-Priority: pipeline`
-2. **User-Agent heuristic**: User-Agent containing "ollama" -> INTERACTIVE
-3. **Default**: AGENT
+2. **Declared intent**: `X-Broker-Intent: <intent_id>` -> the priority of that [intent](api.md#intents-one-priority-for-a-group-of-requests)
+3. **User-Agent heuristic**: User-Agent containing "ollama" -> INTERACTIVE
+4. **Default**: AGENT
 
 ### Priority Aging
 
-Effective priority increases over time to prevent starvation:
+Effective priority rises while a request waits:
 
 ```
 effective_priority = base_priority + (age_seconds * aging_rate) + affinity_bonus
@@ -183,7 +313,18 @@ effective_priority = base_priority + (age_seconds * aging_rate) + affinity_bonus
 
 With `aging_rate = 2.0`:
 - A BACKGROUND request (base=10) waiting 45 seconds has effective priority 100
-- This equals a fresh INTERACTIVE request, ensuring background jobs eventually get served
+- This equals a fresh INTERACTIVE request
+
+Aging decides two things: the order of the requests for one model, and which model is
+loaded next. It does not promise every request a turn:
+
+- **Between models that are loaded already** the current one goes first, then the one
+  with the longest line.
+- **A model with steady work keeps the card.** A model that needs its memory waits, up to
+  `proxy.queue_timeout_seconds`. That is by choice (maintainer, 2026-12-23): a forced
+  turn would cost extra model swaps.
+- **Only the first in line is considered for loading.** A small model that would fit
+  waits behind a big one that does not fit yet.
 
 ### Model Affinity Bonus
 
@@ -221,7 +362,8 @@ Requests are grouped into per-model sub-queues. `pick_next()` scans all sub-queu
 - `working -> failed` (skill handler error, timeout, circuit open)
 - `working -> canceled` (via DELETE during processing)
 
-Terminal tasks are compacted from the active store into a completed store that retains only task_id, status, error, artifacts, and a result summary. Compacted tasks are garbage collected after `task_ttl_seconds` (default 1 hour).
+When a task is over, only its result is kept: the state, the artifacts and the first 500
+characters of the answer. It is forgotten after `a2a.task_ttl_seconds` (default 1 hour).
 
 ### Circuit Breaker
 
@@ -236,102 +378,41 @@ Three-state breaker protecting BASTION from cascading failures when Ollama is do
 ```
 
 - **CLOSED**: Normal operation. Backend calls proceed. Consecutive failures counted.
-- **OPEN**: Fast-fail with 503. No backend calls. Wait `recovery_timeout` (30s default).
-- **HALF_OPEN**: Allow one probe request. Success -> CLOSED. Failure -> OPEN (reset timer).
+- **OPEN**: New inference requests get a 503 at once and are not queued. Wait `recovery_timeout` (30s default).
+- **HALF_OPEN**: Requests go through again. The first answer -> CLOSED. The first failure -> OPEN (reset timer).
+
+BASTION asks Ollama which models are loaded about once a second, also while the circuit
+is open. The first answer closes the circuit, so requests go through again soon after
+Ollama is back, whatever is left of `recovery_timeout`.
+
+Only a call that finds no Ollama counts as a failure: a refused or broken connection.
+An error status such as 500 is an answer, so it closes the circuit. All models share
+one breaker, and a broken model must not shut out the others. A call that goes over
+`proxy.inference_timeout_seconds` does not count either, because a long answer looks
+the same as a hung Ollama. The watchdog finds a hung Ollama and pauses new work.
 
 **Configuration:**
 - `failure_threshold`: 5 consecutive failures to trip open
-- `recovery_timeout`: 30 seconds before half-open probe
+- `recovery_timeout`: 30 seconds before half-open probe, if Ollama has not answered before
 
 **Graceful degradation:** When the circuit is open and a client requests `/api/tags`, BASTION returns the last cached successful response.
 
-### Task Store (Dual-Store Architecture)
+### Task Store
 
-The `TaskStore` manages A2A task lifecycle with a dual-store architecture designed for memory efficiency and bounded resource usage.
+`TaskStore` keeps the A2A tasks in three places, each with an upper limit:
 
-```
-                  create()
-                     |
-                     v
-              +--------------+
-              | Active Store |  (Dict[str, A2ATaskRecord])
-              | max: 10,000  |
-              +------+-------+
-                     |
-           update_state() to terminal
-           (completed/failed/canceled)
-                     |
-                     v
-           CompactedResult.from_record()
-                     |
-                     v
-            +-----------------+
-            | Completed Store |  (OrderedDict[str, CompactedResult])
-            | max: 50,000     |
-            +--------+--------+
-                     |
-              TTL expired or
-              capacity overflow
-                     |
-                     v
-            +----------------+
-            | Tombstones     |  (OrderedDict[str, float])
-            | max: 10,000    |
-            +----------------+
-```
+| Where | What is in it | At most |
+|---|---|---|
+| Active | Tasks that wait or run, in full | 10,000 |
+| Completed | The results of tasks that are over | 50,000 |
+| Tombstones | The ids of tasks that are forgotten | 10,000 |
 
-**Active store:** Holds full `A2ATaskRecord` objects for tasks in `submitted` or `working` state. Bounded to 10,000 entries with three-stage backpressure:
-- **NORMAL** (< 80% capacity): accept all tasks
-- **PRESSURE** (80-100%): accept tasks but reduce completed TTL to 5 minutes
-- **OVERLOADED** (100%): reject new tasks with `TaskStoreFullError` (retry after 60s)
+From 8,000 active tasks on, results are kept for five minutes only. At 10,000, new tasks are
+refused. Once a minute the store drops what has run out.
 
-Hysteresis prevents oscillation: PRESSURE -> NORMAL requires dropping below 70%.
-
-**Completed store:** Holds lightweight `CompactedResult` objects (frozen dataclass, ~200 bytes each). Retains `task_id`, final `status`, output `artifacts` (as immutable tuple), a 500-char `result_summary`, any `error` message, and a monotonic `completed_at` timestamp. Bounded to 50,000 entries (FIFO eviction).
-
-**Tombstones:** Records that a task existed but was evicted. Allows distinguishing "never existed" from "existed but expired". Bounded to 10,000 entries. Swept after 2x completed TTL.
-
-**Periodic cleanup:** A background task runs every 60 seconds to sweep expired entries from all three stores and clean up orphaned SSE subscriber queues.
-
-### CompactedResult Lifecycle
-
-When a task reaches a terminal state via `TaskStore.update_state()`:
-
-1. `CompactedResult.from_record(record)` extracts a summary:
-   - Copies `task_id`, `state`, `error`
-   - Extracts first 500 chars of text from the first text/data artifact as `result_summary`
-   - Freezes `output_artifacts` as an immutable tuple
-   - Records `completed_at` using `time.monotonic()`
-2. The compacted result is stored in the completed `OrderedDict`
-3. The full `A2ATaskRecord` is removed from the active store
-4. If the completed store exceeds `completed_maxsize`, the oldest entry is evicted to tombstones
-
-This compaction reduces per-task memory from ~2-10 KB (full record with artifacts, params) to ~200 bytes (frozen dataclass with summary).
-
-### Safe State Transitions (`_safe_transition`)
-
-All A2A task state transitions are routed through `A2AHandler._safe_transition()`, which wraps `TaskStore.update_state()` with graceful error handling:
-
-```python
-def _safe_transition(self, task_id: str, new_state: A2ATaskState) -> bool:
-    try:
-        self._store.update_state(task_id, new_state)
-        return True
-    except KeyError:    # Task already compacted (race with cancel)
-        return False
-    except ValueError:  # Invalid transition (e.g., completed -> working)
-        return False
-```
-
-This pattern handles three race conditions:
-- **Cancel + complete race:** A task is canceled via `DELETE` while its handler is completing. The handler's `_safe_transition(COMPLETED)` returns `False` because the task was already compacted by the cancel path.
-- **Double transition:** A handler accidentally tries to transition twice. The second call returns `False` because the task is no longer in the active store.
-- **Post-compaction update:** A handler holds a stale reference to a record that was already compacted. `KeyError` is caught and logged at DEBUG level.
-
-The valid transition map enforces the A2A state machine:
-- `submitted` -> `working`, `canceled`, `failed`
-- `working` -> `completed`, `failed`, `canceled`
-- Terminal states (`completed`, `failed`, `canceled`) -> no transitions allowed
+A task can be cancelled at the moment it finishes. Every change of state goes through
+`A2AHandler._safe_transition()`, and the first one wins: the second finds the task already
+over and is ignored.
 
 ### Lease States
 
@@ -347,7 +428,9 @@ Model leases use hybrid eviction triggers:
 **Eviction triggers (checked in order):**
 1. Request count exhausted (`remaining_requests <= 0`)
 2. Absolute TTL expired
-3. Idle timeout exceeded (no activity for `idle_timeout` seconds)
+3. Idle timeout exceeded (no heartbeat for `idle_timeout` seconds, and no request for the model in the queue or running)
+
+A lease made by the `preload` skill ends together with its reservation, so the model is free at that moment.
 
 **Fencing tokens:** Each lease gets a monotonically increasing fencing token. Heartbeat requests must provide the correct token, preventing zombie leases from stale clients.
 
@@ -355,15 +438,15 @@ Model leases use hybrid eviction triggers:
 
 ## Swap Rate Limiter
 
-Under sustained rapid model-swap load, GPU drivers can reach an unrecoverable state; exact thresholds vary by hardware. BASTION uses a dynamic swap rate limiter with conservative, configurable thresholds to stay well below observed instability zones:
+The older of the two limits on swaps; the other is the [swap brake](#6-the-swap-brake). It counts the model loads of the last minute and makes the pause between two loads longer when there are many:
 
 ```
-Normal  (< 4 swaps/min):   cooldown = 2.0s
-Warn    (4-5 swaps/min):   cooldown = 5.0s
-Critical (>= 6 swaps/min): cooldown = 10.0s
+Normal  (< 4 loads/min):   pause = 2.0s
+Warn    (4-5 loads/min):   pause = 5.0s
+Critical (>= 6 loads/min): pause = 10.0s
 ```
 
-The limiter uses a rolling window of swap timestamps. Level transitions are logged and audited. Calibrate the thresholds for your configuration with `--stress-test`.
+The next load, a swap or a preload by hand, waits until the pause since the last one is over. The swap brake (`scheduler.swap_brake`) asks for 8 seconds between loads by default, and the longer of the two counts. The limiter uses a rolling window of load timestamps. Level transitions are logged and audited. `--stress-test` can lower the thresholds for a card that gets too hot. To raise them, edit `broker.yaml`.
 
 ---
 
@@ -375,11 +458,11 @@ BASTION supports concurrent inference to co-resident models (models already load
 - For each model with queued work that is already resident and has no in-flight request:
   - Dispatch without waiting for completion
   - Up to `max_concurrent_dispatches` (default 3) in parallel
-  - 100ms stagger between dispatches to reduce GPU power transients
+  - A second model starts 100 ms after the first, so that the card's power does not jump twice at once. A model never waits for its own last request
 
 **Phase 2 (blocking, serialized):**
 - If a non-resident model needs dispatch (swap required):
-  - Enforce cooldown
+  - Wait for the pause between loads and for the swap brake
   - Reserve VRAM atomically
   - Evict models if needed
   - Dispatch and wait for completion (serialized to prevent concurrent Ollama access during transitions)
@@ -387,7 +470,7 @@ BASTION supports concurrent inference to co-resident models (models already load
 **Rules:**
 - Different co-resident models -> dispatch concurrently
 - Same model with in-flight request -> serialize (OLLAMA_NUM_PARALLEL=1)
-- Model swap needed -> serialize (PCIe crash risk)
+- Model swap needed -> one at a time
 - Model with in-flight request -> cannot be evicted
 
 ---
@@ -402,9 +485,9 @@ The `ProcessMonitor` runs as an async background task that periodically checks t
 - Tracks consecutive failures (non-200 responses or connection errors)
 
 ### GPU Lockup Detection
-- Runs `nvidia-smi --query-gpu=temperature.gpu` as an async subprocess
-- Applies a configurable timeout (default 5 seconds)
-- A timeout indicates a possible GPU driver wedge (a precursor to GPU crashes)
+- Takes the same reading of the card as the scheduler, with `nvidia-smi` as an async subprocess
+- Applies a configurable timeout (`gpu.nvidia_smi_timeout_seconds`, default 5 seconds)
+- A timeout may mean that the driver is stuck
 - Tracks consecutive timeouts separately from Ollama failures
 
 ### Health State Machine
@@ -414,10 +497,10 @@ HEALTHY  --(N consecutive failures)--> UNHEALTHY (scheduler drained)
 UNHEALTHY --(both checks pass)------> HEALTHY   (scheduler resumed)
 ```
 
-- **Failure threshold:** 3 consecutive failures (configurable) before transitioning to unhealthy
+- **Failure threshold:** 3 consecutive failures before transitioning to unhealthy
 - **On unhealthy:** Fires `on_unhealthy` callback (default: `scheduler.drain()`)
 - **On recovery:** Fires `on_healthy` callback (default: `scheduler.resume()`)
-- **Check interval:** 10 seconds (configurable)
+- **Check interval:** 10 seconds
 
 ### Systemd Integration
 

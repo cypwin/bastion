@@ -83,10 +83,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         The ASGI application (provided by Starlette when adding middleware).
     config : RateLimitConfig
         Rate limiting settings.
+    is_operator : Callable[[Request], bool] | None
+        Says whether a request proves that the operator sent it. Such a request
+        is never limited.
     """
 
-    def __init__(self, app: Any, config: RateLimitConfig | None = None) -> None:
+    def __init__(
+        self, app: Any, config: RateLimitConfig | None = None,
+        is_operator: Callable[[Request], bool] | None = None,
+    ) -> None:
         super().__init__(app)
+        self._is_operator = is_operator
         self._config = config or RateLimitConfig()
         self._rate: float = self._config.requests_per_minute / 60.0
         self._burst: int = self._config.burst
@@ -144,20 +151,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         )
 
     def _get_client_ip(self, request: Request) -> str:
-        """Extract client IP from the request.
+        """The address this request counts against.
 
-        When the request's socket peer is listed in ``trusted_proxies``, use
-        the first entry of the ``X-Forwarded-For`` header. Otherwise, use
-        the socket peer directly — ignoring any ``X-Forwarded-For`` header
-        sent by untrusted clients.
+        The server has already put in the address of a caller behind a listed proxy (see
+        ``_server_options`` in ``bastion.__main__``). Don't read ``X-Forwarded-For`` here:
+        the caller can write anything into it.
         """
-        peer_ip = request.client.host if request.client else "unknown"
-        trusted = frozenset(self._config.trusted_proxies)
-        if peer_ip in trusted:
-            forwarded = request.headers.get("X-Forwarded-For")
-            if forwarded:
-                return forwarded.split(",")[0].strip()
-        return peer_ip
+        return request.client.host if request.client else "unknown"
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         """Apply rate limiting per client IP.
@@ -176,6 +176,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         """
         # Skip when disabled or rate is zero
         if not self._config.enabled or self._config.requests_per_minute <= 0:
+            return await call_next(request)
+        # Every local process shares one address, so one that keeps calling could
+        # lock the operator out of drain and resume. The token tells them apart; a
+        # call without it still counts, or guessing one would be free.
+        if self._is_operator is not None and self._is_operator(request):
             return await call_next(request)
 
         client_ip = self._get_client_ip(request)

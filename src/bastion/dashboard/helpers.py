@@ -1,6 +1,10 @@
 """Color helpers, formatters, sparkline, and visualization utilities."""
 from __future__ import annotations
 
+import math
+from datetime import UTC, datetime
+from typing import Any
+
 from rich.text import Text
 
 # ---------------------------------------------------------------------------
@@ -14,30 +18,41 @@ HISTORY_LEN: int = 120         # Samples kept in history deques (~2 min at 1Hz)
 # Color helpers
 # ---------------------------------------------------------------------------
 
-def temp_color(temp: int | None) -> str:
-    """Return a rich color string for GPU temperature."""
+# This close below the heat limit it is worth a warning.
+NEAR_HEAT_LIMIT_C = 8
+
+
+def figure(value: Any) -> float | None:
+    """*value* if it is a number. What answers on the port may be no broker at all."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def over(value: Any, limit: Any) -> bool:
+    """Whether a figure is above its limit, by the broker's own rule: at the limit is fine."""
+    number, most = figure(value), figure(limit)
+    return number is not None and most is not None and number > most
+
+
+def temp_color(temp: float | None, limit: float | None) -> str:
+    """The colour of a GPU temperature. *limit* is the broker's; without it, no colour."""
     if temp is None:
         return "dim"
-    if temp < 50:
-        return "green"
-    if temp < 70:
-        return "yellow"
-    if temp < 80:
-        return "yellow bold"
-    return "red bold"
+    if limit is None:
+        return ""
+    if over(temp, limit):
+        return "red bold"
+    return "yellow" if temp >= limit - NEAR_HEAT_LIMIT_C else "green"
 
 
 def usage_color(pct: float | None) -> str:
-    """Return a rich color string for utilization percentage."""
+    """The colour of a share in use, for this machine's CPU and RAM."""
     if pct is None:
         return "dim"
-    if pct < 50:
-        return "green"
     if pct < 75:
-        return "yellow"
-    if pct < 90:
-        return "yellow bold"
-    return "red bold"
+        return "green"
+    return "yellow" if pct < 90 else "red bold"
 
 
 def state_color(state: str) -> str:
@@ -99,6 +114,18 @@ def format_uptime(seconds: float) -> str:
     return " ".join(parts)
 
 
+_LONGEST_NAME = 40
+
+
+def name_list(names: list[str], most: int = 2, last: str = ", ") -> str:
+    """The first *most* names and how many more there are. Of a long one its end is shown:
+    ``hf.co/…`` names begin alike, and the tag comes last."""
+    shown = [one if len(one) <= _LONGEST_NAME else f"…{one[-_LONGEST_NAME:]}" for one in names]
+    if len(names) > most:
+        return f"{', '.join(shown[:most])} and {len(names) - most} more"
+    return last.join(shown)
+
+
 def format_countdown(seconds: float) -> str:
     """Format a countdown in seconds to a compact string."""
     if seconds <= 0:
@@ -128,62 +155,61 @@ def format_bytes_mb(b: int | None) -> str:
 # Sparkline and VRAM bar
 # ---------------------------------------------------------------------------
 
-def sparkline(values: list[float], width: int = 20) -> str:
-    """Render a sparkline from a list of values using block characters."""
-    if not values:
-        return ""
-    blocks = " \u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
-    lo = min(values)
-    hi = max(values)
-    span = hi - lo if hi != lo else 1.0
-    # Take the last `width` values
-    recent = values[-width:]
-    return "".join(blocks[min(int((v - lo) / span * 8), 8)] for v in recent)
-
-
-def sparkline_abs(
-    values: list[float],
-    lo_bound: float,
-    hi_bound: float,
-    width: int = 20,
+def sparkline(
+    values: list[float], top: float | None, *, bottom: float = 0.0, width: int | None = None,
 ) -> str:
-    """Render a sparkline normalized against fixed absolute bounds.
+    """A trend as block characters, on a fixed scale from *bottom* to *top*.
 
-    Unlike sparkline(), this uses (lo_bound, hi_bound) as the y-axis range
-    so trend shape conveys absolute level, not local range. Values below
-    lo_bound render as blank; values above hi_bound clamp to a full block.
-
-    Use for metrics with semantic ceilings (VRAM vs total, temp vs profile
-    ceiling). Use sparkline() for metrics where only local trend matters.
-
-    When lo_bound == hi_bound the span defaults to 1.0 and all samples
-    render as blank space — a silent degradation rather than an error.
+    Drawn between its own smallest and largest value, an idle card that goes from 31 to
+    45 W would look like a climb to full power. So the scale ends at the figure's limit,
+    and anything above *bottom* shows at least the lowest block. Without a *top* there is
+    no scale, and nothing is drawn.
     """
-    if not values:
+    if not values or top is None or top <= bottom:
         return ""
-    blocks = " ▁▂▃▄▅▆▇█"
-    span = hi_bound - lo_bound if hi_bound != lo_bound else 1.0
-    recent = values[-width:]
-    result = []
-    for v in recent:
-        clamped = max(lo_bound, min(hi_bound, v))
-        idx = min(int((clamped - lo_bound) / span * 8), 8)
-        result.append(blocks[idx])
-    return "".join(result)
+    shown = values[-(SPARKLINE_WIDTH if width is None else width):]
+    return "".join(_block((value - bottom) / (top - bottom)) for value in shown)
 
 
-def vram_bar(used_mb: int | None, total_mb: int | None, width: int = 16) -> Text:
-    """Render a VRAM usage bar with color."""
+def _block(share: float) -> str:
+    """The full block is kept for a value at its limit or above it."""
+    if share <= 0:
+        return " "
+    return "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"[min(int(share * 7), 7)]
+
+
+def local_hms(iso_timestamp: str) -> str:
+    """``HH:MM:SS`` in LOCAL time from an ISO-8601 timestamp.
+
+    Every clock on this dashboard reads local; a raw UTC substring sitting
+    among them reads as a stale component rather than as a different timezone.
+
+    Falls back to the raw ``HH:MM:SS`` slice when the value will not parse — an
+    unconverted label beats a crashed panel, and this is display-only.
+    """
+    try:
+        dt = datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return iso_timestamp[11:19] if len(iso_timestamp) >= 19 else iso_timestamp
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone().strftime("%H:%M:%S")
+
+
+def vram_bar(
+    used_mb: int | None, total_mb: int | None, width: int = 16, color: str = "cyan",
+) -> Text:
+    """How much of the card is in use. The colour is the caller's: a card that is full of
+    the models asked for is a normal day."""
     if used_mb is None or total_mb is None or total_mb == 0:
         return Text("no data", style="dim")
     pct = used_mb / total_mb
-    filled = int(pct * width)
+    filled = min(width, int(pct * width))
     empty = width - filled
-    color = usage_color(pct * 100)
     bar = Text()
     bar.append("\u2588" * filled, style=color)
     bar.append("\u2591" * empty, style="dim")
-    bar.append(f" {used_mb / 1024:.1f}/{total_mb / 1024:.0f}GB", style=color)
+    bar.append(f" {used_mb / 1024:.1f}/{total_mb / 1024:.0f}GB {pct:.0%}", style=color)
     return bar
 
 

@@ -1,4 +1,4 @@
-"""Status bar widgets -- top-line summary and safety limits display."""
+"""Status bar widgets -- the verdict on top, the figures, the limits and the keys."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -7,143 +7,124 @@ from typing import Any
 from rich.text import Text
 from textual.widgets import Static
 
-from bastion.dashboard.helpers import state_color, temp_color, usage_color
+from bastion.dashboard.helpers import figure, over, temp_color
+from bastion.dashboard.panels_gpu import models_gb, over_budget_gb
+from bastion.dashboard.verdict import Verdict
 
 
 class SafetyLimitsBar(Static):
-    """Always-visible 1-line bar showing safe operating thresholds.
+    """Always-visible line with the broker's own limits, then the key hints.
 
-    Displays VRAM budget ceiling, GPU temperature safe/throttle zones,
-    and CPU temperature sustained/spike limits as a dim reference line.
+    The limits come from ``/broker/status``. Until the first answer the line says
+    they are unknown: a built-in figure would be wrong on most machines.
     """
 
     def __init__(
         self,
-        max_vram_gb: float = 26.0,
-        max_temp_c: int = 82,
+        max_vram_gb: float | None = None,
+        max_temp_c: float | None = None,
+        max_power_w: float | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self._max_vram_gb: float = max_vram_gb
-        self._max_temp_c: int = max_temp_c
+        self._max_vram_gb: float | None = max_vram_gb
+        self._max_temp_c: float | None = max_temp_c
+        self._max_power_w: float | None = max_power_w
 
     def update_limits(
         self,
         max_vram_gb: float | None,
-        max_temp_c: int | None,
+        max_temp_c: float | None,
+        max_power_w: float | None = None,
     ) -> None:
         """Update threshold values.  ``None`` or zero leaves unchanged."""
-        if max_vram_gb is not None and max_vram_gb > 0:
-            self._max_vram_gb = max_vram_gb
-        if max_temp_c is not None and max_temp_c > 0:
-            self._max_temp_c = max_temp_c
+        before = (self._max_vram_gb, self._max_temp_c, self._max_power_w)
+        vram, temp, power = figure(max_vram_gb), figure(max_temp_c), figure(max_power_w)
+        if vram is not None and vram > 0:
+            self._max_vram_gb = vram
+        if temp is not None and temp > 0:
+            self._max_temp_c = temp
+        if power is not None and power > 0:
+            self._max_power_w = power
+        if (self._max_vram_gb, self._max_temp_c, self._max_power_w) != before and self.is_attached:
+            self.refresh(layout=True)  # the new text may need another line
 
     def render(self) -> Text:  # type: ignore[override]
-        """Return safety thresholds + key binding reminder."""
-        throttle = self._max_temp_c + 5
-        line = Text()
+        """Return the limits and the key binding reminder."""
+        vram = "unknown" if self._max_vram_gb is None else f"{self._max_vram_gb:.1f}GB for models"
+        gpu = [
+            *([] if self._max_temp_c is None else [f"{self._max_temp_c:.0f}\u00b0C"]),
+            *([] if self._max_power_w is None else [f"{self._max_power_w:.0f}W"]),
+        ]
+        rest = f"{' and '.join(gpu)}, above it work is held" if gpu else "unknown"
+        line = Text(f"Limits: VRAM {vram} | GPU {rest}\n", style="dim")
         line.append(
-            f"VRAM: <{self._max_vram_gb}GB safe"
-            f" | GPU: <{self._max_temp_c}\u00b0C OK,"
-            f" {throttle}\u00b0C throttle"
-            " | CPU: <85\u00b0C sustained, <95\u00b0C spike",
-            style="dim",
-        )
-        line.append("\n")
-        line.append(
-            "[h]elp [f]an [g]pu-kill [p]reload [u]nload"
-            " [d]rain [r]efresh [t]race [s]vc-restart"
-            " [1]compact [2]standard [3]full"
-            " [+/-]spark []/[]hist [q]uit",
+            "[h]elp [q]uit [r]efresh [c]pu-programs [1]compact [2]standard [3]full"
+            " [t] more panels [p]reload [u]nload [f]an [d]rain [s]vc-restart [g]pu-kill",
             style="dim italic",
         )
         return line
 
 
 class StatusBar(Static):
-    """Compact top-line status bar (absorbs old ConnectionPanel).
-
-    Shows the BASTION brand badge, connection indicator, optional STALE
-    badge, GPU temp, VRAM used/total, scheduler state, layout mode tag,
-    and current time.
-    """
+    """The top line: whether work flows, and why not. Below it the figures of the moment."""
 
     def render_status(
         self,
-        data: dict[str, Any] | None,
-        connected: bool,
+        verdict: Verdict,
+        data: dict[str, Any] | None = None,
         stale: bool = False,
         last_ok_time: str | None = None,
-        consecutive_failures: int = 0,
         layout_mode: str = "standard",
     ) -> Text:
-        """Build the status line ``Text`` from current broker data."""
-        now = datetime.now().strftime("%H:%M:%S")
+        """The *verdict*, then what *data* says, or nothing below it before the first answer."""
         line = Text()
-
-        # Brand badge
         line.append(" BASTION ", style="bold white on dark_blue")
-        line.append("  ")
-
-        # Connection indicator
-        if connected:
-            line.append("[*]", style="green bold")
-        else:
-            line.append("[X]", style="red bold")
         line.append(" ")
-
-        # STALE badge when disconnected but have cached data
-        if stale:
-            line.append(" STALE ", style="bold white on red")
-            line.append(" ")
-
-        # Early exit when we have no data at all
-        if not connected and data is None:
-            line.append("DISCONNECTED", style="red bold")
-            if consecutive_failures > 0:
-                line.append(f" ({consecutive_failures} failures)", style="red")
-            line.append(f"  {now}", style="dim")
-            return line
-
+        line.append(f" {verdict.shape} {verdict.word} ", style=verdict.style)
+        line.append(f" {verdict.reason}")
+        now = datetime.now().strftime("%H:%M:%S")
         if data is None:
             line.append(f"  {now}", style="dim")
             return line
 
-        # GPU temperature
+        line = self._three_lines_of(line)
+        line.append("\n")
+        if stale:
+            line.append(" STALE ", style="bold white on red")
+            line.append(f" from {last_ok_time or 'an unknown time'} | ")
         gpu = data.get("gpu", {})
-        temp = gpu.get("temperature_c")
-        if temp is not None:
-            line.append(f"GPU: {temp}\u00b0C", style=temp_color(temp))
+        heat, watts = figure(gpu.get("temperature_c")), figure(gpu.get("power_draw_watts"))
+        if heat is None:
+            line.append("GPU: no reading", style="dim")
         else:
-            line.append("GPU: n/a", style="dim")
-        line.append("  |  ")
-
-        # VRAM used/total
-        used = gpu.get("vram_used_mb")
-        total = gpu.get("vram_total_mb")
-        if used is not None and total is not None:
-            pct = used / total * 100 if total else None
-            line.append(
-                f"VRAM: {used / 1024:.1f}/{total / 1024:.0f}GB",
-                style=usage_color(pct),
-            )
-        else:
-            line.append("VRAM: n/a", style="dim")
-        line.append("  |  ")
-
-        # Scheduler state
-        state = data.get("state", "?")
-        line.append(f"State: {state}", style=state_color(state))
-        line.append("  |  ")
-
-        # Layout mode tag
-        line.append(f"[{layout_mode}]", style="dim italic")
-
-        # Timestamp
-        line.append(f"  {now}", style="dim")
-
-        # Last successful poll hint
-        if last_ok_time:
-            line.append(f"  (last OK: {last_ok_time})", style="dim")
-
+            color = temp_color(heat, data.get("max_temperature_c"))
+            line.append(f"GPU: {heat:.0f}\u00b0C", style=color)
+        if watts is not None:
+            hot = over(watts, data.get("max_power_watts"))
+            line.append(f" {watts:.0f}W", style="red bold" if hot else "")
+        budget = figure(data.get("max_vram_gb"))
+        held = models_gb(data)
+        shown = "unknown" if held is None else f"{held:.1f}GB"
+        of_budget = "" if budget is None else f" of {budget:.1f}GB"
+        color = "red bold" if over_budget_gb(data) else ""
+        line.append(" | ")
+        line.append(f"Models: {shown}{of_budget}", style=color)
+        line.append(f" | Queue: {data.get('queue_depth', 0)}")
+        if not stale:  # the time of the figures counts then, and the line is long enough
+            line.append(f" | [{layout_mode}]", style="dim italic")
+            line.append(f" {now}", style="dim")
         return line
+
+    def _three_lines_of(self, line: Text) -> Text:
+        """*line*, cut where the bar's fourth and last line would begin: the figures need it."""
+        width = self.size.width
+        if not width:  # not on the screen yet
+            return line
+        lines = line.wrap(self.app.console, width)
+        if len(lines) <= 3:
+            return line
+        lines[2].truncate(width - 1)
+        lines[2].rstrip()
+        lines[2].append("…")
+        return Text("\n").join(lines[:3])

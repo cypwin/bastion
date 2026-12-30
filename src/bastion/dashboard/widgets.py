@@ -22,3 +22,14 @@ class BastionPanel(Static):
         padding: 0 1;
     }
     """
+
+    @property
+    def trend_width(self) -> int | None:
+        """How long a trend may be beside its value: ``None`` for the usual length, less in
+        a narrow panel, where it would push the value to a second line."""
+        return 10 if self.is_narrow else None
+
+    @property
+    def is_narrow(self) -> bool:
+        """Whether two columns share a window of less than 120 columns."""
+        return 0 < self.size.width < 52

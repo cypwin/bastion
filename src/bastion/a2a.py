@@ -21,8 +21,10 @@ status and artifact updates.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -33,7 +35,9 @@ from typing import Any
 import httpx
 
 from bastion import audit
-from bastion.circuitbreaker import CircuitBreaker, CircuitOpenError
+from bastion.circuitbreaker import CircuitBreaker
+from bastion.constants import refused_untouched
+from bastion.health import gpu_block_reason, gpu_limit_reason
 from bastion.metrics import (
     emit_a2a_error,
     emit_a2a_task,
@@ -42,6 +46,7 @@ from bastion.metrics import (
     observe_llm_ttft,
     update_a2a_tasks_active,
 )
+from bastion.modelname import model_key, name_fault
 from bastion.models import (
     A2ATaskRecord,
     A2ATaskState,
@@ -52,11 +57,34 @@ from bastion.models import (
     QueuedRequest,
     Reservation,
 )
-from bastion.taskstore import CompactedResult, TaskStore, TaskStoreFullError
+from bastion.proxy import (
+    OLLAMA_RETRY_AFTER_SECONDS,
+    ollama_gone_text,
+    ollama_silent_text,
+    why_call_failed,
+)
+from bastion.slot import SHUTTING_DOWN, let_broker_stop, note_progress, wait_for_grant
+from bastion.taskstore import CUT_OFF, CompactedResult, TaskStore, TaskStoreFullError
 from bastion.telemetry import end_span, record_task_process, record_task_submit
-from bastion.vram import VRAMTracker
+from bastion.vram import (
+    NEEDS_MORE_THAN_BUDGET,
+    VRAM_STATE_UNKNOWN_REASON,
+    ModelNotInstalledError,
+    VRAMTracker,
+    default_num_ctx,
+    registry_lookup,
+)
 
 logger = logging.getLogger(__name__)
+
+# How long an event stream may be silent before it sends a sign of life.
+HEARTBEAT_SECONDS = 15.0
+
+# How often a batch that has to rest looks whether it may go on.
+_REST_POLL_SECONDS = 0.1
+
+# How often leases and reservations that have run out are dropped.
+_SWEEP_SECONDS = 30.0
 
 
 class _NoopAsyncCm:
@@ -77,13 +105,77 @@ class _NoopAsyncCm:
         pass  # Do NOT close the shared client
 
 
-# Detect A2A SDK availability without importing unused names
-try:
-    import a2a.types  # noqa: F401
+def message_fault(message: dict[str, Any]) -> str | None:
+    """What is wrong with the shape of a message that starts a task, or ``None``.
 
-    A2A_SDK_AVAILABLE = True
-except ImportError:
-    A2A_SDK_AVAILABLE = False
+    A field that is null counts as one that was left out: that is how several
+    clients write it.
+    """
+    parts = message.get("parts")
+    if parts is None:
+        parts = []
+    if not isinstance(parts, list) or not all(isinstance(part, dict) for part in parts):
+        return "parts must be a list of objects"
+    data = next((part.get("data") for part in parts if part.get("kind") == "data"), None)
+    if not isinstance(data, dict | None):
+        return "the data of a part must be an object"
+    for place in (message, data or {}):
+        for name in ("skill_id", "skillId", "contextId"):
+            fault = name_fault(name, place.get(name))
+            if fault is not None:
+                return fault
+        for name in ("input_params", "params"):
+            params = place.get(name)
+            if not isinstance(params, dict | None):
+                return f"{name} must be an object"
+            fault = name_fault("model", (params or {}).get("model"))
+            if fault is not None:
+                return fault
+    return None
+
+
+def _grant_refusal(
+    grant_event: asyncio.Event, model: str, vram: VRAMTracker, held: str | None = None,
+) -> str | None:
+    """Why the scheduler withdrew a grant, or ``None`` when it is a real one.
+
+    *held* is the scheduler's reason for keeping the model off the card.
+
+    The queue sweeper marks a stale request's grant ``swept``, and a refused
+    or failed dispatch marks it ``rejected`` with the reason, before setting
+    it so the waiter wakes. Forwarding after either would send Ollama a
+    request the scheduler refused, e.g. one too big for the VRAM budget. The
+    proxy reads the same marks and gives the same answers.
+    """
+    if getattr(grant_event, "swept", False):
+        return "Request swept from the scheduler queue after the staleness TTL"
+    rejection = getattr(grant_event, "rejected", None)
+    if not rejection:
+        return None
+    if rejection == SHUTTING_DOWN:
+        return CUT_OFF
+    if rejection == "exceeds_vram_budget":
+        return vram.over_budget(model) or NEEDS_MORE_THAN_BUDGET.format(model=model)
+    if rejection == "kept_out":
+        return f"model '{model}' {held or 'is kept off the card for a while'}"
+    return f"Scheduler dispatch failed ({rejection}); retry later"
+
+
+def _why_not_queued(error: RuntimeError, stopping: bool) -> str:
+    """Why a task did not get into the queue. Two of the reasons explain themselves."""
+    text = str(error)
+    if stopping and text.startswith("Draining"):
+        return CUT_OFF
+    if isinstance(error, ModelNotInstalledError) or text.startswith("Draining"):
+        return text
+    return f"Queue full: {text}"
+
+
+def _refused_untouched(error: httpx.HTTPError) -> bool:
+    return (
+        isinstance(error, httpx.HTTPStatusError)
+        and refused_untouched(error.response.status_code, error.response.text)
+    )
 
 
 class A2AHandler:
@@ -111,6 +203,9 @@ class A2AHandler:
         Shared httpx client (optionally wrapped with CircuitBreakerTransport).
         When provided, A2A handlers use this instead of creating per-request
         clients.
+    in_use_fn : callable, optional
+        Says whether a request for a model runs or waits. A lease on such a model
+        is not idle.
     """
 
     def __init__(
@@ -125,6 +220,7 @@ class A2AHandler:
         circuit_breaker: CircuitBreaker | None = None,
         http_client: httpx.AsyncClient | None = None,
         task_store: TaskStore | None = None,
+        in_use_fn: Callable[[str], bool] | None = None,
     ) -> None:
         self._config = config
         self._enqueue_fn = enqueue_fn
@@ -132,6 +228,11 @@ class A2AHandler:
         self._scheduler = scheduler
         self._circuit_breaker = circuit_breaker
         self._http_client = http_client
+
+        # Whether nothing listens on Ollama's address, and what holds a model back.
+        # Wired by server.py to what the proxy asks as well.
+        self._ollama_gone_fn: Callable[[], bool] | None = None
+        self._why_waiting_fn: Callable[[str], str | None] | None = None
 
         # Hardened task store — accepts pre-wrapped PersistentTaskStore
         self._store = task_store or TaskStore(
@@ -143,6 +244,8 @@ class A2AHandler:
 
         # Active model reservations (reservation_id -> Reservation)
         self._reservations: dict[str, Reservation] = {}
+
+        self._in_use_fn = in_use_fn
 
         # Hybrid leases (lease_id -> ModelLease) — upgrade from simple reservations
         self._leases: dict[str, ModelLease] = {}
@@ -162,6 +265,10 @@ class A2AHandler:
 
         # GC prevention: hold strong references to fire-and-forget tasks
         self._background_tasks: set[asyncio.Task] = set()
+        # The running handler of each task, so that a cancel can end its work
+        self._running: dict[str, asyncio.Task] = {}
+        # Set when the broker stops. A batch begins no further prompt then
+        self.stopping = False
 
         # Start background cleanup task for expired reservations
         self._spawn_background_task(self._cleanup_expired_reservations())
@@ -199,42 +306,26 @@ class A2AHandler:
         1. Generate task_id (uuid4 hex, 12 chars)
         2. Extract skill_id from message
         3. Validate skill_id against handlers
-        4. Create A2ATaskRecord in "submitted" state
-        5. Launch skill handler as asyncio.Task (fire-and-forget)
-        6. Return A2A Task object
+        4. Refuse the task when Ollama can't be reached (JSON-RPC error -32050)
+        5. Create A2ATaskRecord in "submitted" state
+        6. Launch skill handler as asyncio.Task (fire-and-forget)
+        7. Return A2A Task object
         """
-        # Fast-fail if the Ollama backend circuit breaker is open.
-        # Return a JSON-RPC -32050 error so A2A clients can back off.
-        if self._circuit_breaker and self._circuit_breaker.state == "open":
-            remaining = self._circuit_breaker._recovery_remaining()
-            emit_a2a_error(method="create_task", error_code="-32050")
-            return {
-                "jsonrpc": "2.0",
-                "error": {
-                    "code": -32050,
-                    "message": "Backend resource unavailable",
-                    "data": {
-                        "reason": "LLM service temporarily unavailable",
-                        "retryAfter": int(remaining),
-                    },
-                },
-            }
-
         task_id = uuid.uuid4().hex[:12]
-        context_id = message.get("contextId", uuid.uuid4().hex[:12])
+        context_id = message.get("contextId") or uuid.uuid4().hex[:12]
 
         # Extract skill_id and input_params from message
         skill_id = message.get("skill_id") or message.get("skillId", "")
-        input_params = message.get("input_params") or message.get("params", {})
+        input_params = message.get("input_params") or message.get("params") or {}
 
         # Fallback: try to extract from parts if present (A2A SDK format)
-        if not skill_id and "parts" in message:
+        if not skill_id and message.get("parts"):
             for part in message["parts"]:
                 if part.get("kind") == "data":
-                    data = part.get("data", {})
+                    data = part.get("data") or {}
                     skill_id = data.get("skill_id") or data.get("skillId", "")
                     if not input_params:
-                        input_params = data.get("params", {})
+                        input_params = data.get("params") or {}
                     break
 
         # Validate skill_id
@@ -269,9 +360,13 @@ class A2AHandler:
                 self._store.create(record)
             except TaskStoreFullError as e:
                 return {"error": str(e), "retry_after": e.retry_after}
-            emit_a2a_task(skill=skill_id, state="failed")
+            emit_a2a_task(skill="unknown", state="failed")
             emit_a2a_error(method="create_task", error_code="unknown_skill")
             return self._task_to_dict(record)
+
+        # The status skill asks the broker alone, and says what is wrong.
+        if skill_id != "status" and self._no_ollama():
+            return self._refused_without_ollama()
 
         # Create task record in submitted state
         record = A2ATaskRecord(
@@ -296,10 +391,36 @@ class A2AHandler:
 
         # Launch skill handler (GC-prevented background task)
         handler = self._skill_handlers[skill_id]
-        self._spawn_background_task(self._run_skill_handler(handler, record, trace_ctx))
+        running = self._spawn_background_task(
+            self._run_skill_handler(handler, record, trace_ctx),
+        )
+        self._running[task_id] = running
+        running.add_done_callback(lambda _: self._running.pop(task_id, None))
 
         logger.info("A2A task created: %s (skill=%s)", task_id, skill_id)
         return self._task_to_dict(record)
+
+    def _no_ollama(self) -> bool:
+        """Whether Ollama can't be reached now, by the proxy's own two signs."""
+        return (
+            (self._circuit_breaker is not None and self._circuit_breaker.state == "open")
+            or (self._ollama_gone_fn is not None and self._ollama_gone_fn())
+        )
+
+    def _refused_without_ollama(self) -> dict:
+        """The JSON-RPC error for a task no Ollama is there to serve."""
+        emit_a2a_error(method="create_task", error_code="-32050")
+        return {
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32050,
+                "message": "Backend resource unavailable",
+                "data": {
+                    "reason": ollama_gone_text(self._config.ollama.base_url),
+                    "retryAfter": OLLAMA_RETRY_AFTER_SECONDS,
+                },
+            },
+        }
 
     async def get_task(self, task_id: str) -> dict | None:
         """Return current task state, artifacts, and status.
@@ -331,7 +452,10 @@ class A2AHandler:
         return self._task_to_dict(result)
 
     async def cancel_task(self, task_id: str) -> bool:
-        """Cancel a task if it's still in submitted/working state.
+        """Cancel a task if it's still in submitted/working state, and end its work.
+
+        A request that waits leaves the queue. One that runs is broken off, and its
+        slot goes back.
 
         Parameters
         ----------
@@ -359,8 +483,49 @@ class A2AHandler:
             task_id,
             {"statusUpdate": self._status_update_event(record)},
         )
+        running = self._running.get(task_id)
+        if running is not None:
+            running.cancel()
         logger.info("A2A task canceled: %s", task_id)
         return True
+
+    def _stop_work(self, record: A2ATaskRecord, reason: str) -> None:
+        """End a running task on the broker's own account; it fails with *reason*.
+
+        If the broker stops, whoever asks later is told that, and not how far it got.
+        """
+        record.error = CUT_OFF if self.stopping else reason
+        running = self._running.get(record.task_id)
+        if running is not None:
+            running.cancel()
+
+    @property
+    def tasks_running(self) -> bool:
+        """Whether any task is still at work, or waits for its turn."""
+        return bool(self._running)
+
+    def end_unwatched(self) -> None:
+        """End the tasks whose answers nobody could fetch any more, for a stop.
+
+        The port is shut. So an answer reaches its agent only through an event stream
+        that is open, or from the database after a restart.
+        """
+        if self._store.outlives_the_broker:
+            return
+        for task_id, task in self._running.items():
+            if not self._store.is_watched(task_id):
+                task.cancel()
+
+    async def close(self, grace_seconds: float = 0.0) -> None:
+        """Let the tasks somebody can read finish for a while, then end all that runs."""
+        self.stopping = True
+        self.end_unwatched()
+        if self._running:
+            await asyncio.wait(set(self._running.values()), timeout=grace_seconds)
+        self._store.stop_cleanup()
+        for task in list(self._background_tasks):
+            task.cancel()
+        await asyncio.gather(*self._background_tasks, return_exceptions=True)
 
     def is_task_terminal(self, task_id: str) -> bool:
         """True if the task exists but is already in a terminal state.
@@ -412,6 +577,14 @@ class A2AHandler:
             record = self._store.get_active(task_id)
             if record is not None:
                 yield {"statusUpdate": self._status_update_event(record)}
+            else:
+                over = await self.get_task(task_id)
+                if over is not None:
+                    # Nothing more will come, so there is nothing to wait for
+                    yield {"statusUpdate": {
+                        "taskId": task_id, "status": over["status"], "final": True,
+                    }}
+                return
 
             # Stream updates with heartbeat and disconnect detection
             while True:
@@ -425,8 +598,10 @@ class A2AHandler:
                     break
 
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    event = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_SECONDS)
                 except TimeoutError:
+                    if self._store.get_active(task_id) is None:
+                        break  # given up on; no event will follow
                     # Send heartbeat marker (handled by _sse_wrapper as SSE comment)
                     yield {"_heartbeat": True}
                     continue
@@ -451,6 +626,60 @@ class A2AHandler:
             self._store.unsubscribe(task_id, queue)
 
     # ── Skill Handlers ──────────────────────────────────────────────────
+
+    async def _options_for(self, model: str, options: Any) -> tuple[dict[str, Any], bool]:
+        """The options to send, and whether *model* runs in the cloud.
+
+        A cloud model gets none of the settings that are meant for this card.
+        """
+        if self._vram is not None and await self._vram.runs_elsewhere(model):
+            return options or {}, True
+        return self._config.request_overrides.with_use_mmap(options), False
+
+    async def _why_no_turn(
+        self, record: A2ATaskRecord, grant_event: asyncio.Event,
+        cancel_fn: Callable[[], None], model: str,
+    ) -> str | None:
+        """Wait for the scheduler's grant: ``None`` once it is there, else why none comes."""
+        limit = self._config.proxy.queue_timeout_seconds
+        try:
+            if await wait_for_grant(grant_event, limit, self._ollama_gone_fn):
+                held = self._scheduler.why_kept_out(model) if self._scheduler else None
+                refusal = _grant_refusal(grant_event, model, self._vram, held)
+                if refusal is None:
+                    let_broker_stop(grant_event, functools.partial(self._stop_work, record))
+                else:
+                    logger.warning(
+                        "A2A %s grant withdrawn, not forwarding: %s", record.task_id, refusal,
+                    )
+                return refusal
+            why = ollama_gone_text(self._config.ollama.base_url)
+        except asyncio.CancelledError:
+            cancel_fn()  # Take the request back so it is never dispatched for nobody
+            raise
+        except TimeoutError:
+            held = gpu_block_reason(self._config.gpu)
+            if held is None and self._why_waiting_fn is not None:
+                held = self._why_waiting_fn(model)
+            why = f"Queue timeout after {limit}s" + (f". {held}" if held else "")
+        cancel_fn()  # Clean up ghost request from all tracking structures
+        return why
+
+    async def _await_grant(
+        self, record: A2ATaskRecord, grant_event: asyncio.Event,
+        cancel_fn: Callable[[], None], model: str,
+    ) -> bool:
+        """Wait for the scheduler's grant; fail the task and return False without one."""
+        why = await self._why_no_turn(record, grant_event, cancel_fn, model)
+        if why is None:
+            return True
+        record.error = why
+        if self._safe_transition(record.task_id, A2ATaskState.FAILED):
+            await self._notify_subscribers(
+                record.task_id,
+                {"statusUpdate": self._status_update_event(record)},
+            )
+        return False
 
     def _safe_transition(self, task_id: str, new_state: A2ATaskState) -> bool:
         """Transition task state through the TaskStore.
@@ -540,22 +769,18 @@ class A2AHandler:
             # End the telemetry span (success)
             end_span(process_span)
 
-        except CircuitOpenError as e:
-            logger.warning(
-                "A2A skill handler circuit open (task=%s, skill=%s): %s",
-                record.task_id, record.skill_id, e,
-            )
-            record.error = f"Backend unavailable (circuit breaker open): {e}"
-            if self._safe_transition(record.task_id, A2ATaskState.FAILED):
-                await self._notify_subscribers(
-                    record.task_id,
-                    {"statusUpdate": self._status_update_event(record)},
+        except asyncio.CancelledError:
+            if record.state is not A2ATaskState.CANCELED:  # the broker's own doing
+                record.error = record.error or (
+                    CUT_OFF if self.stopping else "The broker stopped this task"
                 )
-            observe_a2a_task_duration(
-                skill=record.skill_id, model=model or "none",
-                state="failed", duration=time.time() - record.created_at,
-            )
-            end_span(process_span, error=str(e))
+                if self._safe_transition(record.task_id, A2ATaskState.FAILED):
+                    await self._notify_subscribers(
+                        record.task_id,
+                        {"statusUpdate": self._status_update_event(record)},
+                    )
+            end_span(process_span, error="stopped before it was done")
+            raise
         except Exception as e:
             logger.exception(
                 "A2A skill handler error (task=%s, skill=%s)",
@@ -592,7 +817,7 @@ class A2AHandler:
         prompt = params.get("prompt", "")
         system_prompt = params.get("system_prompt")
         options = params.get("options", {})
-        stream = params.get("stream", False)
+        stream = params.get("stream") or False  # Ollama would read a null as true
 
         if not model:
             record.error = "Missing 'model' parameter"
@@ -603,12 +828,14 @@ class A2AHandler:
                 )
             return
 
-        # Build Ollama payload
+        # Build Ollama payload. Same use_mmap rule as the proxy: a hypothesized crash
+        # mitigation (one machine; see docs/crash-prevention.md)
+        options, _ = await self._options_for(model, options)
         ollama_payload = {
             "model": model,
             "prompt": prompt,
             "stream": stream,
-            "options": {**options, "use_mmap": False},  # GPU crash prevention
+            "options": options,
         }
         if system_prompt:
             ollama_payload["system"] = system_prompt
@@ -625,10 +852,9 @@ class A2AHandler:
         )
 
         try:
-            grant_event, _done_fn, cancel_fn = await self._enqueue_fn(queued)
+            grant_event, done_fn, cancel_fn = await self._enqueue_fn(queued)
         except RuntimeError as e:
-            # Queue full or draining
-            record.error = f"Queue full: {e}"
+            record.error = _why_not_queued(e, self.stopping)
             if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                 await self._notify_subscribers(
                     record.task_id,
@@ -637,26 +863,20 @@ class A2AHandler:
             return
 
         # Wait for grant (with timeout)
-        queue_timeout = self._config.proxy.queue_timeout_seconds
-        try:
-            await asyncio.wait_for(grant_event.wait(), timeout=queue_timeout)
-        except TimeoutError:
-            cancel_fn()  # Clean up ghost request from all tracking structures
-            record.error = f"Queue timeout after {queue_timeout}s"
-            if self._safe_transition(record.task_id, A2ATaskState.FAILED):
-                await self._notify_subscribers(
-                    record.task_id,
-                    {"statusUpdate": self._status_update_event(record)},
-                )
+        if not await self._await_grant(record, grant_event, cancel_fn, model):
             return
 
         # Forward to Ollama
         ollama_url = f"{self._config.ollama.base_url}/api/generate"
 
+        answered = False
         try:
             if stream:
                 # Use streaming bridge
-                await self._stream_ollama_to_sse(record, ollama_url, ollama_payload)
+                await self._stream_ollama_to_sse(
+                    record, ollama_url, ollama_payload, grant_event,
+                )
+                answered = record.error is None
             else:
                 # Non-streaming response — use shared client if available
                 if self._http_client is not None:
@@ -670,12 +890,13 @@ class A2AHandler:
                         write=10.0,
                         pool=10.0,
                     )
-                    async with httpx.AsyncClient(timeout=timeout) as client:
+                    async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
                         resp = await client.post(ollama_url, json=ollama_payload)
                         resp.raise_for_status()
                         result = resp.json()
 
                 response_text = result.get("response", "")
+                answered = True
                 record.output_artifacts = [{
                     "artifact_id": "result",
                     "parts": [{"kind": "text", "text": response_text}],
@@ -685,6 +906,11 @@ class A2AHandler:
                         "total_duration": result.get("total_duration"),
                     },
                 }]
+                await self._notify_subscribers(record.task_id, {"artifactUpdate": {
+                    "taskId": record.task_id,
+                    "artifact": record.output_artifacts[0],
+                    "timestamp": time.time(),
+                }})
 
                 # Mark completed (compacts to completed store)
                 if self._safe_transition(record.task_id, A2ATaskState.COMPLETED):
@@ -714,17 +940,8 @@ class A2AHandler:
 
                 logger.info("A2A infer completed: %s (model=%s)", record.task_id, model)
 
-        except CircuitOpenError as e:
-            record.error = f"Backend unavailable (circuit breaker open): {e}"
-            if self._safe_transition(record.task_id, A2ATaskState.FAILED):
-                await self._notify_subscribers(
-                    record.task_id,
-                    {"statusUpdate": self._status_update_event(record)},
-                )
-            logger.error("A2A infer circuit open: %s (error=%s)", record.task_id, e)
-
         except httpx.HTTPError as e:
-            record.error = f"Ollama error: {e}"
+            record.error = why_call_failed(self._config, e, "Ollama error")
             if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                 await self._notify_subscribers(
                     record.task_id,
@@ -732,11 +949,19 @@ class A2AHandler:
                 )
             logger.error("A2A infer failed: %s (error=%s)", record.task_id, e)
 
+        finally:
+            # Release the scheduler slot on every exit: _dispatch_request
+            # waits on this completion before it swaps or dispatches the
+            # model's next request (else the inference_timeout + 60 s watchdog).
+            grant_event.failed = not answered  # type: ignore[attr-defined]
+            done_fn()
+
     async def _stream_ollama_to_sse(
         self,
         record: A2ATaskRecord,
         ollama_url: str,
         payload: dict,
+        grant_event: asyncio.Event | None = None,
     ) -> None:
         """Bridge Ollama NDJSON streaming to A2A SSE events.
 
@@ -748,6 +973,8 @@ class A2AHandler:
             Ollama endpoint URL to stream from.
         payload : dict
             Request payload to send to Ollama.
+        grant_event : asyncio.Event, optional
+            The grant the stream runs under; each line is a sign that it goes on.
 
         Flow
         ----
@@ -781,7 +1008,7 @@ class A2AHandler:
             client_cm = (
                 _NoopAsyncCm(self._http_client)
                 if use_shared
-                else httpx.AsyncClient(timeout=timeout)
+                else httpx.AsyncClient(trust_env=False, timeout=timeout)
             )
             async with client_cm as client, client.stream("POST", ollama_url, json=payload) as resp:
                     try:
@@ -800,6 +1027,7 @@ class A2AHandler:
                     stream_start_time = time.time()
 
                     async for line in resp.aiter_lines():
+                        note_progress(grant_event)
                         if not line.strip():
                             continue
 
@@ -812,6 +1040,10 @@ class A2AHandler:
                                 record.task_id, e,
                             )
                             continue
+
+                        if chunk.get("error"):
+                            # A load that fails this late comes as a line, after a 200.
+                            raise httpx.RemoteProtocolError(str(chunk["error"]))
 
                         # Extract token text
                         token = ""
@@ -874,10 +1106,14 @@ class A2AHandler:
                                 token_index,
                             )
                             break
+                    else:
+                        raise httpx.RemoteProtocolError(
+                            "Ollama ended the answer before it was complete"
+                        )
 
         except httpx.HTTPError as e:
             # Connection error or other HTTP issue
-            record.error = f"Ollama stream error: {e}"
+            record.error = why_call_failed(self._config, e, "Ollama stream error")
             if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                 await self._notify_subscribers(
                     record.task_id,
@@ -964,13 +1200,16 @@ class A2AHandler:
         2. Validate batch size <= config.a2a.max_batch_size
         3. Enqueue FIRST prompt through scheduler to ensure model is loaded
         4. After grant, create a Reservation to prevent model eviction during batch
-        5. Process remaining prompts DIRECTLY via Ollama (bypass queue since model is loaded)
+        5. Process remaining prompts DIRECTLY via Ollama while the model stays loaded; one
+           that has to load it again goes through the queue like the first
         6. Collect partial results with per-prompt status (index, status, response/error)
         7. Push artifact updates via _notify_subscribers as each prompt completes
         8. When all done, create BatchInferResult artifact
         9. Clean up reservation
         10. Transition task to completed
         """
+        done_fn: Callable[[], None] | None = None
+        answered = False
         try:
             # Parse and validate request
             params = record.input_params
@@ -1014,31 +1253,51 @@ class A2AHandler:
             results: list[dict[str, Any]] = []
             succeeded = 0
             failed = 0
+            options, elsewhere = await self._options_for(model, options)
+            refused: str | None = None  # Ollama's last answer, if it was such a no
+
+            async def push_progress() -> None:
+                await self._notify_subscribers(record.task_id, {"artifactUpdate": {
+                    "taskId": record.task_id,
+                    "artifact": {
+                        "artifact_id": "batch-progress",
+                        "parts": [{"kind": "data", "data": {
+                            "results": results.copy(),
+                            "total": len(prompts),
+                            "succeeded": succeeded,
+                            "failed": failed,
+                        }}],
+                    },
+                    "timestamp": time.time(),
+                }})
 
             # Step 1: Enqueue first prompt through scheduler to load model
             first_ollama_payload = {
                 "model": model,
                 "prompt": prompts[0],
                 "stream": False,
-                "options": {**options, "use_mmap": False},
+                "options": options,
             }
             if system_prompt:
                 first_ollama_payload["system"] = system_prompt
 
-            queued = QueuedRequest(
-                model=model,
-                endpoint="/api/generate",
-                body=json.dumps(first_ollama_payload).encode(),
-                priority=priority,
-                base_priority=priority,
-                tier=PriorityTier.AGENT,
-                client_info=f"a2a:batch:{record.task_id}",
-            )
+            def queued(payload: dict[str, Any]) -> QueuedRequest:
+                return QueuedRequest(
+                    model=model,
+                    endpoint="/api/generate",
+                    body=json.dumps(payload).encode(),
+                    priority=priority,
+                    base_priority=priority,
+                    tier=PriorityTier.AGENT,
+                    client_info=f"a2a:batch:{record.task_id}",
+                )
 
             try:
-                grant_event, _done_fn, cancel_fn = await self._enqueue_fn(queued)
+                grant_event, done_fn, cancel_fn = await self._enqueue_fn(
+                    queued(first_ollama_payload),
+                )
             except RuntimeError as e:
-                record.error = f"Queue full: {e}"
+                record.error = _why_not_queued(e, self.stopping)
                 if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                     await self._notify_subscribers(
                         record.task_id,
@@ -1047,18 +1306,11 @@ class A2AHandler:
                 return
 
             # Wait for grant with timeout
-            queue_timeout = self._config.proxy.queue_timeout_seconds
-            try:
-                await asyncio.wait_for(grant_event.wait(), timeout=queue_timeout)
-            except TimeoutError:
-                cancel_fn()  # Clean up ghost request from all tracking structures
-                record.error = f"Queue timeout after {queue_timeout}s"
-                if self._safe_transition(record.task_id, A2ATaskState.FAILED):
-                    await self._notify_subscribers(
-                        record.task_id,
-                        {"statusUpdate": self._status_update_event(record)},
-                    )
+            if not await self._await_grant(record, grant_event, cancel_fn, model):
                 return
+
+            if self._scheduler is not None:
+                self._scheduler.observe_strain()
 
             # Step 2: Create reservation to prevent model eviction
             reservation = Reservation(
@@ -1090,7 +1342,7 @@ class A2AHandler:
             client_cm = (
                 _NoopAsyncCm(self._http_client)
                 if use_shared
-                else httpx.AsyncClient(timeout=timeout)
+                else httpx.AsyncClient(trust_env=False, timeout=timeout)
             )
 
             try:
@@ -1104,36 +1356,16 @@ class A2AHandler:
                         results.append(
                             {"index": 0, "status": "completed", "response": response_text}
                         )
+                        answered = True
                         succeeded += 1
                         reservation.remaining_requests -= 1
                     except httpx.HTTPError as e:
-                        results.append({"index": 0, "status": "failed", "error": str(e)})
+                        why = why_call_failed(self._config, e, "Ollama error")
+                        results.append({"index": 0, "status": "failed", "error": why})
                         failed += 1
+                        refused = why if _refused_untouched(e) else None
 
-                    # Push partial result
-                    await self._notify_subscribers(
-                        record.task_id,
-                        {
-                            "artifactUpdate": {
-                                "taskId": record.task_id,
-                                "artifact": {
-                                    "artifact_id": "batch-progress",
-                                    "parts": [
-                                        {
-                                            "kind": "data",
-                                            "data": {
-                                                "results": results.copy(),
-                                                "total": len(prompts),
-                                                "succeeded": succeeded,
-                                                "failed": failed,
-                                            },
-                                        }
-                                    ],
-                                },
-                                "timestamp": time.time(),
-                            }
-                        },
-                    )
+                    await push_progress()
 
                     # Step 4: Process remaining prompts directly via Ollama
                     for idx, prompt in enumerate(prompts[1:], start=1):
@@ -1141,10 +1373,55 @@ class A2AHandler:
                             "model": model,
                             "prompt": prompt,
                             "stream": False,
-                            "options": {**options, "use_mmap": False},
+                            "options": options,
                         }
                         if system_prompt:
                             ollama_payload["system"] = system_prompt
+
+                        # The scheduler granted the batch once; from here on the
+                        # prompts skip it, so check the card before each (ADR-014)
+                        # and rest where it would have made a request wait. A cloud
+                        # model has no part in the card.
+                        if elsewhere:
+                            blocked = CUT_OFF if self.stopping else None
+                        else:
+                            blocked = await self._rest_before_prompt(grant_event)
+                        absent = (
+                            blocked is None and not elsewhere and self._vram is not None
+                            and await self._vram.has_to_load(model)
+                        )
+                        if absent and refused is not None:
+                            # It is not loaded because Ollama said no, and that holds for
+                            # the other prompts too. In line each would cost a load's turn.
+                            blocked = refused
+                        elif absent:
+                            # Ollama has dropped the model. The prompt would load it
+                            # past every limit, so it waits in line like the first one.
+                            grant_event.failed = not answered  # type: ignore[attr-defined]
+                            done_fn()
+                            done_fn = None
+                            try:
+                                grant_event, done_fn, cancel_fn = await self._enqueue_fn(
+                                    queued(ollama_payload),
+                                )
+                                answered = False
+                                blocked = await self._why_no_turn(
+                                    record, grant_event, cancel_fn, model,
+                                )
+                            except RuntimeError as e:
+                                blocked = _why_not_queued(e, self.stopping)
+                        if blocked is not None:
+                            results.extend(
+                                {"index": i, "status": "failed", "error": blocked}
+                                for i in range(idx, len(prompts))
+                            )
+                            failed += len(prompts) - idx
+                            logger.warning(
+                                "Batch %s stopped at prompt %d of %d: %s",
+                                record.task_id, idx, len(prompts), blocked,
+                            )
+                            await push_progress()
+                            break
 
                         try:
                             resp = await client.post(ollama_url, json=ollama_payload)
@@ -1158,36 +1435,17 @@ class A2AHandler:
                                     "response": response_text,
                                 }
                             )
+                            answered = True
+                            refused = None
                             succeeded += 1
                             reservation.remaining_requests -= 1
                         except httpx.HTTPError as e:
-                            results.append({"index": idx, "status": "failed", "error": str(e)})
+                            why = why_call_failed(self._config, e, "Ollama error")
+                            results.append({"index": idx, "status": "failed", "error": why})
                             failed += 1
+                            refused = why if _refused_untouched(e) else None
 
-                        # Push partial result after each prompt
-                        await self._notify_subscribers(
-                            record.task_id,
-                            {
-                                "artifactUpdate": {
-                                    "taskId": record.task_id,
-                                    "artifact": {
-                                        "artifact_id": "batch-progress",
-                                        "parts": [
-                                            {
-                                                "kind": "data",
-                                                "data": {
-                                                    "results": results.copy(),
-                                                    "total": len(prompts),
-                                                    "succeeded": succeeded,
-                                                    "failed": failed,
-                                                },
-                                            }
-                                        ],
-                                    },
-                                    "timestamp": time.time(),
-                                }
-                            },
-                        )
+                        await push_progress()
 
             finally:
                 # Step 5: Clean up reservation
@@ -1251,17 +1509,8 @@ class A2AHandler:
                 failed,
             )
 
-        except CircuitOpenError as e:
-            record.error = f"Backend unavailable (circuit breaker open): {e}"
-            if self._safe_transition(record.task_id, A2ATaskState.FAILED):
-                await self._notify_subscribers(
-                    record.task_id,
-                    {"statusUpdate": self._status_update_event(record)},
-                )
-            logger.error("A2A batch_infer circuit open: %s (error=%s)", record.task_id, e)
-
         except httpx.HTTPError as e:
-            record.error = f"Ollama error: {e}"
+            record.error = why_call_failed(self._config, e, "Ollama error")
             if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                 await self._notify_subscribers(
                     record.task_id,
@@ -1269,15 +1518,53 @@ class A2AHandler:
                 )
             logger.error("A2A batch_infer failed: %s (error=%s)", record.task_id, e)
 
+        finally:
+            # The whole batch is the granted work: holding the slot until the
+            # last prompt keeps the scheduler from swapping another model in
+            # while the direct-to-Ollama prompts still run.
+            if done_fn is not None:
+                grant_event.failed = not answered  # type: ignore[attr-defined]
+                done_fn()
+
+    def _longest_reservation(self) -> float:
+        """The longest lifetime an agent may ask for, never below the configured default."""
+        limits = self._config.a2a
+        return max(limits.reservation_max_timeout_seconds, limits.reservation_timeout_seconds)
+
+    async def _rest_before_prompt(self, grant_event: asyncio.Event) -> str | None:
+        """Wait as long as the scheduler would let the next request of a batch wait.
+
+        Returns ``None`` to go on, or why the card takes no more of this batch: the
+        broker stops, the card can't be read, or it had to rest for longer than a
+        request waits in the queue.
+        """
+        begun = time.monotonic()
+        note_progress(grant_event)
+        await asyncio.sleep(self._config.scheduler.min_inference_gap_seconds)
+        while True:
+            blocked = CUT_OFF if self.stopping else gpu_block_reason(self._config.gpu)
+            if blocked is not None:
+                return blocked
+            held = gpu_limit_reason(self._config.gpu)
+            if held is None and self._scheduler is not None:
+                rest = self._scheduler.strain_decision()
+                held = rest.reason if rest.hold is True else None
+            if held is None:
+                return None
+            if time.monotonic() - begun >= self._config.proxy.queue_timeout_seconds:
+                return f"The card had to rest for too long: {held}"
+            note_progress(grant_event)
+            await asyncio.sleep(_REST_POLL_SECONDS)
+
     async def _handle_preload(self, record: A2ATaskRecord) -> None:
         """Handle the 'preload' skill: reserve model for N requests.
 
         Flow
         ----
         1. Parse ReservationRequest from input_params
-        2. Validate model exists in config.models
-        3. Check VRAM availability via VRAMTracker.can_load_model()
-        4. Trigger model load by creating a minimal QueuedRequest (like /broker/preload does)
+        2. Validate that the model is in config.models or installed
+        3. Check VRAM availability via VRAMTracker.can_load_model(), and the card's heat
+        4. Queue a load request; once granted, send it to Ollama inside the slot
         5. Create Reservation:
            - remaining_requests = req.num_requests
            - expires_at = now + (req.timeout_seconds or config.a2a.reservation_timeout_seconds)
@@ -1286,6 +1573,8 @@ class A2AHandler:
         7. Return artifact with reservation_id, model, num_requests, expires_at
         8. Transition task to completed
         """
+        done_fn: Callable[[], None] | None = None
+        loaded = False
         try:
             # Parse and validate request
             params = record.input_params
@@ -1305,9 +1594,11 @@ class A2AHandler:
                     )
                 return
 
-            # Validate model exists in config
-            if model not in self._config.models:
-                record.error = f"Unknown model: {model}"
+            # Declared or installed: a name that is neither can't be loaded, and
+            # trying would unload another model for it
+            known = registry_lookup(self._config.models, model)
+            if known is None and not await self._is_installed(model):
+                record.error = f"Unknown model: {model} is neither in the config nor installed"
                 if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                     await self._notify_subscribers(
                         record.task_id,
@@ -1328,9 +1619,46 @@ class A2AHandler:
                     )
                 return
 
+            # The lease's lifetime, and how long Ollama keeps the model loaded:
+            # keep_alive -1 would pin it in Ollama for good.
+            if (
+                isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, int | float)
+                or not math.isfinite(timeout_seconds)
+                or timeout_seconds <= 0
+            ):
+                record.error = "timeout_seconds must be a positive number of seconds"
+                if self._safe_transition(record.task_id, A2ATaskState.FAILED):
+                    await self._notify_subscribers(
+                        record.task_id,
+                        {"statusUpdate": self._status_update_event(record)},
+                    )
+                return
+
+            longest = self._longest_reservation()
+            if timeout_seconds > longest:
+                record.error = (
+                    f"timeout_seconds may be {longest:g} at most"
+                    " (a2a.reservation_max_timeout_seconds)"
+                )
+                if self._safe_transition(record.task_id, A2ATaskState.FAILED):
+                    await self._notify_subscribers(
+                        record.task_id,
+                        {"statusUpdate": self._status_update_event(record)},
+                    )
+                return
+
             # Check VRAM availability
             can_load, reason = await self._vram.can_load_model(model)
+            # It leaves heat to its callers. A small model that is always allowed waits
+            # in the queue instead, where the scheduler holds it until the card is cool.
+            if can_load and not (known is not None and known.always_allowed):
+                hot = gpu_limit_reason(self._config.gpu, heat_only=True)
+                if hot is not None:
+                    can_load, reason = False, hot
             if not can_load:
+                if reason == VRAM_STATE_UNKNOWN_REASON:
+                    reason = ollama_silent_text(self._config.ollama.base_url)
                 record.error = f"Cannot load model {model}: {reason}"
                 if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                     await self._notify_subscribers(
@@ -1339,12 +1667,20 @@ class A2AHandler:
                     )
                 return
 
-            # Trigger model load via scheduler (minimal generate request)
+            # The load the scheduler books a swap, VRAM and a swap-brake token
+            # for. Same options as the proxy, so the next /api request does not
+            # reload the model (and a long-context tag is not loaded at its full
+            # built-in context, outside the booking).
+            load_options = self._config.request_overrides.with_use_mmap(None)
+            num_ctx = default_num_ctx(self._config, model)
+            if num_ctx is not None:
+                load_options["num_ctx"] = num_ctx
             load_payload = {
                 "model": model,
                 "prompt": "",
                 "stream": False,
-                "options": {"use_mmap": False},
+                "keep_alive": timeout_seconds,
+                "options": load_options,
             }
 
             queued = QueuedRequest(
@@ -1364,9 +1700,9 @@ class A2AHandler:
             )
 
             try:
-                grant_event, _done_fn, cancel_fn = await self._enqueue_fn(queued)
+                grant_event, done_fn, cancel_fn = await self._enqueue_fn(queued)
             except RuntimeError as e:
-                record.error = f"Queue full: {e}"
+                record.error = _why_not_queued(e, self.stopping)
                 if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                     await self._notify_subscribers(
                         record.task_id,
@@ -1374,19 +1710,29 @@ class A2AHandler:
                     )
                 return
 
-            # Wait for grant (confirms model is loaded)
-            queue_timeout = self._config.proxy.queue_timeout_seconds
-            try:
-                await asyncio.wait_for(grant_event.wait(), timeout=queue_timeout)
-            except TimeoutError:
-                cancel_fn()  # Clean up ghost request from all tracking structures
-                record.error = f"Queue timeout after {queue_timeout}s"
-                if self._safe_transition(record.task_id, A2ATaskState.FAILED):
-                    await self._notify_subscribers(
-                        record.task_id,
-                        {"statusUpdate": self._status_update_event(record)},
-                    )
+            # Wait for grant (the scheduler has made room for the model)
+            if not await self._await_grant(record, grant_event, cancel_fn, model):
                 return
+
+            # Load the model inside the granted slot: the scheduler holds its
+            # next dispatch for this model until done_fn.
+            timeout = httpx.Timeout(
+                connect=self._config.proxy.connect_timeout_seconds,
+                read=self._config.proxy.inference_timeout_seconds,
+                write=10.0,
+                pool=10.0,
+            )
+            client_cm = (
+                _NoopAsyncCm(self._http_client)
+                if self._http_client is not None
+                else httpx.AsyncClient(trust_env=False, timeout=timeout)
+            )
+            async with client_cm as client:
+                resp = await client.post(
+                    f"{self._config.ollama.base_url}/api/generate", json=load_payload,
+                )
+                resp.raise_for_status()
+                loaded = True
 
             # Create reservation (backward compat)
             reservation = Reservation(
@@ -1411,6 +1757,7 @@ class A2AHandler:
                 max_requests=num_requests,
                 ttl_seconds=timeout_seconds,
                 idle_timeout=60.0,
+                reservation_id=reservation.reservation_id,
             )
 
             # Return artifact with reservation and lease details
@@ -1468,13 +1815,27 @@ class A2AHandler:
             )
 
         except Exception as e:
-            record.error = f"Preload error: {e}"
+            record.error = why_call_failed(self._config, e, "Preload error")
             if self._safe_transition(record.task_id, A2ATaskState.FAILED):
                 await self._notify_subscribers(
                     record.task_id,
                     {"statusUpdate": self._status_update_event(record)},
                 )
             logger.error("A2A preload failed: %s (error=%s)", record.task_id, e)
+
+        finally:
+            # The load ran inside the slot; it goes back once the reservation
+            # and lease exist, or on any failure.
+            if done_fn is not None:
+                grant_event.failed = not loaded  # type: ignore[attr-defined]
+                done_fn()
+
+    async def _is_installed(self, model: str) -> bool:
+        """True when Ollama lists the model, or can't be asked: loading it will tell."""
+        if self._vram is None:
+            return True
+        installed = await self._vram.installed_models()
+        return installed is None or model_key(model) in {model_key(m) for m in installed}
 
     # ── Reservation Management ──────────────────────────────────────────
 
@@ -1495,8 +1856,17 @@ class A2AHandler:
             True if an active reservation or lease exists, False otherwise.
         """
         now = time.time()
+        # A lease that has just run out is swept only every 30 s.
+        over = {
+            lease.reservation_id for lease in self._leases.values() if self._run_out(lease)[0]
+        }
         for r in self._reservations.values():
-            if r.model == model and r.remaining_requests > 0 and now < r.expires_at:
+            if (
+                r.reservation_id not in over
+                and model_key(r.model) == model_key(model)
+                and r.remaining_requests > 0
+                and now < r.expires_at
+            ):
                 return True
         # Also check hybrid leases
         return bool(self.has_active_lease(model))
@@ -1514,6 +1884,7 @@ class A2AHandler:
         max_requests: int = 100,
         ttl_seconds: float = 600.0,
         idle_timeout: float = 60.0,
+        reservation_id: str | None = None,
     ) -> ModelLease:
         """Create a new model lease with fencing token.
 
@@ -1527,6 +1898,8 @@ class A2AHandler:
             Absolute TTL in seconds from now.
         idle_timeout : float
             Seconds of inactivity before lease expires.
+        reservation_id : str, optional
+            A reservation that ends together with the lease.
 
         Returns
         -------
@@ -1548,6 +1921,7 @@ class A2AHandler:
                 expiry=time.monotonic() + ttl_seconds,
                 idle_timeout=idle_timeout,
                 fencing_token=self._next_fencing_token(),
+                reservation_id=reservation_id,
             )
             self._leases[lease.lease_id] = lease
         logger.info(
@@ -1615,7 +1989,7 @@ class A2AHandler:
                 f" expected {lease.fencing_token}",
             )
 
-        should_release, reason = lease.should_release()
+        should_release, reason = self._run_out(lease)
         if should_release:
             return False, f"Lease expired: {reason}"
 
@@ -1640,8 +2014,42 @@ class A2AHandler:
         lease = self._leases[lease_id]
         lease.state = LeaseState.RELEASED
         del self._leases[lease_id]
+        self._reservations.pop(lease.reservation_id or "", None)
         logger.info("Lease released: %s model=%s", lease_id, lease.model)
         return True
+
+    def _run_out(self, lease: ModelLease) -> tuple[bool, str]:
+        """Whether a lease is over, and why. A model at work is not idle.
+
+        One answer can take longer than the idle limit, and so can the wait for it.
+        """
+        over, reason = lease.should_release()
+        if reason == "IDLE" and self._in_use_fn is not None and self._in_use_fn(lease.model):
+            lease.touch()
+            return False, ""
+        return over, reason
+
+    def drop_ended_leases(self, model: str | None = None) -> None:
+        """Forget the leases that are over, and their reservations: all, or one model's.
+
+        Also called before a request for *model* joins the queue. From then on the model
+        is in use, and a lease that ended before must not take that for its own.
+        """
+        for lid, lease in list(self._leases.items()):
+            if model is not None and model_key(lease.model) != model_key(model):
+                continue
+            over, reason = self._run_out(lease)
+            if over:
+                lease.state = LeaseState.EXPIRED
+                del self._leases[lid]
+                self._reservations.pop(lease.reservation_id or "", None)
+                logger.debug("Cleaned up expired lease: %s (reason=%s)", lid, reason)
+
+    def note_use(self, model: str) -> None:
+        """A request for a leased model counts as a sign of life from its holder."""
+        for lease in self._leases.values():
+            if model_key(lease.model) == model_key(model) and not self._run_out(lease)[0]:
+                lease.touch()
 
     def has_active_lease(self, model: str) -> bool:
         """Check if any active lease exists for a model.
@@ -1658,8 +2066,9 @@ class A2AHandler:
         """
         with self._lease_lock:
             for lease in self._leases.values():
-                should_release, _ = lease.should_release()
-                if lease.model == model and not should_release:
+                should_release, _ = self._run_out(lease)
+                same = model_key(lease.model) == model_key(model)
+                if same and not should_release:
                     return True
             return False
 
@@ -1718,7 +2127,7 @@ class A2AHandler:
         or have no remaining requests, and leases that should be released.
         """
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(_SWEEP_SECONDS)
             now = time.time()
             # Clean up reservations
             expired_res = [
@@ -1730,19 +2139,7 @@ class A2AHandler:
                 del self._reservations[rid]
                 logger.debug("Cleaned up expired reservation: %s", rid)
 
-            # Clean up leases
-            expired_leases = [
-                lid for lid, lease in self._leases.items()
-                if lease.should_release()[0]
-            ]
-            for lid in expired_leases:
-                lease = self._leases[lid]
-                lease.state = LeaseState.EXPIRED
-                del self._leases[lid]
-                logger.debug(
-                    "Cleaned up expired lease: %s (reason=%s)",
-                    lid, lease.should_release()[1],
-                )
+            self.drop_ended_leases()
 
     # ── Agent Card ──────────────────────────────────────────────────────
 
@@ -1884,7 +2281,11 @@ class A2AHandler:
                 {
                     "id": "status",
                     "name": "Broker Status",
-                    "description": "Get current queue depth, loaded models, and GPU health",
+                    "description": (
+                        "Get the queue depth, the queue per model, the loaded models and the "
+                        "current model. Takes no input. Returns no GPU temperature, power or "
+                        "VRAM figures; GET /broker/status has those."
+                    ),
                     "inputSchema": {"type": "object", "properties": {}},
                     "outputSchema": {
                         "type": "object",
@@ -1892,6 +2293,14 @@ class A2AHandler:
                             "queue_depth": {"type": "integer"},
                             "queue_by_model": {"type": "object"},
                             "loaded_models": {"type": "array", "items": {"type": "string"}},
+                            "vram_state": {
+                                "type": "string",
+                                "enum": ["ok", "unknown"],
+                                "description": (
+                                    "unknown: Ollama could not be read, so an empty "
+                                    "loaded_models does not mean that nothing is loaded"
+                                ),
+                            },
                             "current_model": {"type": "string"},
                         },
                     },
@@ -1899,14 +2308,34 @@ class A2AHandler:
                 {
                     "id": "batch_infer",
                     "name": "Batch Inference",
-                    "description": "Submit N prompts for same model with single model load",
+                    "description": (
+                        "Run several prompts on one model with a single model load. Each prompt "
+                        "gets its own entry in results (index, status, and response or error), "
+                        "so one failed prompt does not fail the batch. An empty or oversized "
+                        "prompts list fails the whole task."
+                    ),
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "model": {"type": "string"},
-                            "prompts": {"type": "array", "items": {"type": "string"}},
-                            "system_prompt": {"type": "string"},
-                            "options": {"type": "object"},
+                            "model": {
+                                "type": "string",
+                                "description": "Model name to use for every prompt",
+                            },
+                            "prompts": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    f"1 to {self._config.a2a.max_batch_size} prompt texts"
+                                ),
+                            },
+                            "system_prompt": {
+                                "type": "string",
+                                "description": "Optional system prompt, sent with every prompt",
+                            },
+                            "options": {
+                                "type": "object",
+                                "description": "Ollama options, applied to every prompt",
+                            },
                         },
                         "required": ["model", "prompts"],
                     },
@@ -1923,13 +2352,36 @@ class A2AHandler:
                 {
                     "id": "preload",
                     "name": "Preload Model",
-                    "description": "Reserve model loading for upcoming workload",
+                    "description": (
+                        "Load a model now and reserve it, so the scheduler does not evict it "
+                        "before your requests arrive. The reservation ends at expires_at. The "
+                        "task fails if the model cannot be loaded."
+                    ),
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "model": {"type": "string"},
-                            "num_requests": {"type": "integer"},
-                            "timeout_seconds": {"type": "number"},
+                            "model": {
+                                "type": "string",
+                                "description": (
+                                    "A name from supported_models, or any installed model"
+                                ),
+                            },
+                            "num_requests": {
+                                "type": "integer",
+                                "description": (
+                                    "How many requests you expect to send, 1 to "
+                                    f"{self._config.a2a.reservation_max_requests}"
+                                ),
+                                "default": 10,
+                            },
+                            "timeout_seconds": {
+                                "type": "number",
+                                "description": (
+                                    "How long to hold the reservation, in seconds; must be "
+                                    f"greater than 0 and at most {self._longest_reservation():g}"
+                                ),
+                                "default": self._config.a2a.reservation_timeout_seconds,
+                            },
                         },
                         "required": ["model"],
                     },
@@ -1945,8 +2397,8 @@ class A2AHandler:
             ],
         }
 
-        # Add security scheme if tokens are configured
-        if self._config.a2a.tokens:
+        # Without tokens of their own the agent routes take the broker's key.
+        if self._config.a2a.tokens or self._config.auth.enabled:
             card["securitySchemes"] = {
                 "BearerToken": {
                     "type": "http",

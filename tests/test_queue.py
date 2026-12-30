@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import time
 
-from bastion.models import PriorityTier
+import pytest
+
+from bastion.models import PriorityTier, QueuedRequest
 from bastion.queue import AffinityQueue
 from tests.conftest import make_request
 
@@ -200,3 +202,26 @@ class TestCancelDrain:
         queue.enqueue(make_request(model="qwen3:14b"))
         assert queue.model_queue_size("qwen3:14b") == 2
         assert queue.model_queue_size("nonexistent") == 0
+
+
+class TestAClockThatIsSet:
+    """Somebody sets the time of day while requests wait."""
+
+    @pytest.mark.parametrize("off_by", [-7200.0, 7200.0], ids=["back", "forward"])
+    def test_a_waiting_request_keeps_its_age_and_is_picked(
+        self, queue: AffinityQueue, off_by: float, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        waiting = QueuedRequest(model="a:7b", endpoint="/api/generate", base_priority=10.0)
+        queue.enqueue(waiting)
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() + off_by)
+        assert 0.0 <= waiting.age_seconds < 60.0
+        assert queue.pick_next() is waiting
+        assert queue.sweep_stale(600.0) == []
+
+    def test_a_request_from_the_future_is_picked_all_the_same(self, queue: AffinityQueue) -> None:
+        early = QueuedRequest(
+            model="a:7b", endpoint="/api/generate", submitted_at=time.time() + 7200.0,
+        )
+        queue.enqueue(early)
+        assert queue.pick_next() is early

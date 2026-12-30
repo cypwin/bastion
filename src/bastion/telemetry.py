@@ -21,6 +21,7 @@ All functions are no-ops when:
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
@@ -484,10 +485,11 @@ def end_span(span: Any, error: str | None = None) -> None:
     span.end()
 
 
-def shutdown_telemetry() -> None:
-    """Flush and shut down the tracer provider.
+def shutdown_telemetry(timeout_seconds: float = 3.0) -> None:
+    """Send the last spans and shut the tracer provider down.
 
-    Call this during application shutdown to ensure all spans are exported.
+    Waits at most ``timeout_seconds``. With no collector at the other end the exporter
+    tries again for ten seconds, and systemd kills a broker that is slow to stop.
     """
     global _tracer, _enabled
 
@@ -496,10 +498,17 @@ def shutdown_telemetry() -> None:
 
     provider = trace.get_tracer_provider()
     if hasattr(provider, "shutdown"):
-        try:
-            provider.shutdown()
-        except Exception as exc:
-            logger.warning("Error shutting down telemetry: %s", exc)
+        def close() -> None:
+            try:
+                provider.shutdown()
+            except Exception as exc:
+                logger.warning("Error shutting down telemetry: %s", exc)
+
+        closing = threading.Thread(target=close, name="telemetry-shutdown", daemon=True)
+        closing.start()
+        closing.join(timeout_seconds)
+        if closing.is_alive():
+            logger.warning("The trace collector does not answer; the last spans are lost")
 
     _tracer = None
     _enabled = False

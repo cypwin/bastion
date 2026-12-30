@@ -279,12 +279,19 @@ class TestApplyGpuProfileBrake:
         cal.update(calibrated)
         return {"gpu": {"name": name}, "calibrated": cal}
 
+    def test_the_time_a_card_takes_to_cool_is_no_pause_between_loads(self):
+        """It is up to 60 s, and it replaced the pause that broker.yaml asks for."""
+        for own in (2.0, 20.0):
+            config = BrokerConfig()
+            config.scheduler.cooldown_seconds = own
+            _apply_gpu_profile(config, self._profile(cooldown_seconds=9))
+            assert config.scheduler.cooldown_seconds == own
+
     def test_profile_maps_to_brake_fields(self):
         config = BrokerConfig()
         _apply_gpu_profile(
             config,
             self._profile(safe_swap_rate_per_min=4, safe_burst_depth=2),
-            explicit_brake_keys=set(),
             detected_gpu_name="NVIDIA GeForce RTX 5090",
         )
         assert config.scheduler.swap_brake.refill_per_minute == 4.0
@@ -297,7 +304,6 @@ class TestApplyGpuProfileBrake:
         _apply_gpu_profile(
             config,
             self._profile(safe_swap_rate_per_min=4),
-            explicit_brake_keys={"refill_per_minute"},
             detected_gpu_name="NVIDIA GeForce RTX 5090",
         )
         assert config.scheduler.swap_brake.refill_per_minute == 4.0  # tightened
@@ -311,7 +317,6 @@ class TestApplyGpuProfileBrake:
             _apply_gpu_profile(
                 config,
                 self._profile(safe_swap_rate_per_min=8, safe_burst_depth=5),
-                explicit_brake_keys={"refill_per_minute", "bucket_capacity"},
                 detected_gpu_name="NVIDIA GeForce RTX 5090",
             )
         # Operator's tighter values preserved.
@@ -329,7 +334,6 @@ class TestApplyGpuProfileBrake:
                 config,
                 self._profile(name="NVIDIA GeForce RTX 4090",
                               safe_swap_rate_per_min=4, safe_burst_depth=2),
-                explicit_brake_keys=set(),
                 detected_gpu_name="NVIDIA GeForce RTX 5090",
             )
         assert config.scheduler.swap_brake.refill_per_minute == floor_refill
@@ -344,7 +348,6 @@ class TestApplyGpuProfileBrake:
             config,
             self._profile(name="nvidia geforce rtx 5090",  # case-insensitive
                           safe_swap_rate_per_min=4, safe_burst_depth=3),
-            explicit_brake_keys=set(),
             detected_gpu_name="NVIDIA GeForce RTX 5090",
         )
         assert config.scheduler.swap_brake.refill_per_minute == 4.0
@@ -355,7 +358,6 @@ class TestApplyGpuProfileBrake:
         _apply_gpu_profile(
             config,
             self._profile(safe_swap_rate_per_min=0),
-            explicit_brake_keys=set(),
             detected_gpu_name="NVIDIA GeForce RTX 5090",
         )
         assert config.scheduler.swap_brake.refill_per_minute >= 1.0
@@ -365,7 +367,6 @@ class TestApplyGpuProfileBrake:
         _apply_gpu_profile(
             config,
             self._profile(safe_swap_rate_per_min=1),
-            explicit_brake_keys=set(),
             detected_gpu_name="NVIDIA GeForce RTX 5090",
         )
         assert (
@@ -380,13 +381,40 @@ class TestApplyGpuProfileBrake:
         assert config.scheduler.swap_brake.refill_per_minute >= 1.0
         assert config.scheduler.swap_brake.bucket_capacity >= 1.0
 
+    def test_an_operators_own_tight_brake_is_left_alone(self):
+        """Below one swap a minute is allowed to an operator, so no profile lifts it."""
+        config = BrokerConfig()
+        config.scheduler.swap_brake.refill_per_minute = 0.5
+        _apply_gpu_profile(config, self._profile(safe_swap_rate_per_min=4))
+        assert config.scheduler.swap_brake.refill_per_minute == 0.5
+
+    @pytest.mark.parametrize("figure", ["fast", None, [3], float("nan")])
+    def test_a_figure_that_is_no_number_does_not_stop_the_start(self, figure, caplog):
+        config = BrokerConfig()
+        _apply_gpu_profile(config, self._profile(safe_swap_rate_per_min=figure))
+        assert config.scheduler.swap_brake.refill_per_minute == 5.0
+        assert config.scheduler.swap_brake.bucket_capacity == 2.0, "the good figure counts"
+        assert "safe_swap_rate_per_min" in caplog.text
+
+    def test_an_empty_profile_changes_nothing(self):
+        config = BrokerConfig()
+        before = config.model_dump()
+        _apply_gpu_profile(config, {"gpu": {"name": "x"}, "calibrated": None})
+        assert config.model_dump() == before
+
+    def test_looking_for_a_profile_creates_no_folder(self, tmp_path, monkeypatch):
+        """A service user may read its home and not write to it."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("BASTION_CONFIG_DIR", str(tmp_path / "not-there"))
+        load_config(None)
+        assert not (tmp_path / "not-there").exists()
+
     def test_no_detection_does_not_refuse(self):
         """When the card cannot be detected, a profile is not treated as stale."""
         config = BrokerConfig()
         _apply_gpu_profile(
             config,
             self._profile(safe_swap_rate_per_min=4, safe_burst_depth=2),
-            explicit_brake_keys=set(),
             detected_gpu_name=None,
         )
         assert config.scheduler.swap_brake.refill_per_minute == 4.0

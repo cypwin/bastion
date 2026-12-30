@@ -1,4 +1,4 @@
-"""BASTION correlation engine — the moat (design spec 2026-06-19, Section 6).
+"""BASTION correlation engine.
 
 An in-memory, bounded, **purely passive** engine that joins the signals every
 other subsystem already collects onto one monotonic clock and derives net-new
@@ -599,8 +599,7 @@ class ContentionEventDetector:
     Compares consecutive ticks and emits a :class:`ContentionEvent` **only when**
     a threshold crossing **coincides** with an active inference stall — the
     simultaneous-confirmation join ("IO at 94 % **AND** inference stalled at the
-    same instant") that is the moat. ``htop`` shows the IO alone; only BASTION
-    shows the coincidence.
+    same instant").
 
     Two clearly-separated thresholds, each on its **own unit**, both from
     :class:`~bastion.models.CorrelationConfig` (no hard-coded constants):

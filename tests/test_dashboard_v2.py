@@ -9,43 +9,10 @@ from bastion.dashboard.helpers import (
     core_char,
     format_uptime,
     get_rate,
-    sparkline,
     state_color,
     temp_color,
     usage_color,
 )
-
-
-def test_sparkline_empty() -> None:
-    assert sparkline([]) == ""
-
-
-def test_sparkline_ascending() -> None:
-    result = sparkline([1.0, 2.0, 3.0, 4.0, 5.0])
-    assert len(result) == 5
-    for i in range(len(result) - 1):
-        assert ord(result[i]) <= ord(result[i + 1])
-
-
-def test_sparkline_width() -> None:
-    result = sparkline(list(range(30)), width=10)
-    assert len(result) == 10
-
-
-def test_temp_color_green() -> None:
-    assert temp_color(40) == "green"
-
-
-def test_temp_color_red() -> None:
-    assert "red" in temp_color(85)
-
-
-def test_usage_color_green() -> None:
-    assert usage_color(30) == "green"
-
-
-def test_usage_color_red() -> None:
-    assert "red" in usage_color(95)
 
 
 def test_state_color_running() -> None:
@@ -138,14 +105,6 @@ def test_collector_get_memory_data() -> None:
         assert "percent" in data
 
 
-def test_collector_cpu_per_core_chars() -> None:
-    c = SystemDataCollector()
-    c.get_cpu_data()
-    text = c.cpu_per_core_text()
-    assert text is not None
-    assert len(text) > 0
-
-
 # ---------------------------------------------------------------------------
 # Layout modes and app tests
 # ---------------------------------------------------------------------------
@@ -188,18 +147,11 @@ def test_safety_bar_ignores_none() -> None:
     assert bar._max_temp_c == 82
 
 
-def test_temp_color_warning_band_uses_16_color_safe() -> None:
-    """`dark_orange` collapses in 16-color terminals; require an ANSI primary."""
-    color = temp_color(75)
-    assert "dark_orange" not in color
-    # Must be one of the 16 ANSI primaries (or "yellow")
-    assert color in {"yellow", "yellow bold", "red", "red bold"}
-
-
-def test_usage_color_warning_band_uses_16_color_safe() -> None:
-    color = usage_color(80)
-    assert "dark_orange" not in color
-    assert color in {"yellow", "yellow bold", "red", "red bold"}
+def test_the_colours_survive_a_terminal_with_16_of_them() -> None:
+    """`dark_orange` collapses there, so each has to be one of the ANSI primaries."""
+    used = {temp_color(temp, 83) for temp in (40, 80, 90)}
+    used |= {usage_color(pct) for pct in (30, 80, 95)}
+    assert used == {"green", "yellow", "red bold"}
 
 
 def test_throughput_counter_reset_does_not_emit_negative_rate() -> None:
@@ -238,42 +190,6 @@ def test_toggle_secondary_guard_present_in_source() -> None:
     guard_pos = source.index('_layout_mode != "full"')
     flip_pos = source.index("_show_secondary = not")
     assert flip_pos > guard_pos, "state flip must follow the guard"
-
-
-def test_vram_alert_uses_configured_budget_not_hardware_total() -> None:
-    """VRAM alert thresholds must be evaluated against max_vram_gb, not the
-    raw hardware total — otherwise alerts fire after the broker is already
-    refusing loads."""
-    from bastion.dashboard.app import BastionDashboard
-
-    # 24 GB budget, 32 GB hardware. Used = 24 GB exactly.
-    # Hardware-percentage: 24 / 32 = 75% → no alert.
-    # Budget-percentage:   24 / 24 = 100% → CRIT.
-    data = {
-        "gpu": {
-            "vram_used_mb": 24 * 1024,
-            "vram_total_mb": 32 * 1024,
-        },
-        "max_vram_gb": 24.0,  # top-level, matching server.py BrokerStatus response
-        "queue_depth": 0,
-        "scheduler_state": "running",
-    }
-
-    # Build a minimal shim that exposes the attributes _evaluate_alerts reads.
-    # _connected=True suppresses the unrelated "Broker unreachable" alert so
-    # that the assertions below focus purely on VRAM threshold behavior.
-    class _Shim:
-        alert_history: deque = deque(maxlen=100)
-        _connected: bool = True
-        _consecutive_failures: int = 0
-
-    shim = _Shim()
-    alerts = BastionDashboard._evaluate_alerts(shim, data)  # type: ignore[arg-type]
-
-    # Expect a CRITICAL VRAM alert (the broker is at budget ceiling)
-    crit = [a for a in alerts if a.get("severity") == "critical"
-            and "VRAM" in a.get("message", "")]
-    assert crit, f"expected a CRITICAL VRAM alert at budget ceiling; got {alerts}"
 
 
 def test_gpu_temp_threshold_uses_profile_ceiling() -> None:
@@ -319,7 +235,12 @@ def test_service_restart_no_subprocess_no_sudo() -> None:
     dispatch via run_worker to avoid blocking the TUI. Source inspection."""
     from bastion.dashboard import app as app_module
 
-    source = inspect.getsource(app_module.BastionDashboard.action_service_restart)
+    dashboard = app_module.BastionDashboard
+    source = "".join(
+        inspect.getsource(method) for method in (
+            dashboard.action_service_restart, dashboard._confirm_control, dashboard._do_restart,
+        )
+    )
     for banned in ("subprocess", "sudo", "systemctl"):
         assert banned not in source, (
             f"action_service_restart must not reference {banned!r} — the sudo "
@@ -354,36 +275,3 @@ def test_all_modals_bind_escape_to_dismiss() -> None:
             if key:
                 keys.append(key)
         assert "escape" in keys, f"{cls.__name__} does not bind escape"
-
-
-def test_sparkline_abs_normalizes_against_fixed_bounds() -> None:
-    """sparkline_abs takes (lo_bound, hi_bound) and normalizes against them,
-    not against min(values)/max(values)."""
-    from bastion.dashboard.helpers import sparkline_abs
-    blocks = " ▁▂▃▄▅▆▇█"
-
-    # Values clustered near the top of the absolute range should render as
-    # near-full blocks, not as a flat low-amplitude line.
-    near_top = [90, 91, 92, 93, 94, 95]
-    out = sparkline_abs(near_top, lo_bound=0, hi_bound=100, width=6)
-    assert len(out) == 6
-    # Each char should be in the upper half of the block ramp (index >= 4)
-    for ch in out:
-        assert blocks.index(ch) >= 4, f"{ch!r} should be in upper half for value >=90 of 100"
-
-
-def test_sparkline_abs_below_lo_bound_clamps_to_zero() -> None:
-    from bastion.dashboard.helpers import sparkline_abs
-    out = sparkline_abs([-10, -5, 0], lo_bound=0, hi_bound=100, width=3)
-    assert out == "   ", f"values at/below lo_bound should render as blanks; got {out!r}"
-
-
-def test_sparkline_abs_above_hi_bound_clamps_to_full_block() -> None:
-    from bastion.dashboard.helpers import sparkline_abs
-    out = sparkline_abs([105, 110, 115], lo_bound=0, hi_bound=100, width=3)
-    assert all(ch == "█" for ch in out), f"values above hi_bound should clamp to full; got {out!r}"
-
-
-def test_sparkline_abs_empty_returns_empty() -> None:
-    from bastion.dashboard.helpers import sparkline_abs
-    assert sparkline_abs([], lo_bound=0, hi_bound=100) == ""

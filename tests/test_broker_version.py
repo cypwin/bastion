@@ -121,7 +121,7 @@ class TestBrokerVersion:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# _detect_git_sha precedence and fallback branches (S130)
+# _detect_git_sha precedence and fallback branches
 # ─────────────────────────────────────────────────────────────────────────────
 
 

@@ -5,6 +5,14 @@
 **Deciders:** BASTION maintainer
 **Related:** the dashboard v0.4 (Vision C) design spec
 
+> **Status on 24 December 2026: in use.** The dashboard asks the broker for its state every
+> two seconds and hands each panel what it needs, as option (a) says. Option (b) was never
+> built.
+>
+> For a new reader: a panel is one box of the terminal dashboard, and the question was how
+> it gets its figures. "Vision A" to "Vision E" are five directions weighed at the time;
+> the [index](README.md#words-in-the-older-records) explains them.
+
 ## Context
 
 The `BastionPanel` base class landed in v0.3 to scope panel CSS away from the global `Static` rule. Today's TUI panel subclasses (GPUPanel, ModelsPanel, TemperaturePanel, etc.) consume broker state via a `render_data(data: dict[str, Any])` method: the dashboard's polling loop fetches `/broker/status` every N seconds and pushes the resulting dict into each panel's `render_data` call. Panels are direct accessors — they read whatever the polling loop hands them.

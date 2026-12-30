@@ -1,7 +1,7 @@
 """Regression: proxy enqueue handler must distinguish queue-full (RuntimeError)
 from unexpected programming errors.
 
-Per KNOWN_ISSUES.md (Important, resolved in v0.4.1):
+The fault:
 
     "Any unexpected exception from ``_enqueue_fn`` (programming error,
     attribute error, ...) is silently reported to the client as
@@ -21,6 +21,7 @@ For the client, the response distinguishes:
 
 from __future__ import annotations
 
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -36,6 +37,7 @@ def _make_request(body: bytes = b'{"model": "qwen3:14b", "prompt": "hi", "stream
     req.method = "POST"
     req.body = AsyncMock(return_value=body)
     req.headers = {"user-agent": "test-client/1.0"}
+    req.headers = {**req.headers, "content-length": str(len(body))}
     return req
 
 
@@ -54,7 +56,6 @@ class TestProxyEnqueueNarrowExcept:
     @pytest.mark.asyncio
     async def test_runtime_error_draining_returns_503_with_drain_body(self) -> None:
         """RuntimeError containing 'Draining' → 503 with the drain-mode body."""
-        import json
 
         async def draining_enqueue(queued: QueuedRequest):
             raise RuntimeError("Draining")
@@ -81,6 +82,9 @@ class TestProxyEnqueueNarrowExcept:
         assert resp.status_code == 500, (
             f"unexpected exception got {resp.status_code} — must be 500, "
             "not the misleading 503 'queue full'"
+        )
+        assert json.loads(bytes(resp.body))["reason_code"] == "internal_error", (
+            "a model that Ollama failed to load is a 500 too, and callers must tell them apart"
         )
 
     @pytest.mark.asyncio

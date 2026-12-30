@@ -1,42 +1,57 @@
 """Queue, scheduler, circuit breaker, watchdog, and alert panels."""
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from rich.table import Table
 from rich.text import Text
 
 from bastion.dashboard.helpers import (
-    SPARKLINE_WIDTH,
     cb_state_color,
+    figure,
+    format_countdown,
     format_uptime,
+    local_hms,
+    name_list,
     sparkline,
     state_color,
 )
 from bastion.dashboard.widgets import BastionPanel
 
+# Why queued work waits, in words. The scheduler's codes, one entry each: a test
+# reads them out of scheduler.py, so a new code can't ship without its words.
+_STALL_WORDS: dict[str, str] = {
+    "swap_cooldown": "pause between model loads",
+    "strain_pacing": "short rest for the card",
+    "strain_cooldown": "longer rest for the card",
+    "duty_pacing": "rest between two requests",
+    "at_max_concurrent": "request limit reached",
+    "all_models_inflight": "model busy with another request",
+    "non_resident_models": "next model can't load yet",
+    "card_full": "not enough free memory on the card",
+    "budget_full": "the memory budget is used up",
+    "tracker_state_unknown": "Ollama is not answering",
+    "gpu_unknown": "the GPU can't be read",
+    "gpu_unsafe": "the GPU is over a safety limit",
+    "unknown": "no reason given",
+}
 
-def _local_hms(iso_timestamp: str) -> str:
-    """``HH:MM:SS`` in LOCAL time from an ISO-8601 timestamp.
 
-    Every clock on this dashboard reads local; a raw UTC substring sitting
-    among them reads as a stale component rather than as a different timezone.
+def stall_text(code: str) -> str:
+    """Plain words for a stall code; a code from a newer broker is shown as it is."""
+    return _STALL_WORDS.get(code, code)
 
-    Falls back to the raw ``HH:MM:SS`` slice when the value will not parse — an
-    unconverted label beats a crashed panel, and this is display-only.
-    """
-    try:
-        dt = datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00"))
-    except (ValueError, TypeError):
-        return iso_timestamp[11:19] if len(iso_timestamp) >= 19 else iso_timestamp
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone().strftime("%H:%M:%S")
+
+# Where the scale of a trend ends when the broker has no limit for the figure.
+_LATENCY_TOP_S = 60.0
+_REQUESTS_TOP_PER_MIN = 60.0
+_SWAPS_TOP_PER_MIN = 10.0
+_OLLAMA_TOP_MS = 500.0
 
 
 class QueuePanel(BastionPanel):
-    """Queue depth by model, scheduler state, and stall diagnostics."""
+    """Queue depth by model, and what it waits for. The top line says it in full."""
 
     def render_data(
         self,
@@ -47,25 +62,19 @@ class QueuePanel(BastionPanel):
     ) -> Table:
         by_model = data.get("queue_by_model", {})
         total = data.get("queue_depth", 0)
-        state = data.get("state", "unknown")
-        w = SPARKLINE_WIDTH
 
         table = Table(title="Queue", expand=True, show_edge=False, pad_edge=False)
-        table.add_column("Model", ratio=3)
+        table.add_column("Model", ratio=1)
         table.add_column("Depth", ratio=1, justify="right")
 
         if not by_model:
             table.add_row(Text("(empty)", style="dim"), "")
         else:
             for model, depth in sorted(by_model.items()):
-                table.add_row(model, str(depth))
+                table.add_row(Text(model), str(depth))  # a client chose it: no markup
 
         table.add_row("", "")
         table.add_row(Text("Total", style="bold"), str(total))
-        table.add_row(
-            Text("State", style="bold"),
-            Text(state, style=state_color(state)),
-        )
 
         # Stall diagnostics from /broker/queue
         if queue_diag:
@@ -73,40 +82,58 @@ class QueuePanel(BastionPanel):
             if inflight_total > 0:
                 table.add_row(Text("In-flight", style="bold"), str(inflight_total))
 
+            # The scheduler keeps its last reason when the queue empties.
             stall_reason = queue_diag.get("stall_reason", "")
-            if stall_reason:
-                cooldown = queue_diag.get("cooldown_remaining", 0)
-                stall_text = stall_reason
-                if stall_reason == "swap_cooldown" and cooldown > 0:
-                    stall_text = f"{stall_reason} ({cooldown:.1f}s remaining)"
+            if stall_reason and total:
+                words = stall_text(stall_reason)
+                cooldown = queue_diag.get("cooldown_remaining") or 0
+                if stall_reason == "swap_cooldown" and brake_holds(data):
+                    words = f"the swap brake {brake_text(data)[0]}"
+                elif stall_reason == "swap_cooldown" and cooldown > 0:
+                    words = f"{words} ({cooldown:.1f}s left)"
                 table.add_row(
-                    Text("Stall", style="bold"),
-                    Text(stall_text, style="yellow"),
+                    Text("Waiting", style="bold"), Text(words, style="yellow"),
                 )
 
         # Queue depth sparkline
         if hasattr(self.app, "queue_history") and self.app.queue_history:
             table.add_row(
                 Text("Trend", style="bold"),
-                Text(sparkline(list(self.app.queue_history), w), style="yellow"),
+                Text(
+                    sparkline(
+                        list(self.app.queue_history), AlertPanel.QUEUE_CRIT, width=self.trend_width,
+                    ),
+                    style="cyan",
+                ),
             )
 
-        # Request latency sparklines (p50 / p95)
-        if latency_p50_history:
-            p50_val = latency_p50_history[-1]
-            line = Text()
-            line.append(sparkline(latency_p50_history, w), style="green")
-            line.append(f" {p50_val:.1f}s", style="green")
-            table.add_row(Text("p50 \u2581\u2582", style="bold"), line)
-        if latency_p95_history:
-            p95_val = latency_p95_history[-1]
-            color = "yellow" if p95_val < 10 else "red"
-            line = Text()
-            line.append(sparkline(latency_p95_history, w), style=color)
-            line.append(f" {p95_val:.1f}s", style=color)
-            table.add_row(Text("p95 \u2581\u2582", style="bold"), line)
+        # Request latency sparklines (p50 / p95). No colour: a long answer is no fault.
+        for label, history in (("p50", latency_p50_history), ("p95", latency_p95_history)):
+            if history:
+                trend = sparkline(history, _LATENCY_TOP_S, width=self.trend_width)
+                table.add_row(
+                    Text(f"{label} \u2581\u2582", style="bold"),
+                    Text(f"{trend} {history[-1]:.1f}s", style="cyan"),
+                )
 
         return table
+
+
+def _running_code(version: dict[str, Any]) -> Text:
+    """The broker's version and commit, and whether a restart would change them."""
+    number = version.get("version")
+    if not number:
+        return Text("n/a", style="dim")
+    commit = version.get("git_sha") or "unknown"
+    line = Text(str(number) if commit == "unknown" else f"{number} at {commit[:7]}")
+    behind = version.get("commits_behind")  # an older broker does not say
+    if behind:
+        commits = "commit" if behind == 1 else "commits"
+        line.append(
+            f"; its checkout is {behind} {commits} ahead, restart with [s]",
+            style="yellow",
+        )
+    return line
 
 
 class SchedulerPanel(BastionPanel):
@@ -117,36 +144,40 @@ class SchedulerPanel(BastionPanel):
         data: dict[str, Any],
         throughput_history: list[float] | None = None,
         swap_rate_history: list[float] | None = None,
+        version: dict[str, Any] | None = None,
     ) -> Table:
         uptime = data.get("uptime_seconds", 0)
         served = data.get("total_requests_served", 0)
         swaps = data.get("total_model_swaps", 0)
         state = data.get("state", "unknown")
-        w = SPARKLINE_WIDTH
 
         table = Table(title="Scheduler", expand=True, show_edge=False, pad_edge=False)
         table.add_column("key", style="bold", width=10)
         table.add_column("value")
 
+        table.add_row("Code", _running_code(version or {}))
         table.add_row("Uptime", format_uptime(uptime))
         table.add_row("Served", str(served))
         table.add_row("Swaps", str(swaps))
-        table.add_row("State", Text(state, style=state_color(state)))
+        # Not in green: it runs also while the card can't be read. The top line judges.
+        table.add_row("State", Text(state, style="" if state == "running" else state_color(state)))
 
         # Throughput sparkline (requests/min)
         if throughput_history:
             rate = throughput_history[-1]
             line = Text()
-            line.append(sparkline(throughput_history, w), style="cyan")
+            line.append(sparkline(throughput_history, _REQUESTS_TOP_PER_MIN), style="cyan")
             line.append(f" {rate:.1f}/min", style="cyan")
             table.add_row("Thru \u2581\u2582", line)
 
-        # Swap rate sparkline (swaps/min)
+        # Loads and unloads in the last minute. The broker judges how many are too many.
         if swap_rate_history:
             rate = swap_rate_history[-1]
-            color = "green" if rate < 4 else ("yellow" if rate < 6 else "red")
+            color = {"warn": "yellow", "critical": "red bold"}.get(
+                str(data.get("swap_rate_level")), "cyan",
+            )
             line = Text()
-            line.append(sparkline(swap_rate_history, w), style=color)
+            line.append(sparkline(swap_rate_history, _SWAPS_TOP_PER_MIN), style=color)
             line.append(f" {rate:.1f}/min", style=color)
             table.add_row("Swap \u2581\u2582", line)
 
@@ -165,6 +196,9 @@ class CircuitBreakerPanel(BastionPanel):
         table = Table(title="Circuit Breaker", expand=True, show_edge=False, pad_edge=False)
         table.add_column("key", style="bold", width=10)
         table.add_column("value")
+        if not health_data:
+            table.add_row("(no data)", "")
+            return table
 
         if circuit_state == "n/a":
             table.add_row("State", Text("disabled", style="dim"))
@@ -175,11 +209,11 @@ class CircuitBreakerPanel(BastionPanel):
         health_style = "green" if healthy else "red bold"
         table.add_row("Health", Text(health_str, style=health_style))
 
-        if reason:
-            table.add_row("Reason", Text(reason[:50], style="dim"))
+        if reason and not healthy:
+            table.add_row("Reason", Text(str(reason)))
 
         sched_str = "running" if scheduler_running else "stopped"
-        sched_style = "green" if scheduler_running else "red"
+        sched_style = "" if scheduler_running else "red"
         table.add_row("Scheduler", Text(sched_str, style=sched_style))
 
         return table
@@ -196,7 +230,6 @@ class WatchdogPanel(BastionPanel):
         table = Table(title="Watchdog", expand=True, show_edge=False, pad_edge=False)
         table.add_column("key", style="bold", width=12)
         table.add_column("value")
-        w = SPARKLINE_WIDTH
 
         if not watchdog_data:
             table.add_row(Text("(no data)", style="dim"), "")
@@ -216,11 +249,15 @@ class WatchdogPanel(BastionPanel):
         gpu_state = watchdog_data.get("gpu_state", "unavailable")
         if gpu_state == "responsive":
             gpu_style = "green"
-        elif gpu_state == "timeout":
+        elif gpu_state in ("timeout", "driver_mismatch", "failed"):
             gpu_style = "red bold"
         else:
             gpu_style = "dim"
         table.add_row("GPU", Text(gpu_state, style=gpu_style))
+        # nvidia-smi's own message, so a failed query is not mistaken for a hang
+        gpu_error = watchdog_data.get("gpu_error")
+        if gpu_error:
+            table.add_row("GPU error", Text(str(gpu_error), style="red"))
 
         # Latencies
         ollama_ms = watchdog_data.get("ollama_latency_ms")
@@ -238,22 +275,32 @@ class WatchdogPanel(BastionPanel):
             ms_val = ollama_latency_history[-1]
             color = "green" if ms_val < 100 else ("yellow" if ms_val < 500 else "red")
             line = Text()
-            line.append(sparkline(ollama_latency_history, w), style=color)
+            line.append(sparkline(ollama_latency_history, _OLLAMA_TOP_MS), style=color)
             line.append(f" {ms_val:.0f}ms", style=color)
             table.add_row("Lat \u2581\u2582", line)
 
         # Failure counts
         ollama_fails = watchdog_data.get("consecutive_ollama_failures", 0)
         gpu_timeouts = watchdog_data.get("consecutive_gpu_timeouts", 0)
+        gpu_failures = watchdog_data.get("consecutive_gpu_failures", 0)
         if ollama_fails > 0:
             table.add_row("Ollama fail", Text(str(ollama_fails), style="red"))
         if gpu_timeouts > 0:
             table.add_row("GPU timeout", Text(str(gpu_timeouts), style="red"))
+        if gpu_failures > 0:
+            table.add_row("GPU fail", Text(str(gpu_failures), style="red"))
 
         # Scheduler paused
         paused = watchdog_data.get("scheduler_paused", False)
-        if paused:
-            table.add_row("Sched", Text("PAUSED", style="red bold"))
+        override = watchdog_data.get("operator_override", False)
+        if paused or override:
+            if paused:
+                table.add_row("Sched", Text("PAUSED", style="red bold"))
+            else:
+                table.add_row("Sched", Text("operator override", style="yellow bold"))
+            reason = watchdog_data.get("unhealthy_reason")
+            if reason:
+                table.add_row("Why", Text(str(reason), style="red"))
 
         # Last check time
         last_check = watchdog_data.get("last_check")
@@ -270,6 +317,113 @@ class WatchdogPanel(BastionPanel):
                 pass
 
         return table
+
+
+def brake_holds(status: dict[str, Any]) -> bool:
+    """Whether the swap brake is what keeps any model from loading now."""
+    holding = status.get("brake_holding")
+    if holding is not None:
+        return bool(holding)
+    # An older broker sends only the state, which leaves the shorter holds out.
+    engaged = status.get("brake_state") in ("open", "half_open", "throttled")
+    return engaged and not status.get("force_release_active")
+
+
+def refused_models(status: dict[str, Any]) -> list[str]:
+    """The models that the swap brake refuses to load for now."""
+    names = status.get("brake_latched_models")
+    if not isinstance(names, list) or status.get("brake_enabled") is False:
+        return []
+    return [str(name) for name in names]
+
+
+def brake_text(status: dict[str, Any]) -> tuple[str, str]:
+    """What the swap brake does now, as a verb and its object, and its colour."""
+    state = status.get("brake_state")
+    if status.get("brake_enabled") is False:
+        return "is switched off in the configuration", "red bold"
+    if status.get("force_engage_active"):
+        return "holds every model load, set by hand", "yellow"
+    if status.get("force_release_active"):
+        left = format_countdown(figure(status.get("force_release_remaining_s")) or 0.0)
+        return f"is OFF for another {left}, released by hand", "red bold"
+    holding = status.get("brake_holding")
+    left_s = figure(status.get("cooloff_remaining_s" if holding is None
+                               else "brake_hold_remaining_s")) or 0.0
+    if holding or (holding is None and state == "open" and left_s > 0):
+        if left_s > 0:
+            return f"holds model loads for another {format_countdown(max(left_s, 1))}", "yellow"
+        trial = " until its trial load has settled" if state == "half_open" else ""
+        return f"holds model loads{trial}", "yellow"
+    if state in ("open", "half_open"):
+        return "lets one model load as a trial", "yellow"
+    if holding is None:
+        if state == "throttled":
+            return "spaces model loads out", "yellow"
+        return "is not reported" if state is None else f"state: {state}", "dim"
+    if refused := refused_models(status):
+        return f"refuses to load {name_list(refused)} for now", "yellow"
+    return "holds nothing back", "green"
+
+
+def strain_text(governor: Any) -> tuple[str, str]:
+    """What the strain governor adds to long work now, and its colour."""
+    if not isinstance(governor, dict) or not governor:
+        return "not reported", "dim"
+    if not governor.get("enabled", True):
+        return "switched off", "yellow"
+    rest = figure(governor.get("cooling_for_seconds")) or 0.0
+    if rest > 0:
+        return f"a longer rest, {format_countdown(rest)} left", "yellow"
+    busy = figure(governor.get("sustained_busy_seconds")) or 0.0
+    after = f" after {format_countdown(busy)} of work" if busy >= 1 else ""
+    level = governor.get("level_name")
+    if level == "pace":
+        return f"short rests{after}", "yellow"
+    if level == "cooldown":
+        return f"a longer rest is due{after}", "yellow"
+    return "adds no rests", "green"
+
+
+class ProtectionPanel(BastionPanel):
+    """What BASTION itself does to spare the card: swap brake, strain governor, pins."""
+
+    _MOST_PINS = 3
+
+    def render_data(self, status: dict[str, Any]) -> Table:
+        table = Table(
+            title="Protection", expand=True, show_header=False, show_edge=False, pad_edge=False,
+        )
+        table.add_column("key", style="bold", no_wrap=True)
+        table.add_column("value", ratio=1)
+        if not status:
+            table.add_row(Text("(no data)", style="dim"), "")
+            return table
+
+        words, style = brake_text(status)
+        brake = Text(words, style=style)
+        moves = figure(status.get("windowed_rate_per_min"))
+        if moves:
+            brake.append(f"; last minute: {moves:.0f} loads/unloads", style="dim")
+        table.add_row("Swap brake", brake)
+        if status.get("hardware_gate_blind"):
+            table.add_row("", Text("the card's free memory can't be read", style="yellow"))
+
+        words, style = strain_text(status.get("strain_governor"))
+        table.add_row("Strain", Text(words, style=style))
+        table.add_row("Pinned", self._pins(status))
+        return table
+
+    def _pins(self, status: dict[str, Any]) -> Text:
+        """The models a program asked Ollama to keep. The broker unloads none of them."""
+        pins = status.get("pinned_models")
+        if not isinstance(pins, list):
+            return Text("not reported", style="dim")
+        if not pins:
+            return Text("none", style="dim")
+        names = name_list([str(name) for name in pins], self._MOST_PINS)
+        size = figure(status.get("pinned_vram_gb"))
+        return Text(names + (f" ({size:.1f}GB)" if size else ""))
 
 
 class ThrashingPanel(BastionPanel):
@@ -308,7 +462,7 @@ class ThrashingPanel(BastionPanel):
             # printed that UTC time verbatim beside the local-time clocks
             # elsewhere on the dashboard, so a broker started seconds ago
             # appeared to have been up for hours. Parse and convert instead.
-            table.add_row("Since", Text(_local_hms(reset_epoch), style="dim"))
+            table.add_row("Since", Text(local_hms(reset_epoch), style="dim"))
 
         agents = thrashing_data.get("agents", [])
         if not agents:
@@ -331,24 +485,25 @@ class ThrashingPanel(BastionPanel):
 
 
 class AlertPanel(BastionPanel):
-    """Severity-tiered alert display with auto-dismiss."""
+    """What needs a look, one line each, right under the top lines. Hidden when empty."""
+
+    DEFAULT_CSS = """
+    AlertPanel {
+        border: none;
+        min-height: 0;
+        background: $boost;
+    }
+    """
 
     SEVERITY_INFO = "info"
     SEVERITY_WARN = "warn"
     SEVERITY_CRITICAL = "critical"
 
-    # Thresholds
-    VRAM_WARN_PCT = 85.0
-    VRAM_CRIT_PCT = 95.0
-    TEMP_WARN_C = 75
-    TEMP_CRIT_C = 82
+    # So many percent over the models' budget is critical, any less a warning. A full budget
+    # is a normal day; more of it eats into the room that is kept free for safety.
+    VRAM_CRIT_PCT = 10.0
     QUEUE_WARN = 10
     QUEUE_CRIT = 50
-
-    # Auto-dismiss durations (seconds)
-    DISMISS_INFO = 30.0
-    DISMISS_WARN = 60.0
-    # Critical alerts persist until condition clears
 
     _SEVERITY_STYLES: dict[str, str] = {
         "info": "cyan",
@@ -363,34 +518,20 @@ class AlertPanel(BastionPanel):
     }
 
     def render_data(self, alerts: list[dict[str, Any]]) -> Table:
-        """Render active alerts as a severity-colored table."""
-        table = Table(
-            title="Alerts",
-            expand=True,
-            show_edge=False,
-            pad_edge=False,
-        )
-        table.add_column("Time", width=8, style="dim")
-        table.add_column("Sev", width=5, style="bold")
-        table.add_column("Message", ratio=1)
-
-        if not alerts:
+        """One row per alert, the critical ones first, each with the time it began."""
+        table = Table.grid(padding=(0, 1), expand=True)
+        table.add_column(width=4)
+        table.add_column(ratio=1)
+        table.add_column(style="dim", justify="right", no_wrap=True)
+        for alert in sorted(alerts, key=lambda one: one.get("severity") != self.SEVERITY_CRITICAL):
+            severity = alert.get("severity", self.SEVERITY_INFO)
+            style = self._SEVERITY_STYLES.get(severity, "dim")
+            since = alert.get("time")
+            when = datetime.fromtimestamp(since).strftime("since %H:%M:%S") if since else ""
             table.add_row(
-                "", Text("OK", style="green"), Text("No active alerts", style="dim")
+                Text(self._SEVERITY_LABELS.get(severity, "?"), style=f"{style} bold"),
+                # The label carries the colour. Red is the hardest colour to read here.
+                Text(str(alert.get("message", ""))),
+                when,
             )
-        else:
-            for alert in alerts:
-                severity = alert.get("severity", self.SEVERITY_INFO)
-                message = alert.get("message", "")
-                raised_at = alert.get("time")
-                when = (
-                    datetime.fromtimestamp(raised_at).strftime("%H:%M:%S")
-                    if raised_at else ""
-                )
-                style = self._SEVERITY_STYLES.get(severity, "dim")
-                label = self._SEVERITY_LABELS.get(severity, "?")
-                table.add_row(
-                    when, Text(label, style=style), Text(message, style=style)
-                )
-
         return table

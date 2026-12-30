@@ -22,6 +22,9 @@ from bastion.models import A2ATaskRecord, A2ATaskState
 
 logger = logging.getLogger(__name__)
 
+# The reason kept for a task that a stop or a restart of the broker cut off.
+CUT_OFF = "The broker restarted before this task was finished"
+
 
 class BackpressureLevel(StrEnum):
     NORMAL = "normal"
@@ -119,6 +122,9 @@ class TaskStore:
         Interval between periodic cleanup sweeps. Default 60.
     """
 
+    # Whether a task can still be read after the broker has stopped and started again.
+    outlives_the_broker = False
+
     def __init__(
         self,
         maxsize: int = 10_000,
@@ -157,7 +163,7 @@ class TaskStore:
     # --- Public API ---
 
     def create(self, record: A2ATaskRecord) -> str:
-        """Add a new task to the active store.
+        """Add a new task to the active store, or to the completed one if it has ended.
 
         Raises TaskStoreFullError if at capacity (overloaded).
         Raises RuntimeError if called from a thread other than the one
@@ -179,10 +185,21 @@ class TaskStore:
         if self._pressure_level == BackpressureLevel.OVERLOADED:
             raise TaskStoreFullError()
 
+        if not _VALID_TRANSITIONS[record.state]:
+            self.keep_ended(record)  # refused at once; nothing would ever move it on
+            return record.task_id
+
         self._active[record.task_id] = record
         self._active_timestamps[record.task_id] = time.monotonic()
         self._update_pressure_level()
         return record.task_id
+
+    def keep_ended(self, record: A2ATaskRecord) -> None:
+        """Keep a task that is over, so that it can still be read. The oldest go when full."""
+        self._completed[record.task_id] = CompactedResult.from_record(record)
+        while len(self._completed) > self._completed_maxsize:
+            evicted_id, _ = self._completed.popitem(last=False)
+            self._add_tombstone(evicted_id)
 
     def get(self, task_id: str) -> A2ATaskRecord | CompactedResult | None:
         """Retrieve a task by ID. Checks active, completed, then tombstones.
@@ -242,12 +259,7 @@ class TaskStore:
 
         # If terminal, compact and move to completed store
         if new_state in (A2ATaskState.COMPLETED, A2ATaskState.FAILED, A2ATaskState.CANCELED):
-            compacted = CompactedResult.from_record(record)
-            self._completed[task_id] = compacted
-            # Enforce completed store capacity
-            while len(self._completed) > self._completed_maxsize:
-                evicted_id, _ = self._completed.popitem(last=False)
-                self._add_tombstone(evicted_id)
+            self.keep_ended(record)
             # Remove from active
             del self._active[task_id]
             self._active_timestamps.pop(task_id, None)
@@ -273,6 +285,10 @@ class TaskStore:
                 self._subscribers[task_id].remove(queue)
             if not self._subscribers[task_id]:
                 del self._subscribers[task_id]
+
+    def is_watched(self, task_id: str) -> bool:
+        """True while somebody has the task's event stream open."""
+        return bool(self._subscribers.get(task_id))
 
     async def notify_subscribers(self, task_id: str, event: dict) -> None:
         """Push event to all subscribers with drop-oldest on full.

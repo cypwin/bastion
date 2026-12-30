@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """CI lint: enforce the Prometheus label permitted-set (cardinality discipline).
 
-Enforces Section 3 rule #2 of the observability-expansion spec
-(``docs/design/specs/2026-06-19-observability-expansion.md``): metric
-``labelnames`` lists may use only *bounded* label **names**. Per-PID,
+Metric ``labelnames`` lists may use only *bounded* label **names**. Per-PID,
 per-request-id, per-task-id, and per-context-id labels are forbidden because
 they unbound Prometheus series cardinality and can OOM the scrape target.
 

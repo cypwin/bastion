@@ -1,7 +1,7 @@
 """Scheduler fail-closed behavior when VRAM tracker state is unknown.
 
 Covers the four branches introduced with the None state-unknown sentinel
-(S130 review: these were shipped untested — a regression that coerces the
+(they were shipped untested once: a regression that coerces the
 sentinel to an empty set would silently re-enable dispatch-on-unknown-state,
 the exact budget-overrun failure mode BASTION exists to prevent):
 
@@ -9,7 +9,7 @@ the exact budget-overrun failure mode BASTION exists to prevent):
   2. _diagnose_stall guards the defensive None -> set() path
   3. post-swap proactive eviction is skipped when residency is unknown
   4. _evict_for_model refuses to evict on unknown state
-  5. (S130 fix) _evict_for_model STOPS mid-loop when can_load_model starts
+  5. _evict_for_model STOPS mid-loop when can_load_model starts
      failing closed with the state-unknown reason
 """
 
@@ -193,7 +193,7 @@ class TestEvictForModelFailClosed:
 
     @pytest.mark.asyncio
     async def test_stops_mid_loop_when_state_becomes_unknown(self, sched_config):
-        """S130 fix: if can_load_model starts failing closed with the
+        """If can_load_model starts failing closed with the
         state-unknown reason mid-eviction, further unloads cannot succeed —
         the loop must stop after the first one, not tear down every
         resident."""
@@ -210,6 +210,7 @@ class TestEvictForModelFailClosed:
             tracker, "can_load_model", new_callable=AsyncMock,
             return_value=(False, VRAM_STATE_UNKNOWN_REASON),
         ), patch.object(sched, "_unload_model", unload):
+            sched.queue.enqueue(candidate)
             freed = await sched._evict_for_model(candidate)
 
         assert freed is False

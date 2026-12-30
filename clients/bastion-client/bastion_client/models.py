@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 
 class IntentRequest(BaseModel):
-    """Request to declare an upcoming model sequence for scheduler optimization."""
+    """Which models a run will use, by a list or by the name of a profile."""
 
     profile: str | None = None
     model_sequence: list[str] | None = None
@@ -26,13 +26,20 @@ class IntentResponse(BaseModel):
 
 
 class VRAMInfo(BaseModel):
-    """GPU/VRAM status information from BASTION's /broker/status endpoint."""
+    """GPU/VRAM status information from BASTION's /broker/status endpoint.
 
-    total_vram_gb: float = 0.0
-    used_vram_gb: float = 0.0
-    free_vram_gb: float = 0.0
+    A figure that the broker does not have is None, never 0: a card that can't be read
+    is not an empty card. ``gpu_state`` is the broker's own word for it: ``ok``,
+    ``unknown`` (the card can't be read) or ``unmonitored`` (no NVIDIA tool there). It
+    is None for a broker that does not send it, such as 0.6.
+    """
+
+    gpu_state: str | None = None
+    total_vram_gb: float | None = None
+    used_vram_gb: float | None = None
+    free_vram_gb: float | None = None
     loaded_models: list[str] = []
-    utilization_pct: float = 0.0
+    utilization_pct: float | None = None
 
 
 class InferenceResult(BaseModel):

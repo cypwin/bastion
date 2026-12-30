@@ -1,8 +1,7 @@
 """Regression tests for the unload return-value gate in the scheduler.
 
-Per KNOWN_ISSUES.md (Important, resolved in v0.4.1): the 901c910 fix made
-``VRAMTracker.unload_model()`` honest about whether VRAM actually converged
-after the unload request. But the scheduler's ``_unload_model`` was still
+A first fix made ``VRAMTracker.unload_model()`` honest about whether VRAM
+actually converged after the unload request. But the scheduler's ``_unload_model`` was still
 returning ``None`` and ignoring the result — so eviction could silently fail
 and the loop kept paying the cost of ``wait_for_vram_convergence()`` and
 ``can_load_model()`` on iterations where no VRAM was actually freed.
@@ -145,6 +144,7 @@ class TestUnloadReturnGate:
         ):
             sched = Scheduler(cfg, queue, tracker, dispatch_fn, vram_manager=mgr)
             candidate = make_request(model="llama3.1:8b")
+            sched.queue.enqueue(candidate)
             result = await sched._evict_for_model(candidate)
 
         assert result is False, "no eviction succeeded — must return False"
@@ -199,6 +199,7 @@ class TestUnloadReturnGate:
         ):
             sched = Scheduler(cfg, queue, tracker, dispatch_fn, vram_manager=mgr)
             candidate = make_request(model="llama3.1:8b")
+            sched.queue.enqueue(candidate)
             result = await sched._evict_for_model(candidate)
 
         assert result is True

@@ -10,7 +10,7 @@ A. Queue overflow
    - drain_all empties the queue and the limit can be reached again afterwards.
    - Per-model isolation: a full queue rejects further enqueues regardless of model.
 
-B. Drain semantics (commit 901c910)
+B. Drain semantics
    - OllamaProxy._handle_passthrough rejects with 503 when draining AND path is
      NOT in passthrough_endpoints (catches /api/embeddings plural fall-through).
    - OllamaProxy._handle_passthrough STILL serves /api/tags, /api/ps, /api/show
@@ -20,7 +20,7 @@ B. Drain semantics (commit 901c910)
 C. VRAM convergence / honest unload
    - VRAMTracker.unload_model returns True only when /api/ps confirms model
      disappearance.
-   - VRAMTracker.unload_model returns False on timeout (commit 901c910 honest
+   - VRAMTracker.unload_model returns False on timeout (an honest
      flag); residency cache is still invalidated.
    - Network/exception path returns False.
 
@@ -38,6 +38,7 @@ D. Unload contention (scheduler.unload_model_admin)
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -75,6 +76,7 @@ def _make_proxy_request(
     req.method = method
     req.body = AsyncMock(return_value=body)
     req.headers = headers or {"user-agent": "test-client/1.0"}
+    req.headers = {**req.headers, "content-length": str(len(body))}
     return req
 
 
@@ -138,12 +140,12 @@ class TestQueueOverflow:
 
 
 # ---------------------------------------------------------------------------
-# Drain semantics (commit 901c910)
+# Drain semantics
 # ---------------------------------------------------------------------------
 
 
 class TestDrainSemanticsPassthrough:
-    """Validate the 901c910 fix: drain blocks inference-adjacent passthrough,
+    """Drain blocks inference-adjacent passthrough,
     but management endpoints (/api/tags, /api/ps, /api/show) keep serving."""
 
     @pytest.mark.asyncio
@@ -167,6 +169,42 @@ class TestDrainSemanticsPassthrough:
         assert resp.status_code == 503
         body = resp.body.decode() if hasattr(resp, "body") else ""
         assert "draining" in body.lower()
+
+    @pytest.mark.asyncio
+    async def test_drain_503_names_the_reason_on_passthrough(self) -> None:
+        """A drain 503 carries the drain cause, so a caller is not left guessing."""
+        cfg = BrokerConfig(
+            proxy=ProxyConfig(passthrough_endpoints={"/api/tags"}),
+        )
+        proxy = OllamaProxy(cfg)
+        proxy._is_draining_fn = lambda: True
+        proxy._drain_reason_fn = lambda: "NVIDIA driver updated without reboot"
+
+        req = _make_proxy_request(path="/api/embeddings", method="POST")
+        resp = await proxy.handle_request(req)
+        assert resp.status_code == 503
+        body = json.loads(resp.body)
+        assert body["reason_code"] == "draining"
+        assert body["reason"] == "NVIDIA driver updated without reboot"
+
+    @pytest.mark.asyncio
+    async def test_drain_503_names_the_reason_on_scheduled_path(self) -> None:
+        """Same for scheduled inference, which is refused at enqueue time."""
+        proxy = OllamaProxy(
+            BrokerConfig(),
+            enqueue_fn=AsyncMock(side_effect=RuntimeError("Draining")),
+        )
+        proxy._drain_reason_fn = lambda: "NVIDIA driver updated without reboot"
+
+        req = _make_proxy_request(
+            path="/api/embed", method="POST",
+            body=b'{"model": "nomic-embed-text", "input": "hi"}',
+        )
+        resp = await proxy.handle_request(req)
+        assert resp.status_code == 503
+        body = json.loads(resp.body)
+        assert "draining" in body["error"].lower()
+        assert body["reason"] == "NVIDIA driver updated without reboot"
 
     @pytest.mark.asyncio
     async def test_drain_allows_api_tags(self) -> None:
@@ -292,7 +330,7 @@ class TestDrainSemanticsPassthrough:
 
 
 # ---------------------------------------------------------------------------
-# VRAM convergence / honest unload (commit 901c910)
+# VRAM convergence / honest unload
 # ---------------------------------------------------------------------------
 
 
@@ -336,7 +374,7 @@ class TestVRAMConvergenceUnload:
     async def test_unload_timeout_returns_false(self) -> None:
         """Model never leaves /api/ps within timeout -> unload returns False.
 
-        This is the 901c910 honesty fix: callers must not see True when the
+        Callers must not see True when the
         model could still be resident (would cause phantom 409s on preload).
         """
         cfg = BrokerConfig(

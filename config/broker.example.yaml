@@ -1,187 +1,51 @@
-# BASTION — Minimal Example Configuration
+# BASTION — example configuration
 #
-# Copy this file to config/broker.yaml and adjust for your hardware.
-# All values shown are safe defaults. Uncomment and change as needed.
+# The ten settings that people change, each at its default. A line you delete keeps that
+# default, so this file as it stands changes nothing.
 #
-# Full reference: config/broker.yaml (all options documented)
-# Architecture:   docs/architecture.md
-# API reference:  docs/api.md
+# `bastion --init-config` copies it to ~/.config/bastion/broker.yaml. After an edit, run
+# `bastion --validate`: it names what BASTION does not understand and which models fit.
+#
+# Every other setting, with what it does and when to change it:
+#   docs/configuration.md
+#   https://github.com/cypwin/bastion/blob/main/docs/configuration.md
 
-# ── Ollama backend ──────────────────────────────────────────────────
-# BASTION proxies to Ollama on this address. Move Ollama off port 11434
-# so BASTION can listen there instead.
 ollama:
-  host: "127.0.0.1"
-  port: 11435              # Ollama's actual port (moved from default 11434)
+  port: 11435              # Where Ollama listens, once it has made room on 11434
 
-# ── Broker server ───────────────────────────────────────────────────
 server:
-  host: "127.0.0.1"        # ADR-006 §2: loopback-only by default. For LAN exposure,
-                           # set "0.0.0.0" AND enable auth (auth.enabled: true +
-                           # `bastion init`) — non-loopback bind without auth refuses
-                           # to start.
-  port: 11434              # Standard Ollama port — clients connect here
-  # admin_port: 9999       # Uncomment for two-port mode (admin on separate port)
-  # trusted_hosts: []      # DNS-rebinding guard: extra Host-header names to accept
-                           # (loopback names, the bind host, and public_url are always
-                           # accepted). On loopback binds any other Host is rejected —
-                           # kernel loopback routing is NOT a security boundary against
-                           # in-browser attackers (cf. Ollama CVE-2024-28224).
+  host: "127.0.0.1"        # Programs on this machine only. For other machines "0.0.0.0",
+                           # together with auth below; without a key BASTION won't start
+  port: 11434              # Where programs look for Ollama, and now find BASTION
 
-# ── GPU safety thresholds ───────────────────────────────────────────
-# Set total_vram_gb to 0 (default) to auto-detect from nvidia-smi.
-# Usable VRAM = total_vram_gb - headroom_gb
+auth:
+  enabled: false           # true: other machines need a key. `bastion init` makes one
+
 gpu:
-  total_vram_gb: 0         # 0 = auto-detect from nvidia-smi
-  headroom_gb: 6           # Reserved for OS, display, CUDA overhead
-  max_temperature_c: 83    # Block model loads above this temperature
+  headroom_gb: 6           # GB kept free on the card. 16 GB card: 4. 12 GB card: 3.
+                           # 8 GB card: 2, and then add hardware_margin_gb: 1 below
+  non_ollama_reserve_gb: 0 # GB that other programs hold: desktop, games, speech, training
+  max_temperature_c: 83    # Above this no new work starts
 
-  # VRAM held on the card by processes that are not Ollama — the desktop
-  # compositor, and any other CUDA workload sharing the GPU (speech, vision,
-  # or training jobs). Ollama's /api/ps cannot see these bytes, so without a
-  # reserve the budget counts them as free. The dashboard's VRAM Ledger panel
-  # reports the live figure on its "Δ outside" row — size this from that.
-  non_ollama_reserve_gb: 0.0
-
-  # Report a model whose measured VRAM diverges from its declared vram_gb by
-  # more than BOTH thresholds. A stale entry silently distorts every admission
-  # decision taken before the model becomes resident.
-  vram_drift_warn_pct: 15.0
-  vram_drift_warn_min_gb: 1.0
-
-# ── Scheduling algorithm ────────────────────────────────────────────
 scheduler:
-  cooldown_seconds: 2.0    # Pause between model transitions
-  model_affinity_bonus: 10 # Priority boost for currently loaded model
-  aging_rate: 2.0          # Priority points gained per second waiting
-  max_queue_size: 512      # Reject with 503 above this
-
-  # Swap-velocity circuit breaker — the sensor-independent crash backstop.
-  # Bounds how fast BASTION cold-loads models (rapid loads cause the GPU power
-  # transients that hard-lock the host). Defaults are a conservative floor for
-  # an unknown card; run `bastion --stress-test` to calibrate refill/bucket up.
   swap_brake:
-    enabled: true              # hard to disable; the backstop for fail-open gates
-    min_spacing_seconds: 8.0   # min seconds between cold loads (inrush floor)
-    bucket_capacity: 3.0       # burst tolerance (calibrated: safe_burst_depth)
-    refill_per_minute: 5.0     # sustained safe velocity (calibrated: safe_swap_rate_per_min)
-    count_evictions: true      # an evict+load swap spends ~2 tokens
+    min_spacing_seconds: 8 # Least pause between two model loads. Less makes the first two
+                           # or three faster. When more follow soon, refill_per_minute (5)
+                           # sets the wait: 24 seconds for a swap that unloads a model.
+                           # Add it here and raise it if you switch often. Nobody has
+                           # tested which values are safe
 
-  # Detect Ollama keep_alive=-1 pins so BASTION stops fighting (evicting) them.
-  pin_detection:
-    enabled: true
-    expires_horizon_seconds: 3600.0  # /api/ps expires_at beyond now+this ⇒ pinned
+request_overrides:
+  default_num_ctx: 4096    # Context size in tokens when a request names none. Ollama cuts
+                           # a longer prompt without an error. More needs more memory.
+                           # A model listed under `models` uses the size in its own entry
+                           # instead, or 4096 if the entry has none
 
-# ── Proxy settings ──────────────────────────────────────────────────
-proxy:
-  inference_timeout_seconds: 300  # Max time for a single inference call
-  queue_timeout_seconds: 300      # Max time waiting in queue before 504
-  # max_request_body_bytes: 10485760   # 10 MB cap on request bodies
-  # Local model-import uploads are exempt from the cap above. /api/blobs/* PUTs
-  # carry the multi-GB GGUF and are streamed straight through (never buffered),
-  # so `ollama create` works through the broker on :11434 without pausing it.
-  # Defaults shown:
-  # body_limit_exempt_paths:
-  #   - "/api/blobs"
-  #   - "/api/create"
-
-# ── Priority tiers ──────────────────────────────────────────────────
-priorities:
-  interactive: 100         # User-facing (ollama run, Claude Code MCP)
-  agent: 50                # AI agents
-  pipeline: 25             # Batch pipelines
-  background: 10           # Background jobs
-
-# ── Known models ────────────────────────────────────────────────────
-# Register your models with VRAM usage for accurate scheduling.
-# Run `bastion --detect-models` to auto-discover installed Ollama models.
+# The memory each model needs. A model that is not listed is booked at the size of its
+# file times 1.25. `bastion --detect-models` prints this section for the models you have.
+# Paste it at the end; there can be only one `models:` section.
 #
-# Don't have models yet?  Browse https://ollama.com/library and install with:
-#   ollama pull llama3.1:8b
-#   ollama pull nomic-embed-text
-#
-# Example entries (uncomment and adjust vram_gb after measuring):
 # models:
 #   "llama3.1:8b":
-#     vram_gb: 4.5
+#     vram_gb: 5.8
 #     default_num_ctx: 4096
-#     tags: ["general"]
-#   "nomic-embed-text":
-#     vram_gb: 0.4
-#     always_allowed: true   # Never refused, never evicted (still counted)
-#     tags: ["embedding"]
-models: {}
-
-# ── Safety overrides ────────────────────────────────────────────────
-# Injected into ALL Ollama API requests.
-request_overrides:
-  use_mmap: false          # Prevents GPU crashes from mmap on some hardware
-
-# ── Persistence (optional SQLite storage) ──────────────────────────
-# Requires: pip install bastion-broker[persistence]
-# Stores audit events, task state, and optionally queue entries in SQLite
-# for recovery after restart. In-memory stores remain primary — SQLite
-# is a durable archive and recovery source.
-#
-# persistence:
-#   enabled: true
-#   # database_path: ""          # Empty = auto (~/.local/share/bastion/bastion.db)
-#   persist_audit: true          # Dual-write audit events to SQLite
-#   persist_tasks: true          # Persist A2A task state for recovery
-#   persist_queue: false         # Opt-in: persist queue entries for recovery
-#   queue_recovery_ttl: 300      # Seconds — entries older than this discarded on startup
-
-# ── Optional features (disabled by default) ─────────────────────────
-# Uncomment to enable:
-
-# auth:
-#   enabled: true
-#   api_keys: ["sk-your-secret-key"]    # extra static keys; the `bastion init` token is also accepted
-#   require_auth_loopback: false        # ADR-006: require a token even from 127.0.0.1/::1
-#   lockout:                            # ADR-006: per-IP lockout after repeated auth failures
-#     enabled: true
-#     threshold: 5                      # consecutive failures before lockout
-#     window_seconds: 30.0              # lockout duration once the threshold is hit
-# Run `bastion init` to create the on-disk token (~/.config/bastion/token, 0600); it is
-# accepted alongside api_keys. A non-loopback bind (--bind 0.0.0.0) refuses to start unless
-# auth is enabled AND a credential exists.
-
-# a2a:
-#   enabled: true
-#   tokens: []             # Empty = open access to A2A endpoints
-
-# circuit_breaker:
-#   enabled: true
-#   failure_threshold: 5
-#   recovery_timeout: 30.0
-
-# audit:
-#   tier: 2
-
-# telemetry:
-#   enabled: true
-#   exporter: "otlp"
-#   endpoint: "http://localhost:4317"
-
-# Complexity-based model routing (M58). Clients tag requests with an
-# X-Task-Complexity header (simple / moderate / complex); the broker fills
-# in a routed model for requests that omit one. With the default
-# override_explicit: false an explicit model in the request body always
-# wins; set true to force-route over explicit choices.
-# complexity_routing:
-#   enabled: true
-#   routes:
-#     simple: "small-model:tag"      # cheap classification / extraction
-#     moderate: "medium-model:tag"   # summarization / evaluation
-#   override_explicit: false
-#   complex_action: "reject"         # HTTP 422 — route complex work elsewhere
-
-# ── Observability (Prometheus / Grafana) ───────────────────────────
-# Scrape hint for prometheus.yml generation. BASTION itself does not
-# read this — it is documentation for operators and the docker-compose stack.
-observability:
-  metrics_path: "/metrics"
-  scrape_interval_seconds: 15
-  # BASTION_OTLP_ENDPOINT env var activates OTLP export in telemetry.py.
-  # Set to empty string (default) to disable. See WT-E5.
-  otlp_endpoint_env: "BASTION_OTLP_ENDPOINT"

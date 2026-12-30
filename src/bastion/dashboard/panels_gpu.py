@@ -7,38 +7,82 @@ from rich.table import Table
 from rich.text import Text
 
 from bastion.dashboard.helpers import (
-    SPARKLINE_WIDTH,
+    figure,
     format_bytes_gb,
     format_bytes_mb,
+    over,
     sparkline,
-    sparkline_abs,
     temp_color,
-    usage_color,
     vram_bar,
 )
 from bastion.dashboard.widgets import BastionPanel
+from bastion.machine_warnings import in_ram
+from bastion.modelname import model_key
 from bastion.vram import VRAM_TRUE_UP_MIN_BYTES
 
 
+def unsafe_words(data: dict[str, Any], health: dict[str, Any] | None = None) -> str:
+    """The figure that is over its limit, and the limit; "" when nobody can name one.
+
+    Heat and power are compared here, in the order the broker compares them, because the
+    status sends figure and limit together. For the rest, and for a broker that does not
+    send its power limit, ``/broker/health`` gives the reason in words.
+    """
+    gpu = data.get("gpu") or {}
+    heat, watts = gpu.get("temperature_c"), gpu.get("power_draw_watts")
+    if over(heat, data.get("max_temperature_c")):
+        return f"{heat:.0f}\u00b0C, limit {data['max_temperature_c']:.0f}\u00b0C"
+    if over(watts, data.get("max_power_watts")):
+        return f"{watts:.0f} W, limit {data['max_power_watts']:.0f} W"
+    health = health or {}
+    if health.get("healthy") is False and health.get("scheduler_state") != "draining":
+        return str(health.get("reason") or "")
+    return ""
+
+
+def _safety_text(data: dict[str, Any], health: dict[str, Any] | None = None) -> Text:
+    """The GPU safety verdict from ``/broker/status``, never better than it is.
+
+    ``gpu_is_safe`` is true, false, or null while the card can't be read, and
+    ``gpu_state`` says which kind of reading is behind it. With neither field
+    there is nothing to vouch for, so the row says so.
+    """
+    if data.get("gpu_state") == "unknown":
+        reason = data.get("gpu_state_reason")
+        return Text(f"UNKNOWN: {reason}" if reason else "UNKNOWN", style="yellow bold")
+    safe = data.get("gpu_is_safe")
+    if safe is None:
+        return Text("no data", style="dim")
+    if not safe:
+        words = unsafe_words(data, health)
+        return Text(f"UNSAFE: {words}" if words else "UNSAFE", style="red bold")
+    if data.get("gpu_state") == "unmonitored":
+        return Text("not monitored", style="dim")
+    return Text("OK", style="green bold")
+
+
 class GPUPanel(BastionPanel):
-    """GPU temperature, VRAM, and power status."""
+    """The card's memory and power, and the safety verdict with its cause."""
 
     def render_data(
         self,
         data: dict[str, Any],
         power_history: list[float] | None = None,
-        vram_total_mb: float | None = None,
-        gpu_ceiling_c: int = 85,
+        health: dict[str, Any] | None = None,
     ) -> Table:
         gpu = data.get("gpu", {})
         temp = gpu.get("temperature_c")
         used = gpu.get("vram_used_mb")
         total = gpu.get("vram_total_mb")
         power = gpu.get("power_draw_watts")
-        pct = (used / total * 100) if used is not None and total else None
-        w = SPARKLINE_WIDTH
+        heat_limit = data.get("max_temperature_c")
+        power_limit = data.get("max_power_watts")
 
-        table = Table(title="GPU", expand=True, show_header=False, show_edge=False, pad_edge=False)
+        # Every figure here is about one card. Say so where there are more.
+        others = (figure(gpu.get("cards_found")) or 1) - 1
+        title = f"GPU card {figure(gpu.get('gpu_index')) or 0:.0f} ({others:.0f} more, not watched)"
+        title = title if others else "GPU"
+        table = Table(title=title, expand=True, show_header=False, show_edge=False, pad_edge=False)
         table.add_column("key", style="bold", width=8)
         table.add_column("value")
 
@@ -46,43 +90,27 @@ class GPUPanel(BastionPanel):
         # owns the GPU temperature, so printing it here showed the same reading
         # twice on a single screen. The sparkline below stays \u2014 trend is not
         # duplicated anywhere, and it reads as history for the figure above.
-        table.add_row("VRAM", vram_bar(used, total))
-        if pct is not None:
-            table.add_row("Usage", Text(f"{pct:.1f}%", style=usage_color(pct)))
-        power_str = f"{power:.0f}W" if power is not None else "n/a"
-        table.add_row("Power", power_str)
-        safe = gpu.get("is_safe", True) if gpu else True
-        safe_str = "OK" if safe else "UNSAFE"
-        safe_style = "green bold" if safe else "red bold"
-        table.add_row("Safety", Text(safe_str, style=safe_style))
+        table.add_row("VRAM", vram_bar(used, total, width=8 if self.is_narrow else 16))
+        if power is None:
+            table.add_row("Power", "n/a")
+        else:
+            of_limit = f" of {power_limit:.0f}W" if figure(power_limit) is not None else ""
+            table.add_row("Power", Text(
+                f"{power:.0f}W{of_limit}", style="red bold" if over(power, power_limit) else "",
+            ))
+        table.add_row("Safety", _safety_text(data, health))
 
-        # Sparkline rows
+        # Each trend runs up to its own limit, so a bar that is half full is half way.
         app = self.app
-        if hasattr(app, "vram_history") and app.vram_history:
-            vram_spark = (
-                sparkline_abs(list(app.vram_history), lo_bound=0, hi_bound=vram_total_mb, width=w)
-                if vram_total_mb is not None
-                else sparkline(list(app.vram_history), w)
-            )
-            table.add_row(
-                "VRAM  \u2581\u2582",
-                Text(vram_spark, style="cyan"),
-            )
-        if hasattr(app, "temp_history") and app.temp_history:
-            table.add_row(
-                "Temp  \u2581\u2582",
-                Text(
-                    sparkline_abs(
-                        list(app.temp_history), lo_bound=20, hi_bound=gpu_ceiling_c, width=w
-                    ),
-                    style=temp_color(temp),
-                ),
-            )
-        if power_history:
-            table.add_row(
-                "Power \u2581\u2582",
-                Text(sparkline(power_history, w), style="yellow"),
-            )
+        trends: list[tuple[str, list[float], float | None, float, str]] = [
+            ("VRAM", list(getattr(app, "vram_history", ())), figure(total), 0.0, "cyan"),
+            ("Temp", list(getattr(app, "temp_history", ())), figure(heat_limit), 20.0,
+             temp_color(temp, heat_limit)),
+            ("Power", list(power_history or ()), figure(power_limit), 0.0, "cyan"),
+        ]
+        for label, history, top, bottom, style in trends:
+            if line := sparkline(history, top, bottom=bottom):
+                table.add_row(f"{label:<5} \u2581\u2582", Text(line, style=style))
 
         return table
 
@@ -136,8 +164,11 @@ def delta_text(
     return Text(f"-{format_bytes_gb(abs(delta))} ({negative})", style=negative_style)
 
 
-def declared_cell(declared_gb: float | None, measured_gb: float) -> Text:
+def declared_cell(declared_gb: float | None, measured_gb: float | None) -> Text:
     """Render a model's broker.yaml size beside what Ollama actually measured.
+
+    *measured_gb* is the model's whole size, wherever it sits: what is declared is the
+    cost of the whole model, so a part in RAM is no drift. ``None``: no figure to compare.
 
     An undeclared model shows ``(est)``: its budget figure came from the on-disk
     size or ``default_vram_estimate_gb``, not from a registry entry, so there is
@@ -151,12 +182,51 @@ def declared_cell(declared_gb: float | None, measured_gb: float) -> Text:
     """
     if declared_gb is None:
         return Text("(est)", style="dim")
-    delta = measured_gb - declared_gb
+    delta = 0.0 if measured_gb is None else measured_gb - declared_gb
     if abs(delta) < DECLARED_DRIFT_MIN_GB:
         return Text(f"{declared_gb:.1f}GB", style="dim")
     sign = "+" if delta > 0 else "-"
     style = "red" if delta > 0 else "magenta"
     return Text(f"{declared_gb:.1f}GB {sign}{abs(delta):.1f}", style=style)
+
+
+def on_card_gb(models: list[dict[str, Any]]) -> float | None:
+    """What these models hold on the card, or ``None`` when Ollama left a figure out.
+
+    Not the sum of ``vram_gb``: for a model that runs from RAM that is what admission
+    books for it, which would blame Ollama for memory the card never gave up.
+    """
+    sizes = [_in_gb(m.get("size_vram")) for m in models]
+    if None in sizes:
+        return None
+    return sum(size for size in sizes if size)
+
+
+def models_gb(status: dict[str, Any]) -> float | None:
+    """What the loaded models hold on the card, ``None`` when Ollama does not say."""
+    if status.get("vram_state") == "unknown" or "loaded_models" not in status:
+        return None
+    return on_card_gb(status["loaded_models"] or [])
+
+
+def over_budget_gb(status: dict[str, Any]) -> float:
+    """How far the models are over the models' budget, 0.0 when they are not.
+
+    The ledger leaves a booking alone that is off by less than its true-up limit, so that
+    much for each model is a normal day.
+    """
+    held, budget = models_gb(status), figure(status.get("max_vram_gb"))
+    if held is None or not budget:
+        return 0.0
+    spare = len(status["loaded_models"] or []) * VRAM_TRUE_UP_MIN_BYTES / 1024**3
+    return held - budget if held > budget + spare else 0.0
+
+
+def _in_gb(size: Any) -> float | None:
+    """A size in bytes as GB, or ``None`` when it is no figure."""
+    if isinstance(size, bool) or not isinstance(size, (int, float)):
+        return None
+    return size / 1024**3
 
 
 class ModelsPanel(BastionPanel):
@@ -167,29 +237,43 @@ class ModelsPanel(BastionPanel):
         current = data.get("current_model")
 
         table = Table(title="Models Loaded", expand=True, show_edge=False, pad_edge=False)
-        table.add_column("Model", ratio=3)
-        table.add_column("VRAM", ratio=1, justify="right")
+        table.add_column("Model", ratio=1)
+        table.add_column("VRAM", justify="right")
         # What broker.yaml claims this model costs. Without it the panel shows
         # the measured size alone, and a stale registry entry — which skews
         # every admission decision made while the model is resident — is
         # visible only in a log line emitted once per process.
-        table.add_column("Declared", ratio=1, justify="right")
+        table.add_column("Declared", justify="right")
 
-        if not loaded:
+        # The exact model. Its family is not enough: qwen3:8b is not qwen3:14b.
+        active = model_key(current) if current else None
+        if data.get("vram_state") == "unknown":
+            # The list is empty then because Ollama gave no answer, not because none is loaded.
+            table.add_row(Text("unknown: Ollama is not answering", style="yellow"), "", "")
+        elif not loaded:
             table.add_row(Text("(none)", style="dim"), "", "")
         else:
             for m in loaded:
                 name = m.get("name", "?")
-                vram = m.get("vram_gb", 0.0)
-                prefix = "* " if current and name.startswith(current.split(":")[0]) else "  "
+                on_card = on_card_gb([m])
+                whole = _in_gb(m.get("size_bytes"))
+                prefix = "* " if active and model_key(name) == active else "  "
                 style = "bold cyan" if prefix.startswith("*") else ""
                 table.add_row(
                     Text(f"{prefix}{name}", style=style),
-                    f"{vram:.1f}GB",
-                    declared_cell(m.get("declared_vram_gb"), vram),
+                    "?" if on_card is None else f"{on_card:.1f}GB",
+                    declared_cell(
+                        m.get("declared_vram_gb"), whole or on_card,
+                    ),
                 )
+                if whole is not None and on_card is not None and in_ram(whole, on_card):
+                    table.add_row(
+                        Text(f"    {whole - on_card:.1f} of {whole:.1f} GB runs from RAM",
+                             style="yellow"), "", "",
+                    )
 
-        if current:
+        # The scheduler still names its last model after Ollama has unloaded it.
+        if active and active in {model_key(str(m.get("name"))) for m in loaded}:
             table.add_row("", "", "")
             table.add_row(Text(f"Active: {current}", style="bold"), "", "")
 
@@ -346,7 +430,8 @@ class VRAMLedgerPanel(BastionPanel):
                 ghost_pct = (measured_bytes - booked) / total * 100
                 ghost = int(min(ghost_pct, max(0.0, 100 - pct)) / 100 * bar_width)
             empty = max(0, bar_width - filled - ghost)
-            color = usage_color(pct)
+            # Off is a ledger that has booked more than it has, not one that is well used.
+            color = "red bold" if (available or 0) < 0 else "cyan"
             bar = Text()
             bar.append("\u2588" * filled, style=color)
             bar.append("\u2592" * ghost, style="yellow")

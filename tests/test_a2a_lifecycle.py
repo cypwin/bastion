@@ -89,6 +89,7 @@ def a2a_config() -> BrokerConfig:
 @pytest.fixture
 def mock_vram() -> MagicMock:
     tracker = MagicMock(spec=VRAMTracker)
+    tracker.runs_elsewhere = AsyncMock(return_value=False)
     tracker.get_loaded_models = AsyncMock(
         return_value=[LoadedModel(name="qwen3:14b", size_bytes=9_965_000_000, vram_gb=9.3)],
     )
@@ -965,7 +966,6 @@ class TestCreateTaskCircuitBreaker:
 
         cb = MagicMock()
         cb.state = "open"
-        cb._recovery_remaining = MagicMock(return_value=30.0)
 
         h = A2AHandler(
             config=a2a_config,
@@ -974,10 +974,10 @@ class TestCreateTaskCircuitBreaker:
             scheduler=mock_scheduler,
             circuit_breaker=cb,
         )
-        result = await h.create_task({"skill_id": "status", "params": {}})
+        result = await h.create_task({"skill_id": "infer", "params": {}})
         assert result.get("jsonrpc") == "2.0"
         assert result["error"]["code"] == -32050
-        assert result["error"]["data"]["retryAfter"] == 30
+        assert result["error"]["data"]["retryAfter"] == 5
 
 
 # ---------------------------------------------------------------------------

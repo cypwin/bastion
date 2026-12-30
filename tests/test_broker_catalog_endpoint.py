@@ -192,7 +192,7 @@ class TestCatalogEndpointRegistrySource:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# S130 review fixes: residency_state, tag-aware lookup, home redaction
+# residency_state, tag-aware lookup, home redaction
 # ─────────────────────────────────────────────────────────────────────────────
 
 

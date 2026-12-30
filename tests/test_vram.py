@@ -143,7 +143,7 @@ class TestPinParseAndLedgerAccuracy:
 
         assert models is not None
         assert models[0].vram_gb == pytest.approx(9.3)
-        assert models[0].size_vram == 0
+        assert models[0].size_vram is None  # no figure, which is not "nothing on the card"
 
     @pytest.mark.asyncio
     async def test_pinned_reflects_far_future_expiry(self, vram_config: BrokerConfig) -> None:
@@ -233,7 +233,8 @@ class TestDeclaredVramGb:
             models = await tracker.get_loaded_models()
 
         assert models[0].declared_vram_gb == 9.3          # what the yaml claims
-        assert 7.5 < models[0].vram_gb < 7.7              # what Ollama measured
+        assert 7.5 < models[0].size_vram / 1024 ** 3 < 7.7  # what Ollama says
+        assert models[0].vram_gb == 9.3  # booked: Ollama's figure can be too low
 
     @pytest.mark.asyncio
     async def test_undeclared_model_has_no_declared_size(self, vram_config):
@@ -370,22 +371,26 @@ class TestCanLoadModel:
         assert can is True
 
     @pytest.mark.asyncio
-    async def test_gpu_too_hot(self, vram_config):
+    @pytest.mark.parametrize(
+        "status",
+        [GPUStatus(temperature_c=200), GPUStatus(temperature_c=50, power_draw_watts=5000.0)],
+        ids=["heat", "power"],
+    )
+    async def test_heat_and_power_do_not_count_as_missing_room(self, vram_config, status):
+        """A swap asks this after each unload and unloads another model on a "no"."""
         tracker = VRAMTracker(vram_config)
-        with patch(
-            "bastion.vram.query_gpu_status",
-            AsyncMock(return_value=GPUStatus(temperature_c=90)),
-        ):
+        with patch.object(tracker, "get_loaded_models", AsyncMock(return_value=[])), \
+             patch("bastion.vram.query_gpu_status", AsyncMock(return_value=status)), \
+             patch("bastion.vram.get_vram_free_gb", AsyncMock(return_value=30.0)):
             can, reason = await tracker.can_load_model("qwen3:14b")
-        assert can is False
-        assert "hot" in reason.lower()
+        assert can is True, reason
 
     @pytest.mark.asyncio
     async def test_fail_closed_when_tracker_state_unknown(self, vram_config):
         """Regression: when /api/ps is unreachable, can_load_model must refuse.
 
-        Documented in KNOWN_ISSUES.md (Critical): a transient /api/ps failure
-        used to return ``[]`` and let the budget check approve any load.
+        A transient /api/ps failure used to return ``[]`` and let the budget
+        check approve any load.
         On a 24 GB GPU mid-restart, that approved a second 31B load on top
         of an unflushed one and crashed the device. The fix returns ``None``
         from ``get_loaded_models`` and gates ``can_load_model`` on it.

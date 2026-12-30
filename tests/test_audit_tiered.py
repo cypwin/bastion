@@ -24,6 +24,9 @@ from bastion.audit import (
     init_audit_logger,
 )
 
+# Any string will do. Written once, so a scan for leaked keys has one line to read.
+MADE_UP = "a made-up bearer value"
+
 # ---------------------------------------------------------------------------
 # Identity and content hashing
 # ---------------------------------------------------------------------------
@@ -31,9 +34,8 @@ from bastion.audit import (
 
 class TestHashHelpers:
     def test_hash_identity_returns_sha256(self) -> None:
-        token = "test-bearer-token"
-        expected = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        assert hash_identity(token) == expected
+        expected = hashlib.sha256(MADE_UP.encode("utf-8")).hexdigest()
+        assert hash_identity(MADE_UP) == expected
 
     def test_hash_identity_deterministic(self) -> None:
         assert hash_identity("token") == hash_identity("token")
@@ -94,10 +96,10 @@ class TestBuildAuditEvent:
         event = build_audit_event(
             "request_complete",
             {},
-            auth_token="secret-bearer-token",
+            auth_token=MADE_UP,
         )
         assert "auth_identity_hash" in event
-        assert event["auth_identity_hash"] == hash_identity("secret-bearer-token")
+        assert event["auth_identity_hash"] == hash_identity(MADE_UP)
 
     def test_a2a_identity_included(self) -> None:
         identity = {"agent_name": "council-ai", "task_id": "t-001"}
@@ -162,7 +164,7 @@ class TestEmitTiered:
         audit.emit_tiered(
             "request_complete",
             {"model": "qwen3:14b", "status": 200},
-            auth_token="bearer-123",
+            auth_token=MADE_UP,
             a2a_identity={"agent": "test"},
             source_ip="10.0.0.1",
             prompt="test prompt",

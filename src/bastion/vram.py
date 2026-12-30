@@ -1,8 +1,8 @@
 """VRAM tracking — fuses nvidia-smi ground truth with Ollama /api/ps state.
 
-VRAM tracking via Ollama /api/ps and nvidia-smi fusion. The key insight
-from the crash investigation: you MUST check both nvidia-smi (hardware truth)
-and Ollama /api/ps (model state) because they can disagree — Ollama may
+VRAM tracking via Ollama /api/ps and nvidia-smi fusion. Both are needed:
+nvidia-smi (the card's own count) and Ollama /api/ps (which models are loaded)
+can disagree — Ollama may
 auto-unload models that nvidia-smi still reports as allocated.
 """
 
@@ -11,22 +11,35 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 
 from bastion import audit
-from bastion.health import get_vram_free_gb, query_gpu_status
+from bastion.gpu_profiles import suggested_cushion
+from bastion.health import (
+    GPU_UNREADABLE_PREFIX,
+    GPUUnreadableError,
+    blind_override_active,
+    get_vram_free_gb,
+    gpu_load_refusal,
+    query_gpu_status,
+    unreadable_cause,
+)
 from bastion.metrics import (
+    know_models,
     record_hardware_gate_blind,
     record_vram_reconcile_import,
     record_vram_reconcile_stale,
     update_vram_used_mb,
 )
-from bastion.models import BrokerConfig, LoadedModel, ModelInfo
+from bastion.modelname import model_key
+from bastion.models import BrokerConfig, GPUConfig, LoadedModel, ModelInfo
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +54,21 @@ HARDWARE_MARGIN_GB = 2.0
 # and the audit log — not to tolerate real drift.
 VRAM_TRUE_UP_MIN_BYTES = 64 * 1024 * 1024  # 64 MB
 
-# A hardware free-VRAM reading is treated as stale/implausible (a "miss") when it
-# claims LESS free than the ledger believes is in use, beyond this tolerance —
-# the classic sensor-not-caught-up-after-unload signature (F5).
-HARDWARE_STALE_TOLERANCE_GB = 1.0
+# Shortest gap between /api/tags fetches when a model is missing from the
+# on-disk size cache, and after a failed fetch. Short enough that a freshly
+# pulled model is sized within one retry; long enough that a down Ollama (each
+# attempt can take the full API timeout) is not hit on every scheduler tick.
+_DISK_SIZE_RETRY_SECONDS = 10.0
+
+
+
+# How long nothing may listen on Ollama's address before requests are refused.
+OLLAMA_START_SECONDS = 5.0
+
+
+class NoVRAMFigureError(ValueError):
+    """A swap was put off for want of a free-memory figure, not for lack of room."""
+
 
 # Sentinel reason returned by can_load_model() when residency state is
 # unknown. Callers (scheduler eviction loop) compare against this to stop
@@ -83,17 +107,89 @@ def registry_lookup(models: dict[str, ModelInfo], name: str) -> ModelInfo | None
 
     ``/api/ps`` reports normalized names (``nomic-embed-text:latest``)
     while ``broker.yaml`` keys are often untagged (``nomic-embed-text``).
-    Exact match wins; otherwise compare with the implicit ``:latest`` tag
-    stripped from both sides. Returns the registry value or ``None``.
+    Exact match wins; otherwise two spellings of one model match, by Ollama's
+    own rules (:mod:`bastion.modelname`). Returns the registry value or ``None``.
     """
     found = models.get(name)
     if found is not None:
         return found
-    norm = name.removesuffix(":latest")
+    wanted = model_key(name)
     for key, info in models.items():
-        if key.removesuffix(":latest") == norm:
+        if model_key(key) == wanted:
             return info
     return None
+
+
+# The refusal when the sizes are not at hand (see :meth:`VRAMTracker.over_budget`).
+NEEDS_MORE_THAN_BUDGET = (
+    "model '{model}' needs more VRAM than the whole budget; lower gpu.headroom_gb, or "
+    "declare its measured vram_gb"
+)
+
+
+def budget_sum(gpu: GPUConfig) -> str:
+    """How ``gpu.max_vram_gb`` comes about, by the names of the settings to change."""
+    name = "headroom_gb" if gpu.headroom_gb >= gpu.hardware_margin_gb else "hardware_margin_gb"
+    card = "assumed for the card," if gpu.size_is_assumed else "card"
+    text = f"{gpu.total_vram_gb:.1f} GB {card} less gpu.{name} {getattr(gpu, name):g}"
+    if gpu.non_ollama_reserve_gb:
+        text += f" and gpu.non_ollama_reserve_gb {gpu.non_ollama_reserve_gb:g}"
+    return text
+
+
+def what_to_lower(gpu: GPUConfig, need_gb: float) -> str:
+    """The settings that leave less than *need_gb* for models, as advice.
+
+    The larger of the two cushions decides alone, so lowering the other one, or only
+    one of two that are equal, changes nothing. *need_gb* must be over the budget and
+    fit the card itself with a margin, see :func:`how_to_fit`; then lowering what is
+    named here is enough.
+    """
+    left_gb = gpu.total_vram_gb - need_gb
+    reserve = []
+    if gpu.non_ollama_reserve_gb > left_gb:
+        reserve = ["non_ollama_reserve_gb"]
+    else:
+        left_gb -= gpu.non_ollama_reserve_gb
+    cushions = [n for n in ("headroom_gb", "hardware_margin_gb") if getattr(gpu, n) > left_gb]
+    if not cushions + reserve:  # over by a rounding error: the larger cushion decides
+        cushions = [max(("headroom_gb", "hardware_margin_gb"), key=lambda n: getattr(gpu, n))]
+    return "Lower " + " and ".join(f"gpu.{name}" for name in cushions + reserve)
+
+
+def how_to_fit(gpu: GPUConfig, need_gb: float) -> str:
+    """What lets a model over the budget load: settings to lower, or a smaller model.
+
+    A model nearly as large as the card fits only without a margin worth the name.
+    The card must have the margin free on top of the model, so lowering it to nothing
+    ends in a wait instead of a refusal.
+    """
+    _, margin_gb = suggested_cushion(gpu.total_vram_gb)
+    if need_gb > gpu.total_vram_gb - margin_gb:
+        return "Use a smaller model"
+    return f"{what_to_lower(gpu, need_gb)} in the config"
+
+
+def default_num_ctx(config: BrokerConfig, model: str) -> int | None:
+    """The ``num_ctx`` the broker sends for ``model`` when the caller set none.
+
+    The model's registry ``default_num_ctx`` wins (tag-aware, so a
+    ``:latest``-normalised name still finds an untagged key), else
+    ``request_overrides.default_num_ctx``. The proxy and the A2A preload share
+    this rule, so a model one of them loaded is not reloaded by the other.
+    """
+    model_info = registry_lookup(config.models, model)
+    if model_info and model_info.default_num_ctx:
+        return model_info.default_num_ctx
+    return config.request_overrides.default_num_ctx
+
+
+class ModelNotInstalledError(RuntimeError):
+    """Ollama has no model of the name a request gives. Text and status are Ollama's."""
+
+    def __init__(self, words: str, status: int) -> None:
+        super().__init__(words)
+        self.status = status
 
 
 class ResidencyCache:
@@ -127,6 +223,9 @@ class ResidencyCache:
         self._miss_counts: dict[str, int] = {}
         self._accept_next_verbatim = False
         self._lock = asyncio.Lock()
+        self._stale_reported = False  # the scheduler asks ten times a second
+        # Whether a model has a request running. Set by the scheduler.
+        self.is_busy: Callable[[str], bool] | None = None
 
     async def _refresh_if_needed(self) -> bool:
         """Refresh cache if expired. Returns whether cache holds usable state.
@@ -143,8 +242,12 @@ class ResidencyCache:
             False only when we have never had a successful read AND the
             current attempt failed — caller should treat as unknown.
         """
-        now = time.time()
-        if self._cache is None or (now - self._cache_timestamp) > self._ttl_seconds:
+        now = time.monotonic()  # a wall clock set back would freeze the list for that long
+        invalidated = self._accept_next_verbatim
+        if (
+            self._cache is None or invalidated
+            or (now - self._cache_timestamp) > self._ttl_seconds
+        ):
             fresh = await self._vram_tracker.get_loaded_models()
             if fresh is None:
                 # Preserve prior cache; do not advance timestamp so the next
@@ -152,20 +255,26 @@ class ResidencyCache:
                 # Stale-OK is BOUNDED: past max_stale_seconds of consecutive
                 # failures the cached picture is too old to gate VRAM
                 # decisions and we surface "unknown" (fail-closed) instead.
+                # An invalidated picture is known to be out of date, however young.
+                if self._cache is not None and invalidated:
+                    return False
                 if (
                     self._cache is not None
                     and (now - self._cache_timestamp) > self._max_stale_seconds
                 ):
-                    logger.warning(
-                        "Residency cache stale beyond %.0fs grace (tracker "
-                        "unreachable) — reporting state unknown",
-                        self._max_stale_seconds,
-                    )
+                    if not self._stale_reported:
+                        self._stale_reported = True
+                        logger.warning(
+                            "Residency cache stale beyond %.0fs grace (tracker "
+                            "unreachable) — reporting state unknown",
+                            self._max_stale_seconds,
+                        )
                     return False
                 logger.debug("Residency cache refresh skipped: tracker state unknown")
                 return self._cache is not None
             self._cache = self._merge_with_flicker_hold(fresh)
             self._cache_timestamp = now
+            self._stale_reported = False
             logger.debug("Residency cache refreshed: %d models loaded", len(self._cache))
         return True
 
@@ -187,12 +296,22 @@ class ResidencyCache:
         Newly appearing models are accepted immediately. BASTION-initiated
         unloads bypass the hold: :meth:`invalidate` makes the next refresh
         authoritative (``declassify_after=1`` disables holding entirely).
+
+        Only busy models were seen to flicker. Once the scheduler has set
+        :attr:`is_busy`, a missing model is therefore held while it has a request
+        running, and is gone otherwise: Ollama drops idle models by itself, and in a
+        restart it drops them all.
         """
+        fresh_names = {m.name for m in fresh}
+        if self.is_busy is not None:
+            self._accept_next_verbatim = False
+            return fresh + [
+                m for m in self._cache or [] if m.name not in fresh_names and self.is_busy(m.name)
+            ]
         if self._accept_next_verbatim:
             self._accept_next_verbatim = False
             self._miss_counts.clear()
             return fresh
-        fresh_names = {m.name for m in fresh}
         held: list[LoadedModel] = []
         for prior in self._cache or []:
             if prior.name in fresh_names:
@@ -250,6 +369,10 @@ class ResidencyCache:
                 return None
             return list(self._cache or [])
 
+    def last_seen(self) -> list[str]:
+        """Names from the last good read, however old. For spelling, not for limits."""
+        return [m.name for m in self._cache or []]
+
     async def is_model_resident(self, model_name: str) -> bool:
         """Check if a specific model is currently loaded in VRAM.
 
@@ -266,7 +389,7 @@ class ResidencyCache:
         resident = await self.get_resident_models()
         if resident is None:
             return False  # state unknown — safer to treat as not-resident
-        return model_name in resident
+        return model_key(model_name) in {model_key(name) for name in resident}
 
     def invalidate(self) -> None:
         """Force cache expiry on next query.
@@ -298,7 +421,15 @@ class VRAMTracker:
 
     def __init__(self, config: BrokerConfig) -> None:
         self.config = config
-        self._http = httpx.AsyncClient(timeout=config.ollama.api_timeout_seconds)
+        self._http = httpx.AsyncClient(
+            trust_env=False, timeout=config.ollama.api_timeout_seconds,
+        )
+        # Since when /api/ps has failed, and since when nothing even listens there.
+        self._ps_failing_since: float | None = None
+        self._nobody_there_since: float | None = None
+        # Called with every answer. Wired by server.py to the circuit breaker, which
+        # would go on refusing requests for an Ollama that is back.
+        self.on_ollama_answer: Callable[[], Awaitable[None]] | None = None
         # Initialize residency cache with configured TTL
         cache_ttl = getattr(config.scheduler, "residency_cache_ttl_seconds", 1.0)
         self.residency_cache = ResidencyCache(self, ttl_seconds=cache_ttl)
@@ -307,13 +438,27 @@ class VRAMTracker:
         # get_loaded_models() call; the scheduler reads it to exclude pinned
         # models from the evictable set.
         self._pinned: set[str] = set()
+        # Both by model_key and rebuilt with the pinned set: the models in Ollama's last
+        # list, and those among them whose keep_alive has just run out, so that Ollama
+        # is dropping them.
+        self.listed: set[str] = set()
+        self.leaving: set[str] = set()
         # B — on-disk sizes from /api/tags, keyed by model name. Refreshed
         # lazily and rarely (installed models change on `ollama pull`, not per
         # request). Used to size an UNDECLARED model instead of falling back to
         # a flat constant. Empty until the first successful refresh, in which
         # case estimation degrades to the old constant.
         self._disk_size_gb: dict[str, float] = {}
-        self._disk_sizes_fetched_at: float = 0.0
+        self._disk_sizes_fetched_at: float | None = None
+        # Last failed fetch: each attempt can take the full API timeout, so a
+        # down Ollama is retried at most every _DISK_SIZE_RETRY_SECONDS.
+        self._disk_sizes_failed_at: float = -math.inf
+        # Models in that list that Ollama runs on another machine.
+        self._remote: set[str] = set()
+        self._list_lock = asyncio.Lock()  # requests that come together read it once
+        # Models already warned about being sized by estimate (once per model;
+        # the scheduler re-sizes pinned models on every tick).
+        self._estimate_warned: set[str] = set()
         # A — models already reported for estimate/measurement drift, so the
         # warning fires once per model rather than on every poll.
         self._drift_reported: set[str] = set()
@@ -325,41 +470,130 @@ class VRAMTracker:
         admission. On failure the previous map is kept and estimation falls
         back to ``default_vram_estimate_gb``.
         """
-        now = time.time()
-        if self._disk_size_gb and (now - self._disk_sizes_fetched_at) < ttl_seconds:
+        now = time.monotonic()
+        if (
+            self._disk_sizes_fetched_at is not None
+            and (now - self._disk_sizes_fetched_at) < ttl_seconds
+        ):
+            return
+        if (now - self._disk_sizes_failed_at) < _DISK_SIZE_RETRY_SECONDS:
             return
         try:
             resp = await self._http.get(f"{self.config.ollama.base_url}/api/tags")
             resp.raise_for_status()
             sizes: dict[str, float] = {}
+            remote: set[str] = set()
             for m in resp.json().get("models", []):
                 name = m.get("name")
                 size = m.get("size", 0) or 0
                 if name and size > 0:
                     sizes[str(name)] = size / (1024**3)
-            if sizes:
-                self._disk_size_gb = sizes
-                self._disk_sizes_fetched_at = now
+                if name and m.get("remote_host"):
+                    remote.add(model_key(str(name)))
+            self._remote = remote
+            # An empty list is an answer too: nothing is installed.
+            self._disk_size_gb = sizes
+            know_models(sizes)
+            self._disk_sizes_fetched_at = now
         except Exception as exc:  # noqa: BLE001 — advisory only, never fatal
+            self._disk_sizes_failed_at = now
             logger.debug("Disk-size refresh failed (estimates degrade): %s", exc)
 
+    async def why_not_installed(self, model_name: str) -> ModelNotInstalledError | None:
+        """Ollama's own no for a model it does not have, else ``None``.
+
+        ``None`` also when it can't be told: no list of models could be read, or
+        Ollama does not say no. The list is a few seconds old, so Ollama is asked
+        about a name that is not in it: the model may have been pulled since.
+        """
+        async with self._list_lock:
+            installed = await self.installed_models()
+        # The lookup reads "x:" as "x:latest". Ollama refuses it, and has to be asked.
+        empty_tag = model_name.rstrip().endswith(":")
+        listed = not empty_tag and self._disk_size_lookup(model_name) is not None
+        if installed is None or listed:
+            return None
+        try:
+            resp = await self._http.post(
+                f"{self.config.ollama.base_url}/api/show", json={"model": model_name},
+            )
+            if resp.status_code == 200:
+                # Newer than the list. Read it again, or the model is booked at a guess.
+                await self.refresh_disk_sizes(ttl_seconds=0)
+            # Only Ollama's 404 has an error in it. Any other means that there is
+            # no such route, which says nothing about the model.
+            words = resp.json()["error"] if resp.status_code in (400, 404) else None
+        except Exception as exc:  # noqa: BLE001 — the request itself will show what is wrong
+            logger.debug("Could not ask Ollama about '%s': %s", model_name, exc)
+            return None
+        # A 400 can be about anything. This one is about the name, "llama3 8b" for one.
+        about_the_name = resp.status_code == 404 or words == "invalid model name"
+        if isinstance(words, str) and about_the_name:
+            return ModelNotInstalledError(words, resp.status_code)
+        return None
+
+    async def installed_models(self) -> list[str] | None:
+        """Names of the installed models, or ``None`` when Ollama has not said.
+
+        Asks again after a few seconds, so a model pulled just now shows up. While
+        Ollama is down, the last known list stands.
+        """
+        await self.refresh_disk_sizes(ttl_seconds=_DISK_SIZE_RETRY_SECONDS)
+        if self._disk_sizes_fetched_at is None:
+            return None
+        return sorted(self._disk_size_gb)
+
+    async def runs_elsewhere(self, model_name: str) -> bool:
+        """True for a model that Ollama passes on to another machine, so not to this card.
+
+        Ollama marks those in its list. It also takes cloud models that it does not list,
+        and knows them by the end of the name.
+        """
+        async with self._list_lock:
+            await self.refresh_disk_sizes()
+        if model_key(model_name) in self._remote:
+            return True
+        _, colon, tag = model_name.lower().rpartition(":")
+        return (
+            bool(colon) and (tag == "cloud" or tag.endswith("-cloud"))
+            and self._disk_size_lookup(model_name) is None
+        )
+
     def _disk_size_lookup(self, model_name: str) -> float | None:
-        """On-disk GB for a model, tolerating ':latest' normalisation."""
+        """On-disk GB for a model, whichever way its name is spelled."""
         found = self._disk_size_gb.get(model_name)
         if found is not None:
             return found
-        norm = model_name.removesuffix(":latest")
+        wanted = model_key(model_name)
         for key, size in self._disk_size_gb.items():
-            if key.removesuffix(":latest") == norm:
+            if model_key(key) == wanted:
                 return size
         return None
 
+    def _least_gb(self, model_name: str) -> float:
+        """The least a loaded model is booked at, whatever ``size_vram`` says.
+
+        Ollama adds that figure up from the model server's log. It leaves parts out, and
+        with a draft model it has been a few per cent of the truth. So a declared size
+        stands. For an undeclared model it is the size of its file, which is the weights
+        alone, or half of a mere guess. A file larger than the budget says nothing: such
+        a model runs partly from RAM.
+        """
+        known = registry_lookup(self.config.models, model_name)
+        if known is not None:
+            return known.vram_gb
+        disk_gb = self._disk_size_lookup(model_name)
+        if disk_gb is None:
+            return self._estimate_vram(model_name) / 2
+        return disk_gb if disk_gb <= self.config.gpu.max_vram_gb else 0.0
+
     def report_drift(self, name: str, measured_gb: float, booked_gb: float) -> None:
-        """Warn once when a resident model's real size contradicts the ledger.
+        """Warn once when Ollama's figure for a loaded model contradicts the ledger.
 
         The direction matters and is stated explicitly: booking less than the
         model actually occupies is the failure mode that lets an over-large
-        load through, whereas booking more merely wastes budget.
+        load through, whereas booking more merely wastes budget. Ollama's figure
+        can be far too low, so nobody is told to book less because of it.
         """
         if name in self._drift_reported or measured_gb <= 0 or booked_gb <= 0:
             return
@@ -369,14 +603,19 @@ class VRAMTracker:
         if pct < gpu.vram_drift_warn_pct or abs(delta) < gpu.vram_drift_warn_min_gb:
             return
         self._drift_reported.add(name)
+        if delta < 0:
+            logger.warning(
+                "Ollama reports %.1fGB for '%s', and %.1fGB is booked for it: over-booked, or "
+                "Ollama's figure leaves parts out. Go by nvidia-smi before you declare less",
+                measured_gb, name, booked_gb,
+            )
+            return
         declared = registry_lookup(self.config.models, name) is not None
         logger.warning(
             "VRAM estimate drift for '%s': ledger booked %.1fGB, measured "
-            "%.1fGB (%s by %.1fGB, %.0f%%). %s",
-            name, booked_gb, measured_gb,
-            "UNDER-booked" if delta > 0 else "over-booked",
-            abs(delta), pct,
-            f"Update models['{name}'].vram_gb in your config."
+            "%.1fGB (UNDER-booked by %.1fGB, %.0f%%). %s",
+            name, booked_gb, measured_gb, delta, pct,
+            f"Raise models['{name}'].vram_gb in your config to at least {measured_gb:.1f}."
             if declared
             else f"Model is undeclared — add models['{name}'] with vram_gb: {measured_gb:.1f}.",
         )
@@ -406,6 +645,55 @@ class VRAMTracker:
             # definition, beyond the horizon → pinned.
             return True
 
+    @staticmethod
+    def _is_leaving(expires_at: Any, now_dt: datetime) -> bool:
+        """True when the keep_alive ran out a moment ago, or does before work can get there.
+
+        Not when that is longer ago: then somebody still uses the model, or the clock
+        was set.
+        """
+        try:
+            over = now_dt - datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            return timedelta(seconds=-0.1) <= over < timedelta(seconds=10)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return False
+
+    def _note_ps_failure(self, exc: Exception) -> None:
+        """Say once that Ollama does not answer; the scheduler asks ten times a second."""
+        now = time.monotonic()
+        if not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            self._nobody_there_since = None
+        elif self._nobody_there_since is None:
+            self._nobody_there_since = now
+        text = str(exc) or type(exc).__name__
+        if self._ps_failing_since is not None:
+            logger.debug("Failed to query Ollama /api/ps: %s", text)
+            return
+        self._ps_failing_since = now
+        logger.warning(
+            "Ollama does not answer at %s: %s. BASTION keeps asking and says when it does",
+            self.config.ollama.base_url, text,
+        )
+
+    def _note_ps_answer(self) -> None:
+        self._nobody_there_since = None
+        if self._ps_failing_since is not None:
+            logger.info(
+                "Ollama answers again at %s, after %.0f s",
+                self.config.ollama.base_url, time.monotonic() - self._ps_failing_since,
+            )
+            self._ps_failing_since = None
+
+    def ollama_is_gone(self, after: float = OLLAMA_START_SECONDS) -> bool:
+        """True once nothing has listened on Ollama's address for ``after`` seconds.
+
+        Only a connection that can't be made counts. An Ollama that is slow to answer
+        may be busy with a model, and work can wait for that. The few seconds are for
+        an Ollama that starts together with the broker, or restarts.
+        """
+        since = self._nobody_there_since
+        return since is not None and time.monotonic() - since >= after
+
     async def get_loaded_models(self) -> list[LoadedModel] | None:
         """Query Ollama /api/ps for currently loaded models.
 
@@ -418,8 +706,8 @@ class VRAMTracker:
             gate VRAM admission MUST treat this as "state unknown" and
             refuse to approve new loads — returning ``[]`` would be
             indistinguishable from "no models loaded" and could let the
-            scheduler approve a load that exceeds the VRAM budget (the
-            exact crash failure mode BASTION exists to prevent).
+            scheduler approve a load that exceeds the VRAM budget, which
+            BASTION exists to prevent.
         """
         try:
             resp = await self._http.get(f"{self.config.ollama.base_url}/api/ps")
@@ -427,6 +715,7 @@ class VRAMTracker:
             data = resp.json()
             models = []
             pinned: set[str] = set()
+            leaving: set[str] = set()
             now_dt = datetime.now(UTC)
             horizon = getattr(
                 getattr(self.config.scheduler, "pin_detection", None),
@@ -438,25 +727,28 @@ class VRAMTracker:
                 size_vram = m.get("size_vram", 0) or 0
                 expires_at = m.get("expires_at")
                 name = m.get("name", "unknown")
-                # VRAM accuracy (F5): Ollama's ``size_vram`` is the actual
-                # GPU-resident byte count it measured — prefer it over both the
-                # config estimate and the disk ``size``. Fall back to the known
-                # config value, then the disk-size estimate.
+                # What the ledger and every check for room count for this model: what
+                # Ollama says is on the card, but no less than it is known to take.
+                # Without a figure, the declared size, then Ollama's whole ``size``.
                 known = registry_lookup(self.config.models, name)
                 if size_vram > 0:
-                    vram_gb = size_vram / (1024**3)
+                    if known is None and self._disk_size_lookup(name) is None:
+                        await self.refresh_disk_sizes(ttl_seconds=_DISK_SIZE_RETRY_SECONDS)
+                    vram_gb = max(size_vram / (1024**3), self._least_gb(name))
                 elif known:
                     vram_gb = known.vram_gb
                 else:
                     vram_gb = size_bytes / (1024**3)
                 if self._is_pinned(expires_at, now_dt, horizon):
                     pinned.add(name)
+                if self._is_leaving(expires_at, now_dt):
+                    leaving.add(model_key(name))
                 # A — this is the only place real VRAM is observed. Compare it
                 # against what the ledger would have booked, so a wrong or
                 # missing registry entry surfaces instead of silently skewing
                 # admission for the lifetime of the process.
                 if size_vram > 0:
-                    booked = known.vram_gb if known else self._estimate_vram(name)
+                    booked = self.estimate_vram_gb(name)
                     self.report_drift(name, size_vram / (1024**3), booked)
                 models.append(LoadedModel(
                     name=name,
@@ -464,15 +756,31 @@ class VRAMTracker:
                     vram_gb=vram_gb,
                     details=m.get("details", {}),
                     expires_at=expires_at,
-                    size_vram=size_vram,
+                    size_vram=m.get("size_vram"),
+                    num_ctx=m.get("context_length"),
                     declared_vram_gb=known.vram_gb if known else None,
                 ))
             # Rebuild the pinned set every successful poll (F4).
             self._pinned = pinned
+            self.listed = {model_key(m.name) for m in models}
+            self.leaving = leaving
+            self._note_ps_answer()
+            if self.on_ollama_answer is not None:
+                await self.on_ollama_answer()
             return models
         except Exception as e:
-            logger.warning("Failed to query Ollama /api/ps: %s", e)
+            self._note_ps_failure(e)
             return None
+
+    async def has_to_load(self, model_name: str) -> bool:
+        """True unless Ollama's list says that *model_name* is loaded and stays.
+
+        For a batch of an agent, which keeps the model's place in line between two of
+        its prompts. The residency cache counts a model as loaded for all that time.
+        """
+        if await self.get_loaded_models() is None:
+            return True
+        return model_key(model_name) not in self.listed - self.leaving
 
     async def get_loaded_vram_gb(self) -> float:
         """Total VRAM used by currently loaded models (from Ollama).
@@ -492,20 +800,23 @@ class VRAMTracker:
             return 0.0
         total_vram = sum(m.vram_gb for m in models)
 
+        # The gauge and the alert say what is on the card, so a model that runs from RAM
+        # counts with its part on the card. The total that is returned keeps its size.
+        on_card = sum(m.on_card_gb for m in models)
+
         # Vision C schema-frozen metric: bastion_vram_used_mb
-        # Single-GPU deployments use gpu_index="0". Reuses the ledger total
-        # (no new GPU queries). 1 GB = 1024 MB.
-        update_vram_used_mb(gpu_index="0", mb=total_vram * 1024.0)
+        # Reuses the figures at hand (no new GPU queries). 1 GB = 1024 MB.
+        update_vram_used_mb(gpu_index=str(self.config.gpu.index), mb=on_card * 1024.0)
 
         # Check for VRAM threshold alerts
         vram_budget = self.config.gpu.max_vram_gb
-        usage_pct = (total_vram / vram_budget) * 100 if vram_budget > 0 else 0
+        usage_pct = (on_card / vram_budget) * 100 if vram_budget > 0 else 0
 
         if usage_pct > 85.0:
             severity = "critical" if usage_pct > 95.0 else "warning"
             audit.emit(audit.EVENT_VRAM_ALERT, {
                 "severity": severity,
-                "vram_used_gb": round(total_vram, 2),
+                "vram_used_gb": round(on_card, 2),
                 "vram_budget_gb": round(vram_budget, 2),
                 "usage_percent": round(usage_pct, 1),
                 "loaded_models": [m.name for m in models],
@@ -514,16 +825,26 @@ class VRAMTracker:
         return total_vram
 
     async def can_load_model(self, model_name: str) -> tuple[bool, str]:
-        """Check if a model can be loaded within VRAM budget.
+        """Check whether there is room for a model, on a card that can be read.
 
-        Considers both currently loaded models (Ollama) and hardware state
-        (nvidia-smi temperature/power).
+        Counts the loaded models (Ollama) and the card's own free memory. Heat and
+        power are not judged here. A swap asks this again after each unload, and takes
+        a "no" for missing room: it would unload the next idle model, which cools
+        nothing. The caller asks :func:`bastion.health.gpu_limit_reason`, which judges
+        the reading taken here.
 
         Returns
         -------
         tuple[bool, str]
             (can_load, reason)
         """
+        # An unreadable card admits no load at all (ADR-014), so this comes before
+        # the always-allowed shortcut, which waives the budget and not the card.
+        gpu_status = await query_gpu_status(self.config.gpu.nvidia_smi_timeout_seconds)
+        refusal = gpu_load_refusal(self.config.gpu, gpu_status)
+        if refusal is not None:
+            return False, refusal
+
         # Check if model is always-allowed (e.g., embeddings). Tag-aware: a
         # registry key of 'nomic-embed-text' must still match the ':latest'
         # form Ollama reports, or an always-allowed model gets VRAM-gated.
@@ -531,20 +852,9 @@ class VRAMTracker:
         if known and known.always_allowed:
             return True, "Always-allowed model"
 
-        # Check GPU health
-        gpu_status = await query_gpu_status()
-        if (
-            gpu_status.temperature_c
-            and gpu_status.temperature_c > self.config.gpu.max_temperature_c
-        ):
-            return False, (
-                f"GPU too hot: {gpu_status.temperature_c}\u00b0C"
-                f" > {self.config.gpu.max_temperature_c}\u00b0C"
-            )
-
         # Check VRAM budget. Fail-closed when Ollama /api/ps is unreachable —
-        # approving a load on unknown state can exceed the budget and crash
-        # the GPU (the failure mode BASTION exists to prevent).
+        # approving a load on unknown state can exceed the budget, which BASTION
+        # exists to prevent.
         loaded = await self.get_loaded_models()
         if loaded is None:
             await self.log_vram_snapshot("hard_gate_blocked", {
@@ -552,10 +862,8 @@ class VRAMTracker:
                 "reason": "tracker state unknown",
             })
             return False, VRAM_STATE_UNKNOWN_REASON
-        loaded_names = {m.name for m in loaded}
-
         # Already loaded? No additional VRAM needed
-        if model_name in loaded_names:
+        if model_key(model_name) in {model_key(m.name) for m in loaded}:
             return True, "Model already loaded"
 
         # Compute proposed total VRAM. EVERY resident model counts, including
@@ -565,17 +873,9 @@ class VRAMTracker:
         # over-commit direction BASTION exists to prevent — because the GPU is
         # holding those bytes whether or not the budget admits it.
         loaded_vram = sum(m.vram_gb for m in loaded)
-        # B — only fetch /api/tags when we are actually about to guess, and only
-        # when this model's size is not already cached. Declared models (the
-        # common path) never reach here, so admission latency and the residency
-        # poll are both untouched. Never raises.
-        if (
-            known is None
-            and self.config.gpu.estimate_from_disk_size
-            and self._disk_size_lookup(model_name) is None
-        ):
-            await self.refresh_disk_sizes()
-        model_vram = known.vram_gb if known else self._estimate_vram(model_name)
+        # B — /api/tags is fetched only for an undeclared model whose size is
+        # not cached, so admission latency for declared models is untouched.
+        model_vram = await self.fresh_estimate_vram_gb(model_name)
         proposed_total = loaded_vram + model_vram
 
         if proposed_total > self.config.gpu.max_vram_gb:
@@ -612,6 +912,10 @@ class VRAMTracker:
         })
         return True, f"OK (proposed total: {proposed_total:.1f}GB)"
 
+    async def free_on_card_gb(self) -> float | None:
+        """Free memory on the card now, whoever uses the rest; ``None`` if unknown."""
+        return await get_vram_free_gb()
+
     async def unload_model(self, model_name: str) -> bool:
         """Request Ollama to unload a model (keep_alive=0) and confirm removal.
 
@@ -634,10 +938,14 @@ class VRAMTracker:
             # When state is unknown (None) we cannot confirm — keep polling
             # until either confirmation or timeout, then surface the failure.
             confirmed = False
-            deadline = time.time() + self.config.ollama.unload_timeout_seconds
-            while time.time() < deadline:
+            deadline = time.monotonic() + self.config.ollama.unload_timeout_seconds
+            while time.monotonic() < deadline:
                 loaded = await self.get_loaded_models()
-                if loaded is not None and model_name not in {m.name for m in loaded}:
+                # By key: Ollama reports 'x:latest' for a model asked for as 'x',
+                # and "no such name loaded" must not pass for "unloaded".
+                if loaded is not None and model_key(model_name) not in {
+                    model_key(m.name) for m in loaded
+                }:
                     confirmed = True
                     break
                 await asyncio.sleep(0.2)
@@ -664,7 +972,7 @@ class VRAMTracker:
             return False
 
     async def log_vram_snapshot(self, event: str, extra: dict[str, Any] | None = None) -> None:
-        """Write VRAM snapshot to the VRAM journal for crash forensics.
+        """Write VRAM snapshot to the VRAM journal, to look back at after a reboot.
 
         The journal path is resolved by :func:`bastion.paths.vram_journal_path`
         (default ``~/.local/share/bastion/bastion-vram-journal.jsonl``).
@@ -677,13 +985,13 @@ class VRAMTracker:
             Additional event-specific data.
         """
         try:
-            from bastion.paths import vram_journal_path
+            from bastion.paths import open_private, vram_journal_path
 
             gpu = await query_gpu_status()
             loaded = await self.get_loaded_models()
             if loaded is None:
                 # Preserve the journal entry so the outage is visible in
-                # crash forensics rather than silently writing "no models".
+                # the journal rather than silently writing "no models".
                 loaded_payload: list[dict[str, Any]] = []
                 total_loaded_vram_gb: float | None = None
                 tracker_state = "unknown"
@@ -704,49 +1012,114 @@ class VRAMTracker:
             if extra:
                 snapshot.update(extra)
             journal = vram_journal_path()
-            with journal.open("a") as f:
+            with open(journal, "a", opener=open_private) as f:
                 f.write(json.dumps(snapshot) + "\n")
         except Exception as e:
             logger.debug("VRAM journal write failed: %s", e)
+
+    def estimate_vram_gb(self, model_name: str) -> float:
+        """VRAM to book for a model: its registry entry, else an estimate.
+
+        Every booking path sizes a model through here (admission, the
+        scheduler's swap reservation and pinned-set check, the preload
+        reservation, drift reporting), so no two gates disagree about the same
+        model. Uses only cached on-disk sizes; see :meth:`fresh_estimate_vram_gb`.
+        """
+        known = registry_lookup(self.config.models, model_name)
+        return known.vram_gb if known else self._estimate_vram(model_name)
+
+    async def fresh_estimate_vram_gb(self, model_name: str) -> float:
+        """:meth:`estimate_vram_gb`, fetching on-disk sizes first if needed.
+
+        Only an undeclared model whose size is not cached triggers the
+        ``/api/tags`` fetch, so declared models never pay for it. The fetch
+        uses a short TTL: a model missing from a cache that is still under the
+        normal TTL was most likely pulled since. Never raises.
+        """
+        if (
+            registry_lookup(self.config.models, model_name) is None
+            and self.config.gpu.estimate_from_disk_size
+            and self._disk_size_lookup(model_name) is None
+        ):
+            await self.refresh_disk_sizes(ttl_seconds=_DISK_SIZE_RETRY_SECONDS)
+        return self.estimate_vram_gb(model_name)
+
+    def over_budget(self, model_name: str) -> str | None:
+        """Why this model can never load, in words for its user; ``None`` when it can."""
+        gpu = self.config.gpu
+        need_gb = self.estimate_vram_gb(model_name)
+        if need_gb <= gpu.max_vram_gb:
+            return None
+        if gpu.size_is_assumed:
+            change = "Set gpu.total_vram_gb to the size of the card in the config"
+        else:
+            change = how_to_fit(gpu, need_gb)
+        return (
+            f"model '{model_name}' needs more VRAM than the whole budget: it is booked at "
+            f"{need_gb:.1f} GB, and BASTION has {max(0.0, gpu.max_vram_gb):.1f} GB for models "
+            f"({budget_sum(gpu)}). {change}, or declare the model's "
+            "measured vram_gb; `bastion --validate` shows what fits"
+        )
 
     def _estimate_vram(self, model_name: str) -> float:
         """Estimate VRAM for models absent from the registry.
 
         Resolution order:
 
-        1. fuzzy match against a declared model,
-        2. the model's on-disk size from ``/api/tags`` scaled by
+        1. the model's on-disk size from ``/api/tags`` scaled by
            ``disk_size_vram_factor`` (B),
+        2. a name match against a declared model,
         3. the flat ``gpu.default_vram_estimate_gb``.
 
-        Step 2 exists because a single constant is wrong in the dangerous
+        Step 1 exists because a single constant is wrong in the dangerous
         direction for large models: a 30b-class model booked at the 10 GB
         default under-books by 7-9 GB, so the ledger can admit a load that
         cannot fit and only the nvidia-smi hardware gate stands in the way.
+        It precedes the name match for the same reason: a name match books a
+        sibling's size, and a sibling is often smaller (``qwen3:14b-q8_0``
+        matching ``qwen3:14b``; a ``-128k`` tag matching its base). The disk
+        size is a fact about this exact model.
         """
-        # Try fuzzy matching against known models
-        for known_name, info in self.config.models.items():
-            if known_name in model_name or model_name in known_name:
-                return info.vram_gb
-
         gpu = self.config.gpu
         if gpu.estimate_from_disk_size:
             disk_gb = self._disk_size_lookup(model_name)
             if disk_gb is not None:
                 estimate = disk_gb * gpu.disk_size_vram_factor
-                logger.warning(
+                self._warn_estimate_once(
+                    f"{model_name}|disk",
                     "Unknown model '%s' — estimating %.1f GB VRAM from %.1f GB "
                     "on disk (x%.2f). Declare it in models[] for an exact value.",
                     model_name, estimate, disk_gb, gpu.disk_size_vram_factor,
                 )
                 return estimate
 
+        # The queue writes out ':latest', which names no variant: a plain 'x' is
+        # sized as any declared 'x:…', and never as a longer name such as 'x.1:70b'.
+        name, _, tag = model_name.rpartition(":")
+        if tag == "latest" or not name:
+            plain = name or model_name
+            for known_name, info in self.config.models.items():
+                if known_name.partition(":")[0] == plain:
+                    return info.vram_gb
+        for known_name, info in self.config.models.items():
+            if known_name in model_name or model_name in known_name:
+                return info.vram_gb
+
         default = gpu.default_vram_estimate_gb
-        logger.warning(
+        self._warn_estimate_once(
+            f"{model_name}|default",
             "Unknown model '%s' — no disk size available, estimating %.1f GB VRAM",
             model_name, default,
         )
         return default
+
+    def _warn_estimate_once(self, key: str, message: str, *args: object) -> None:
+        """WARN the first time a model is sized a given way; DEBUG after that."""
+        if key in self._estimate_warned:
+            logger.debug(message, *args)
+            return
+        self._estimate_warned.add(key)
+        logger.warning(message, *args)
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -789,13 +1162,44 @@ class VRAMManager:
         Total GPU VRAM in bytes.
     safety_margin_pct : float
         Percentage of total VRAM to keep as safety margin (default 10%).
+    headroom_gb : float
+        Configured headroom, folded into the same single cushion. Production
+        builds the ledger with :meth:`for_config`, which sets this and drops the
+        percentage so the ledger offers exactly ``gpu.max_vram_gb``.
     """
+
+    @classmethod
+    def for_config(cls, vram_tracker: VRAMTracker) -> VRAMManager:
+        """The ledger the broker runs: its budget is ``config.gpu.max_vram_gb``.
+
+        Cushion = max(``headroom_gb``, ``hardware_margin_gb``) and the
+        non-Ollama reserve is subtracted, exactly as ``GPUConfig.max_vram_gb``
+        computes it, so the ledger and every other gate share one budget.
+        """
+        gpu = vram_tracker.config.gpu
+        if gpu.max_vram_gb <= 0:
+            logger.error(
+                "VRAM budget is %.1f GB (total %.1f GB - max(headroom %.1f, "
+                "hardware margin %.1f) - non-Ollama reserve %.1f): no model can "
+                "load. Set gpu.total_vram_gb, or lower headroom_gb / "
+                "non_ollama_reserve_gb.",
+                gpu.max_vram_gb, gpu.total_vram_gb, gpu.headroom_gb,
+                gpu.hardware_margin_gb, gpu.non_ollama_reserve_gb,
+            )
+        return cls(
+            vram_tracker,
+            int(gpu.total_vram_gb * 1024 ** 3),
+            safety_margin_pct=0.0,
+            headroom_gb=gpu.headroom_gb,
+        )
 
     def __init__(
         self,
         vram_tracker: VRAMTracker,
         total_vram_bytes: int,
         safety_margin_pct: float = 10.0,
+        *,
+        headroom_gb: float = 0.0,
     ) -> None:
         self._tracker = vram_tracker
         self._total = total_vram_bytes
@@ -810,12 +1214,13 @@ class VRAMManager:
         self._miss_degrade_after: int = getattr(gpu_cfg, "hardware_gate_miss_degrade_after", 3)
 
         # UNIFIED margin (F5): the ledger keeps ONE safety cushion — the larger
-        # of the percentage margin and the physical hardware margin — rather
-        # than stacking both. The non-Ollama reserve (compositor/framebuffer)
-        # is a separate, additive subtraction from the usable budget.
+        # of the percentage margin, the configured headroom and the physical
+        # hardware margin — rather than stacking them. The non-Ollama reserve
+        # (compositor/framebuffer) is a separate, additive subtraction.
         pct_bytes = int(total_vram_bytes * safety_margin_pct / 100.0)
         hw_bytes = int(self._hardware_margin_gb * (1024 ** 3))
-        self._safety_margin = max(pct_bytes, hw_bytes)
+        headroom_bytes = int(headroom_gb * (1024 ** 3))
+        self._safety_margin = max(pct_bytes, hw_bytes, headroom_bytes)
         self._non_ollama_reserve_bytes = int(self._non_ollama_reserve_gb * (1024 ** 3))
 
         # F5 cold-swap fail-mode state (sensor-blindness tracking).
@@ -831,13 +1236,22 @@ class VRAMManager:
 
         logger.info(
             "VRAMManager initialized: total=%dMB, safety_margin=%dMB "
-            "(unified max(%.0f%%, %.1fGB hw)), non_ollama_reserve=%dMB",
+            "(unified max(%.0f%%, %.1fGB headroom, %.1fGB hw)), non_ollama_reserve=%dMB",
             total_vram_bytes // (1024 * 1024),
             self._safety_margin // (1024 * 1024),
             safety_margin_pct,
+            headroom_gb,
             self._hardware_margin_gb,
             self._non_ollama_reserve_bytes // (1024 * 1024),
         )
+
+    def set_total(self, total_vram_bytes: int) -> None:
+        """Take over the card's real size, where start-up could only assume one."""
+        logger.info(
+            "VRAM ledger: the card's size is now known (%d MB, assumed %d MB)",
+            total_vram_bytes // (1024 * 1024), self._total // (1024 * 1024),
+        )
+        self._total = total_vram_bytes
 
     @property
     def hardware_gate_blind(self) -> bool:
@@ -869,6 +1283,17 @@ class VRAMManager:
             - self._reserved,
         )
 
+    def available_without(self, models: Iterable[str]) -> int:
+        """What :attr:`available_vram` would be with these models unloaded.
+
+        Not floored at zero, so that a caller can tell how far over it would be.
+        """
+        freed = sum(self._model_allocations.get(model, 0) for model in models)
+        return (
+            self._total - self._safety_margin - self._non_ollama_reserve_bytes
+            - self._allocated - self._reserved + freed
+        )
+
     @property
     def allocated_bytes(self) -> int:
         return self._allocated
@@ -877,25 +1302,15 @@ class VRAMManager:
     def reserved_bytes(self) -> int:
         return self._reserved
 
-    def _hardware_miss(self, free_gb: float | None) -> bool:
-        """Is this nvidia-smi reading a miss (absent OR stale/implausible)?
-
-        A reading is a miss when there is no value at all, OR when it claims
-        LESS free than the ledger believes is currently in use (beyond a
-        tolerance) — the classic "sensor hasn't caught up after an unload"
-        signature. Such a reading is routed like a blind sensor rather than
-        trusted (F5).
-        """
-        if free_gb is None:
-            return True
-        ledger_used_gb = (self._allocated + self._reserved) / (1024 ** 3)
-        return free_gb < ledger_used_gb - HARDWARE_STALE_TOLERANCE_GB
-
     def _register_cold_swap_reading(self, miss: bool) -> str:
         """Update miss streak + blind flag for a COLD-SWAP reading (sync).
 
+        A miss is no figure at all. A low figure is an answer, not a miss: it may
+        lag an unload for a moment, and the next try then reads it again, but
+        while it stands there is no room (ADR-014).
+
         Returns one of:
-          ``"ok"``       — plausible reading (or fail-mode "open"); proceed,
+          ``"ok"``       — a reading (or fail-mode "open"); proceed,
                            hardware verdict applies.
           ``"block"``    — transient miss; fail CLOSED (refuse the swap).
           ``"degraded"`` — K-th consecutive miss; STOP fail-closing, hand the
@@ -919,20 +1334,46 @@ class VRAMManager:
 
         self._hw_miss_streak += 1
         if self._hw_miss_streak >= self._miss_degrade_after:
-            if not self._hardware_gate_blind:
-                logger.error(
-                    "================ DEGRADED: hardware VRAM gate blind "
-                    "================\n"
-                    "nvidia-smi gave %d consecutive unreadable/implausible "
-                    "cold-swap readings — STOPPING fail-closed and handing the "
-                    "floor to the sensor-independent swap-velocity brake. The "
-                    "physical VRAM gate is now best-effort only.",
-                    self._hw_miss_streak,
-                )
-                record_hardware_gate_blind()
-                self._hardware_gate_blind = True
+            self._mark_gate_blind(
+                f"nvidia-smi gave no free-VRAM figure for {self._hw_miss_streak} "
+                "cold swaps in a row"
+            )
             return "degraded"
         return "block"
+
+    def _mark_gate_blind(self, why: str) -> None:
+        """Hand the floor to the swap-velocity brake, loudly, once per episode."""
+        if self._hardware_gate_blind:
+            return
+        logger.error(
+            "================ DEGRADED: hardware VRAM gate blind "
+            "================\n"
+            "%s — STOPPING fail-closed and handing the floor to the "
+            "sensor-independent swap-velocity brake. The physical VRAM gate is "
+            "now best-effort only.", why,
+        )
+        record_hardware_gate_blind()
+        self._hardware_gate_blind = True
+
+    def _refuse_or_go_blind(self, model: str) -> bool:
+        """Decide a cold swap that got no free-VRAM figure (ADR-014).
+
+        Raises :class:`GPUUnreadableError` when the card can't be read, so the
+        caller retries instead of freeing memory. Returns ``True`` when an
+        operator chose to run blind: the swap goes ahead at once and the brake is
+        told. Returns ``False`` when the reading did not fail (a host that has
+        none to give), or the fail mode is ``open``; the miss counter then rules
+        as before.
+        """
+        cause = unreadable_cause()
+        if cause is None or self._fail_mode == "open":
+            return False
+        if not blind_override_active():
+            raise GPUUnreadableError(
+                f"{GPU_UNREADABLE_PREFIX}: {cause}; not loading '{model}' blind"
+            )
+        self._mark_gate_blind("An operator resumed scheduling while the GPU can't be read")
+        return True
 
     async def reserve(
         self,
@@ -971,7 +1412,8 @@ class VRAMManager:
         """
         margin_gb = self._hardware_margin_gb
         hw_ok, free_gb = await _hardware_admits(vram_bytes, margin_gb)
-        miss = self._hardware_miss(free_gb)
+        miss = free_gb is None
+        blind = free_gb is None and is_swap and self._refuse_or_go_blind(model)
         async with self._lock:
             # Reclaim runs INSIDE the lock so reclaim+check+deduct
             # is atomic against concurrent reservers. Outside the
@@ -979,8 +1421,7 @@ class VRAMManager:
             # same expired reservation, double-decrementing
             # self._reserved and inflating available_vram beyond
             # the budget — potentially approving an over-budget
-            # load (the exact crash failure mode BASTION exists to
-            # prevent).
+            # load, which BASTION exists to prevent.
             self._reclaim_expired_sync()  # No awaits inside this method.
 
             if vram_bytes > self.available_vram:
@@ -993,14 +1434,14 @@ class VRAMManager:
 
             # Hardware backstop — path-split fail mode (F5).
             if is_swap:
-                decision = self._register_cold_swap_reading(miss)
+                decision = "degraded" if blind else self._register_cold_swap_reading(miss)
                 if decision == "block":
-                    raise ValueError(
+                    raise NoVRAMFigureError(
                         f"nvidia-smi backstop BLIND on cold swap (transient miss "
                         f"{self._hw_miss_streak}/{self._miss_degrade_after}) — "
                         f"failing closed for model '{model}'"
                     )
-                if decision == "ok" and not miss and not hw_ok:
+                if not hw_ok:
                     raise ValueError(
                         f"nvidia-smi backstop: only {free_gb:.1f}GB free, need "
                         f"{vram_bytes / (1024 ** 3):.1f}GB + {margin_gb:.1f}GB "
@@ -1008,9 +1449,9 @@ class VRAMManager:
                     )
                 # decision == "degraded" → admit (brake owns safety now).
             else:
-                # Steady-state reserve: fail OPEN on a miss; only a plausible
-                # reading that the backstop rejects blocks the load.
-                if not miss and not hw_ok:
+                # Steady-state reserve: fail OPEN on a miss (hw_ok is then True);
+                # only a reading that the backstop rejects blocks the load.
+                if not hw_ok:
                     raise ValueError(
                         f"nvidia-smi backstop: only {free_gb:.1f}GB free, need "
                         f"{vram_bytes / (1024 ** 3):.1f}GB + {margin_gb:.1f}GB "
@@ -1035,6 +1476,9 @@ class VRAMManager:
 
     async def commit(self, reservation: VRAMReservation) -> None:
         """Move reservation from pending to allocated (model load succeeded)."""
+        # Ollama's list from before the load does not name the model, so the next
+        # reconcile() would take the new booking for a leftover and drop it.
+        self._tracker.residency_cache.invalidate()
         async with self._lock:
             if reservation.reservation_id not in self._reservations:
                 logger.warning("Commit for unknown reservation: %s", reservation.reservation_id)
@@ -1177,9 +1621,9 @@ class VRAMManager:
                 )
 
             # Import: account for resident models not tracked via a BASTION swap.
-            # True-up: correct a tracked model's booking to the size Ollama
-            # actually measured, so a stale registry entry stops distorting the
-            # budget for as long as the model stays resident.
+            # True-up: correct a tracked model's booking to the size the tracker
+            # gives for it now (VRAMTracker.get_loaded_models): Ollama's figure, but
+            # never less than what is declared or what its file alone takes.
             imported: list[str] = []
             imported_total = 0
             trued_up: list[dict[str, Any]] = []
@@ -1268,12 +1712,18 @@ class VRAMManager:
                 })
             return freed_total
 
-    async def wait_for_vram_convergence(self, timeout: float = 5.0, interval: float = 0.25) -> bool:
+    async def wait_for_vram_convergence(
+        self, timeout: float = 5.0, interval: float = 0.25, at_least_gb: float | None = None,
+    ) -> bool:
         """Poll VRAM until free memory stabilizes after unload.
 
         Ollama's scheduler doesn't free VRAM instantly. This polls nvidia-smi
         every ``interval`` seconds until the delta between consecutive reads is
         less than 1MB, or timeout is reached.
+
+        ``at_least_gb`` is the free memory the unload should lead to. Two equal
+        readings below it do not count: the figure is also steady before it has
+        begun to move, and judging on it would unload a second model for nothing.
 
         Returns True if converged, False if timed out.
         """
@@ -1286,7 +1736,7 @@ class VRAMManager:
             if current_free is None or last_free is None:
                 continue
             delta = abs(current_free - last_free)
-            if delta < 0.001:  # < 1MB
+            if delta < 0.001 and (at_least_gb is None or current_free >= at_least_gb):  # < 1MB
                 logger.debug("VRAM converged: %.2fGB free (delta=%.4fGB)", current_free, delta)
                 return True
             last_free = current_free

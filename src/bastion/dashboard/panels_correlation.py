@@ -3,7 +3,7 @@
 ``CorrelationPanel`` is the always-on TUI surface for the correlation engine's
 synthesized intelligence: the composite RiskIndex (score + dominant factor),
 CPU<->GPU thermal coupling (active + minimum headroom), the most-recent discrete
-contention events (the moat — a host pressure spike joined to an inference
+contention events (a host pressure spike joined to an inference
 stall), the enriched stall reason, and a short tail of the unified correlation
 ring.
 
@@ -143,7 +143,7 @@ class CorrelationPanel(BastionPanel):
         )
 
     # ------------------------------------------------------------------
-    # Contention events — the moat: pressure joined to an inference stall
+    # Contention events: pressure joined to an inference stall
     # ------------------------------------------------------------------
 
     def _render_contentions(self, table: Table, state: dict) -> None:

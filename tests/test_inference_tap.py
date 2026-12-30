@@ -1,15 +1,13 @@
 """InferenceTapCollector — stream-tapped tokens/sec, prefill/decode, ctx-util.
 
-Spec Section 5.4 (inference-native cluster). The collector centralizes the
-streaming-token extraction (previously ``proxy._extract_streaming_tokens``,
-which captured only ``prompt_eval_count``/``eval_count``) and EXTENDS it to
-parse the final ``done:true`` NDJSON chunk for ``eval_duration`` and
-``prompt_eval_duration`` as well, converting Ollama nanoseconds to seconds.
+Spec Section 5.4 (inference-native cluster). The collector parses the final
+``done:true`` NDJSON line for the token counts and the two durations, converting
+Ollama nanoseconds to seconds.
 
 Hard constraints under test:
-  - O(1) tap: ``on_chunk`` parses one small object per chunk and never buffers;
-    non-final / partial / unparseable chunks are ignored (return without state
-    mutation of the done-fields).
+  - A network chunk is not a line: the counts survive any split of the stream,
+    and only an unfinished line is kept. Non-final and unparseable lines are
+    ignored (no change to the done-fields).
   - decode_tps = eval_count / (eval_duration / 1e9);
     prefill_tps = prompt_eval_count / (prompt_eval_duration / 1e9);
     ctx_utilization = prompt_eval_count / injected_num_ctx.
@@ -20,6 +18,8 @@ Hard constraints under test:
 """
 
 from __future__ import annotations
+
+import json
 
 import pytest
 
@@ -102,8 +102,8 @@ def test_partial_and_nonfinal_chunks_are_ignored() -> None:
     assert tap.eval_count is None
     assert tap.decode_tps is None
 
-    # Partial / truncated JSON: swallowed, no exception, no state change.
-    tap.on_chunk(b'{"done":true,"eval_count":1')
+    # A truncated line: swallowed, no exception, no state change.
+    tap.on_chunk(b'{"done":true,"eval_count":1\n')
     assert tap.eval_count is None
 
     # Empty keep-alive chunk: ignored.
@@ -158,3 +158,63 @@ def test_on_complete_response_parses_dict_for_nonstreaming() -> None:
     assert tap.decode_tps == pytest.approx(50.0)
     assert tap.prefill_tps == pytest.approx(64.0)
     assert tap.ctx_utilization == pytest.approx(0.5)
+
+
+# ---------------------------------------------------------------------------
+# Network chunks are not lines (F4)
+# ---------------------------------------------------------------------------
+
+_TOKEN_LINE = json.dumps({"model": "m", "response": "hi", "done": False}).encode() + b"\n"
+_DONE_LINE = json.dumps({
+    "model": "m", "response": "", "done": True, "prompt_eval_count": 11, "eval_count": 22,
+    "eval_duration": 1_000_000_000, "prompt_eval_duration": 500_000_000,
+}).encode() + b"\n"
+
+
+def _counts(chunks: list[bytes]) -> tuple[int | None, int | None]:
+    tap = InferenceTapCollector()
+    for i, chunk in enumerate(chunks):
+        tap.on_chunk(chunk, now=float(i + 1))
+    return tap.prompt_eval_count, tap.eval_count
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [_TOKEN_LINE + _DONE_LINE],
+        [_TOKEN_LINE * 3 + _DONE_LINE],
+        [_TOKEN_LINE, _DONE_LINE[:40], _DONE_LINE[40:]],
+        [_TOKEN_LINE + _DONE_LINE[:1], _DONE_LINE[1:]],
+        [_TOKEN_LINE, _DONE_LINE[:-1]],  # no newline after the last line
+        [_TOKEN_LINE, _DONE_LINE[:-1], b"\n"],
+        [bytes([b]) for b in _TOKEN_LINE + _DONE_LINE],
+        [_TOKEN_LINE.replace(b"\n", b"\r\n") + _DONE_LINE],
+    ],
+)
+def test_counts_survive_any_split_of_the_stream(chunks: list[bytes]) -> None:
+    assert _counts(chunks) == (11, 22)
+
+
+def test_a_character_cut_in_two_does_not_lose_the_counts() -> None:
+    text = json.dumps({"response": "żółć", "done": False}, ensure_ascii=False).encode() + b"\n"
+    stream = text + _DONE_LINE
+    cut = stream.index("ó".encode()) + 1
+    assert _counts([stream[:cut], stream[cut:]]) == (11, 22)
+
+
+def test_a_line_that_never_ends_is_dropped_and_the_next_one_still_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bastion.inference_tap as tap_module
+
+    monkeypatch.setattr(tap_module, "_MAX_LINE_BYTES", 1000)
+    tap = InferenceTapCollector()
+    for _ in range(50):
+        tap.on_chunk(b"x" * 100)
+    assert len(tap._partial) <= 1000
+    tap.on_chunk(b"\n" + _DONE_LINE)
+    assert tap.eval_count == 22
+
+
+def test_control_no_done_line_gives_no_counts() -> None:
+    assert _counts([_TOKEN_LINE, _TOKEN_LINE[:10]]) == (None, None)

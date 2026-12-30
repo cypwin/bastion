@@ -442,29 +442,49 @@ class TestHardwareGateFailMode:
         await mgr.release(r)
 
     @pytest.mark.asyncio
-    async def test_stale_reading_treated_as_miss(self) -> None:
-        """A reading claiming far less free than the ledger uses is a miss."""
-        # degrade_after high so a single stale reading fails CLOSED, not degrades.
-        mgr = _make_manager(hardware_gate_miss_degrade_after=5)
-        # Seed the ledger with 20 GiB allocated (steady-state reserve + commit).
-        with patch("bastion.vram.get_vram_free_gb", AsyncMock(return_value=None)):
-            seed = await mgr.reserve("test:7b", 20 * GIB, is_swap=False)
-            await mgr.commit(seed)
-        assert mgr.allocated_bytes == 20 * GIB
+    @pytest.mark.parametrize("fail_mode", ["closed_on_swap", "open"])
+    @pytest.mark.parametrize("booked_gib", [0, 8, 20])
+    async def test_a_low_reading_refuses_every_time(self, booked_gib: int, fail_mode: str) -> None:
+        """nvidia-smi answered, and there is no room: no number of tries changes that.
 
-        # nvidia-smi reports only 3 GiB free while the ledger says 20 GiB is in
-        # use — implausibly stale (sensor not caught up) → treated as a miss.
-        with patch("bastion.vram.get_vram_free_gb", AsyncMock(return_value=3.0)), \
-             pytest.raises(ValueError, match="BLIND on cold swap"):
-            await mgr.reserve("test:7b", 1 * GIB, is_swap=True)
-        assert mgr._hw_miss_streak == 1
+        A reading below what the ledger had in use counted as "stale". Three of them
+        in a row then let the load through, onto a card another program was filling.
+        """
+        mgr = _make_manager(hardware_gate_miss_degrade_after=3, hardware_gate_fail_mode=fail_mode)
+        mgr._allocated = booked_gib * GIB
+        with patch("bastion.vram.get_vram_free_gb", AsyncMock(return_value=4.0)):
+            for _ in range(5):
+                with pytest.raises(ValueError, match="only 4.0GB free"):
+                    await mgr.reserve("test:7b", 5 * GIB, is_swap=True)
+        assert mgr.hardware_gate_blind is False
+        assert mgr.reserved_bytes == 0
+
+    @pytest.mark.asyncio
+    async def test_a_true_reading_on_a_card_over_half_full_is_believed(self) -> None:
+        """18 of 32 GiB in use leaves 14 free. The old rule compared 14 with 18."""
+        mgr = _make_manager(total_gb=32.0)
+        mgr._allocated = 18 * GIB
+        with patch("bastion.vram.get_vram_free_gb", AsyncMock(return_value=14.0)):
+            r = await mgr.reserve("test:7b", 5 * GIB, is_swap=True)
+        assert mgr.hardware_gate_blind is False
+        assert mgr._hw_miss_streak == 0
+        await mgr.release(r)
+
+    @pytest.mark.asyncio
+    async def test_a_reading_that_lags_an_unload_refuses_until_it_catches_up(self) -> None:
+        mgr = _make_manager()
+        with patch("bastion.vram.get_vram_free_gb", AsyncMock(side_effect=[3.0, 25.0])):
+            with pytest.raises(ValueError, match="only 3.0GB free"):
+                await mgr.reserve("test:7b", 5 * GIB, is_swap=True)
+            r = await mgr.reserve("test:7b", 5 * GIB, is_swap=True)
+        assert mgr.hardware_gate_blind is False
+        await mgr.release(r)
 
     @pytest.mark.asyncio
     async def test_plausible_insufficient_reading_blocks_with_backstop_message(self) -> None:
         """A plausible reading that is genuinely too low blocks via the backstop."""
         mgr = _make_manager(hardware_margin_gb=2.0)
-        # Ledger empty, so 4 GiB free is plausible (not stale), but a 5 GiB model
-        # + 2 GiB margin needs 7 GiB free → backstop refuses.
+        # A 5 GiB model + 2 GiB margin needs 7 GiB free → backstop refuses.
         with patch("bastion.vram.get_vram_free_gb", AsyncMock(return_value=4.0)), \
              pytest.raises(ValueError, match="nvidia-smi backstop"):
             await mgr.reserve("test:7b", 5 * GIB, is_swap=True)

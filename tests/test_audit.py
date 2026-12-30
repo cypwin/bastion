@@ -12,8 +12,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
+
+import pytest
 
 from bastion.audit import (
     EVENT_QUEUE_CHANGE,
@@ -405,3 +409,126 @@ class TestProxyIntegration:
         assert entry["event"] == "request_complete"
         assert entry["details"]["model"] == "mistral-nemo:12b"
         assert entry["details"]["status_code"] == 200
+
+
+class TestFallbackPath:
+    """With its own folder unwritable, the log must not land where others can aim it (F8)."""
+
+    @staticmethod
+    def _logger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[AuditLogger, Path]:
+        shared = tmp_path / "shared-tmp"
+        shared.mkdir(exist_ok=True)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        monkeypatch.setattr("bastion.audit.tempfile.gettempdir", lambda: str(shared))
+        blocker = tmp_path / "blocker"
+        blocker.write_text("a file, so nothing can be created below it")
+        return AuditLogger(log_path=str(blocker / "sub" / "audit.jsonl")), shared
+
+    @staticmethod
+    def _emit(logger: AuditLogger) -> None:
+        logger.emit("probe", {"k": "v"})
+        for handler in logger.logger.handlers:
+            handler.flush()
+
+    def test_events_go_to_a_private_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        logger, shared = self._logger(tmp_path, monkeypatch)
+        self._emit(logger)
+        folder = shared / f"bastion-{os.getuid()}"
+        log = folder / "bastion-audit.jsonl"
+        assert json.loads(log.read_text())["event"] == "probe"
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
+
+    def test_a_planted_link_in_place_of_the_file_is_not_followed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        victim = tmp_path / "victim.txt"
+        victim.write_text("precious\n")
+        victim.chmod(0o644)
+        folder = tmp_path / "shared-tmp" / f"bastion-{os.getuid()}"
+        folder.mkdir(parents=True, mode=0o700)
+        (folder / "bastion-audit.jsonl").symlink_to(victim)
+        logger, _ = self._logger(tmp_path, monkeypatch)
+        self._emit(logger)
+        assert victim.read_text() == "precious\n"
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+        assert isinstance(logger.logger.handlers[0], logging.NullHandler)
+
+    def test_a_planted_link_in_place_of_the_folder_is_not_followed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir(mode=0o700)  # private, so only the link check can refuse it
+        shared = tmp_path / "shared-tmp"
+        shared.mkdir()
+        (shared / f"bastion-{os.getuid()}").symlink_to(elsewhere)
+        logger, _ = self._logger(tmp_path, monkeypatch)
+        self._emit(logger)
+        assert list(elsewhere.iterdir()) == []
+
+    @pytest.mark.parametrize("mode", [0o770, 0o707, 0o777])
+    def test_a_folder_others_can_write_is_not_used(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int,
+    ) -> None:
+        folder = tmp_path / "shared-tmp" / f"bastion-{os.getuid()}"
+        folder.mkdir(parents=True)
+        folder.chmod(mode)
+        logger, _ = self._logger(tmp_path, monkeypatch)
+        self._emit(logger)
+        assert list(folder.iterdir()) == []
+
+    def test_someone_elses_folder_is_not_used(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        folder = tmp_path / "shared-tmp" / f"bastion-{os.getuid()}"
+        folder.mkdir(parents=True, mode=0o700)
+        real = os.getuid()
+        monkeypatch.setattr("bastion.audit._owner", lambda st: real + 1)
+        logger, _ = self._logger(tmp_path, monkeypatch)
+        self._emit(logger)
+        assert list(folder.iterdir()) == []
+
+    @pytest.mark.parametrize("configured_path_works", [True, False])
+    def test_a_host_without_any_temp_folder_still_starts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_path_works: bool,
+    ) -> None:
+        """A read-only container with one data volume, or a full root disk."""
+        def no_temp_folder() -> str:
+            raise FileNotFoundError("No usable temporary directory found")
+
+        monkeypatch.setattr("bastion.audit.tempfile.gettempdir", no_temp_folder)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        blocker = tmp_path / "blocker"
+        blocker.write_text("a file, not a folder")
+        good = tmp_path / "data" / "audit.jsonl"
+        logger = AuditLogger(
+            log_path=str(good if configured_path_works else blocker / "audit.jsonl"),
+        )
+        self._emit(logger)
+        if configured_path_works:
+            assert json.loads(good.read_text())["event"] == "probe"
+        else:
+            assert isinstance(logger.logger.handlers[0], logging.NullHandler)
+
+    def test_control_the_normal_path_is_untouched_by_all_this(self, tmp_path: Path) -> None:
+        """An operator may link their own log elsewhere; only the fallbacks refuse links."""
+        real = tmp_path / "real.jsonl"
+        link = tmp_path / "audit.jsonl"
+        link.symlink_to(real)
+        logger = AuditLogger(log_path=str(link))
+        self._emit(logger)
+        assert json.loads(real.read_text())["event"] == "probe"
+
+    def test_the_log_still_rotates_in_the_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        logger, shared = self._logger(tmp_path, monkeypatch)
+        handler = logger.logger.handlers[0]
+        handler.maxBytes = 200  # type: ignore[attr-defined]
+        for _ in range(6):
+            self._emit(logger)
+        names = sorted(p.name for p in (shared / f"bastion-{os.getuid()}").iterdir())
+        assert names[0] == "bastion-audit.jsonl"
+        assert len(names) > 1

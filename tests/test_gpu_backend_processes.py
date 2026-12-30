@@ -1,6 +1,6 @@
 """Tests for async GPU-process queries (T0-async-prereq).
 
-Covers spec ``docs/design/specs/2026-06-19-observability-expansion.md`` Section
+Covers the observability design, section
 5.3 (the async prerequisite for the process-attribution cluster).
 
 Two GPU-process protocol methods must be async (``asyncio.create_subprocess_exec``,

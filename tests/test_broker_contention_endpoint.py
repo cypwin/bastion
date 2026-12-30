@@ -26,10 +26,11 @@ from bastion.models import (
     GPUExtendedStatus,
 )
 from bastion.server import create_admin_app, create_app
+from tests.routes import routes_of
 
 
 def _route_paths(app) -> set[str]:
-    return {getattr(r, "path", None) for r in app.routes}
+    return set(routes_of(app))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -125,9 +126,39 @@ class TestGpuExtendedEndpointCreateApp:
             "pcie_rx_kb_s",
             "recent_xids",
             "xid_count_since_start",
+            "xid_scan_error",
             "last_polled_at",
         ):
             assert key in body
+
+
+class TestGpuExtendedXidHonesty:
+    """"No GPU errors" and "could not look" must not read the same (F7)."""
+
+    @staticmethod
+    async def _collect(scan_error: str | None, count: int) -> GPUExtendedStatus:
+        import bastion.gpu as gpu
+        from bastion.gpu.stub import StubBackend
+        from bastion.server import _collect_gpu_extended
+
+        backend = StubBackend()
+        backend.xid_scan_error = scan_error  # type: ignore[attr-defined]
+        backend.xid_count_since_start = count  # type: ignore[attr-defined]
+        gpu._backend = backend
+        return await _collect_gpu_extended()
+
+    async def test_an_unreadable_log_gives_no_count(self) -> None:
+        ext = await self._collect("Operation not permitted", 0)
+        assert ext.xid_scan_error == "Operation not permitted"
+        assert ext.xid_count_since_start is None
+
+    async def test_errors_seen_before_the_log_closed_are_still_counted(self) -> None:
+        ext = await self._collect("Operation not permitted", 2)
+        assert ext.xid_count_since_start == 2
+
+    async def test_control_a_clean_log_counts_zero(self) -> None:
+        ext = await self._collect(None, 0)
+        assert (ext.xid_scan_error, ext.xid_count_since_start) == (None, 0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

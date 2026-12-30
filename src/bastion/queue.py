@@ -1,23 +1,26 @@
 """Model-affinity priority queue with aging.
 
 The core scheduling data structure. Groups requests by model, applies
-priority aging to prevent starvation, and provides model-affinity bonuses
-to minimize GPU model swaps.
+priority aging within a model and between the models to load next, and
+provides model-affinity bonuses to minimize GPU model swaps.
 
-Design rationale (from GPU crash investigation):
-  - NVIDIA GPUs can crash after ~60 rapid model load/unload cycles
+Design rationale:
+  - A swap costs a reload, and one machine rebooted hard while models were swapped
+    fast. Why is not known; see docs/crash-prevention.md
   - Model affinity reduces swaps from O(N*M) to O(M) where M = unique models
-  - Priority aging ensures even background batch jobs eventually get served
+  - Priority aging lets a waiting batch job overtake newer, more important ones.
+    It does not take the card from a model that still has work.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import threading
-import time
 from collections import defaultdict
+from collections.abc import Collection
 
-from bastion.models import QueuedRequest, SchedulerConfig
+from bastion.models import QueuedRequest, SchedulerConfig, steady_time
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +94,7 @@ class AffinityQueue:
             # Snapshot the clock once so all comparisons rank against the
             # same reference — preserves FIFO tie-break when requests
             # share submitted_at (see QueuedRequest.effective_priority).
-            now = time.time()
+            now = steady_time()
             best_idx = 0
             best_priority = queue[0].effective_priority(self.config.aging_rate, now=now)
             for i, req in enumerate(queue[1:], 1):
@@ -112,11 +115,13 @@ class AffinityQueue:
     def pick_next(
         self,
         current_model: str | None = None,
+        skip: Collection[str] = (),
     ) -> QueuedRequest | None:
         """Pick the best next request considering model affinity.
 
         If current_model is loaded, requests for that model get an affinity
-        bonus to prefer draining the current queue before swapping.
+        bonus to prefer draining the current queue before swapping. Models in
+        *skip* are passed over; their requests stay queued.
 
         Returns the request but does NOT remove it from the queue.
         Use dequeue_for_model() after deciding to process it.
@@ -127,12 +132,12 @@ class AffinityQueue:
 
             # Snapshot the clock once so cross-model comparisons rank
             # against the same reference — see dequeue_for_model().
-            now = time.time()
+            now = steady_time()
             best: QueuedRequest | None = None
-            best_priority = -1.0
+            best_priority = -math.inf  # any request beats none
 
             for model, queue in self._model_queues.items():
-                if not queue:
+                if not queue or model in skip:
                     continue
 
                 # Affinity bonus for currently loaded model
@@ -170,9 +175,16 @@ class AffinityQueue:
                         return True
             return False
 
+    def remove_model(self, model: str) -> list[QueuedRequest]:
+        """Remove and return every queued request for ``model``."""
+        with self._lock:
+            removed = self._model_queues.pop(model, [])
+            self._total_size -= len(removed)
+            return list(removed)
+
     def sweep_stale(self, max_age_seconds: float) -> list[QueuedRequest]:
         """Remove and return all requests older than max_age_seconds."""
-        now = time.time()
+        now = steady_time()
         swept: list[QueuedRequest] = []
         with self._lock:
             for model in list(self._model_queues.keys()):

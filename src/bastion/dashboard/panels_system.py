@@ -1,6 +1,8 @@
 """System-level dashboard panels: Temperature, Memory, CPU, Network."""
 from __future__ import annotations
 
+from typing import Any
+
 from rich.table import Table
 from rich.text import Text
 
@@ -8,9 +10,18 @@ from bastion.dashboard.helpers import (
     core_char,
     get_rate,
     sparkline,
+    temp_color,
     usage_color,
 )
 from bastion.dashboard.widgets import BastionPanel
+from bastion.programs import REST, Program, cells
+
+# Drawn like the GPU panel, without a "Metric / Value" heading and an inner frame. That
+# is four rows per panel, and the alerts share this column.
+_PLAIN: dict[str, Any] = {"show_header": False, "show_edge": False, "pad_edge": False}
+
+# Where the scale of the network trends ends: a gigabit line.
+_NETWORK_TOP_BYTES_S = 125e6
 
 
 class TemperaturePanel(BastionPanel):
@@ -21,9 +32,10 @@ class TemperaturePanel(BastionPanel):
         cpu_temp: int | None = None,
         nvme_temps: list[int] | None = None,
         gpu_temp: int | None = None,
-        gpu_ceiling_c: int = 85,
+        gpu_ceiling_c: float | None = None,
     ) -> Table:
-        table = Table(title="Temperatures", expand=True, show_header=True)
+        """*gpu_ceiling_c* is the broker's heat limit. Without it the GPU gets no verdict."""
+        table = Table(title="Temperatures", expand=True, **_PLAIN)
         table.add_column("Component", style="cyan")
         table.add_column("Temp", justify="right")
         table.add_column("Status", width=3)
@@ -54,15 +66,8 @@ class TemperaturePanel(BastionPanel):
 
         if gpu_temp is not None:
             has_any = True
-            # Crit at or above profile ceiling; warn within 8\u00b0C below it.
-            crit = gpu_ceiling_c
-            warn = crit - 8
-            if gpu_temp >= crit:
-                style, status = "red bold", "!"
-            elif gpu_temp >= warn:
-                style, status = "yellow bold", "?"
-            else:
-                style, status = "green", "ok"
+            style = temp_color(gpu_temp, gpu_ceiling_c) or "white"
+            status = {"green": "ok", "yellow": "?", "red bold": "!"}.get(style, "")
             table.add_row("GPU", f"[{style}]{gpu_temp}\u00b0C[/]", f"[{style}]{status}[/]")
 
         if not has_any:
@@ -75,7 +80,7 @@ class MemoryPanel(BastionPanel):
     """Displays RAM and swap usage."""
 
     def render_data(self, mem: dict | None = None) -> Table:
-        table = Table(title="Memory", expand=True, show_header=True)
+        table = Table(title="Memory", expand=True, **_PLAIN)
         table.add_column("Metric", style="cyan")
         table.add_column("Value", justify="right")
 
@@ -92,7 +97,7 @@ class MemoryPanel(BastionPanel):
         table.add_row("RAM", f"[{color}]{used:.1f} / {total:.1f} GB ({pct:.0f}%)[/]")
         table.add_row("Available", f"[{color}]{available:.1f} GB[/]")
 
-        swap = mem.get("swap_gb", 0.0)
+        swap = mem.get("swap_used_gb", 0.0)
         if swap > 0.01:
             swap_total = mem.get("swap_total_gb", 0.0)
             swap_pct = (swap / swap_total * 100) if swap_total > 0 else 0.0
@@ -105,22 +110,24 @@ class MemoryPanel(BastionPanel):
 
 
 class CPUPanel(BastionPanel):
-    """Displays CPU usage, load average, frequency, per-core map, and top processes."""
+    """Displays CPU usage, load average, frequency, per-core map, and the top programs."""
+
+    _MOST_PROGRAMS = 5
 
     def render_data(
         self,
         cpu_data: dict,
         cpu_history: list[float] | None = None,
-        processes: list[dict] | None = None,
+        programs: list[Program] | None = None,
     ) -> Table:
-        table = Table(title="CPU / Processes", expand=True, show_header=True)
+        table = Table(title=Text("CPU / Programs  [c] for all"), expand=True, **_PLAIN)
         table.add_column("Metric", style="cyan")
-        table.add_column("Value", justify="right")
+        table.add_column("Value", justify="right", ratio=1)
 
         # Overall CPU %
         overall = cpu_data.get("overall_pct", 0.0)
         color = usage_color(overall)
-        trend = f" {sparkline(cpu_history)}" if cpu_history else ""
+        trend = f" {sparkline(cpu_history, 100.0, width=self.trend_width)}" if cpu_history else ""
         table.add_row("CPU", f"[{color}]{overall:.1f}%[/]{trend}")
 
         # Load average
@@ -142,16 +149,18 @@ class CPUPanel(BastionPanel):
                 cores_text.append(ch, style=style)
             table.add_row("Cores", cores_text)
 
-        # Top processes
-        if processes:
-            table.add_row("", "")  # spacer
-            for proc in processes[:6]:
-                name = proc.get("name", "?")
-                cpu_pct = proc.get("cpu_pct", 0.0)
-                mem_mb = proc.get("mem_mb", 0.0)
-                table.add_row(
-                    f"  {name}", f"{cpu_pct:5.1f}%  {mem_mb:6.0f}MB"
-                )
+        # The top programs. Until there are two readings nobody has a rate, and a list in
+        # any order would look like one.
+        busiest = [one for one in programs or [] if one.cores is not None and one.name != REST]
+        longest = 12 if self.is_narrow else 18
+        for one in busiest[: self._MOST_PROGRAMS]:
+            name, who, cores, ram, _card, _time = cells(one)
+            if len(name) > longest:
+                name = name[: longest - 1] + "\u2026"
+            figures = f"{cores} cores  {ram:>8}  {who:>9}"
+            if self.is_narrow:
+                figures = f"{cores} cores {ram:>7}"
+            table.add_row(Text(f"  {name}"), figures)  # Text: a name may read as markup
 
         return table
 
@@ -165,22 +174,25 @@ class NetworkPanel(BastionPanel):
         recv_history: list[float] | None = None,
         sent_history: list[float] | None = None,
     ) -> Table:
-        table = Table(title="Network", expand=True, show_header=True)
+        table = Table(title="Network", expand=True, **_PLAIN)
         table.add_column("Metric", style="cyan")
         table.add_column("Value", justify="right")
 
         # Download rate
         recv_rate = net_data.get("recv_bytes_sec", 0.0)
-        recv_trend = f" {sparkline(recv_history)}" if recv_history else ""
+        width = self.trend_width
+        recv = sparkline(recv_history or [], _NETWORK_TOP_BYTES_S, width=width)
+        recv_trend = f" {recv}" if recv else ""
         table.add_row(
             "Down", f"[green]{get_rate(recv_rate)}[/]{recv_trend}"
         )
 
         # Upload rate
         sent_rate = net_data.get("sent_bytes_sec", 0.0)
-        sent_trend = f" {sparkline(sent_history)}" if sent_history else ""
+        sent = sparkline(sent_history or [], _NETWORK_TOP_BYTES_S, width=width)
+        sent_trend = f" {sent}" if sent else ""
         table.add_row(
-            "Up", f"[yellow]{get_rate(sent_rate)}[/]{sent_trend}"
+            "Up", f"[green]{get_rate(sent_rate)}[/]{sent_trend}"
         )
 
         # Totals
@@ -189,128 +201,5 @@ class NetworkPanel(BastionPanel):
         recv_gb = total_recv / (1024 * 1024 * 1024)
         sent_gb = total_sent / (1024 * 1024 * 1024)
         table.add_row("Total D/U", f"{recv_gb:.2f} / {sent_gb:.2f} GB")
-
-        return table
-
-
-class ContentionPanel(BastionPanel):
-    """Host-pressure panel: PSI, swap rate, block-device IO, CPU power, OOM.
-
-    A host/system-level panel (peer to MemoryPanel/NetworkPanel, spec 5.3) that
-    renders the ``ContentionSnapshot`` (spec 4.4) served by ``/broker/contention``.
-    Per ADR-005 it is a direct dict-accessor: ``render_data`` takes the plain
-    ``model_dump()`` dict and tolerates a ``None`` / partial / all-``None``
-    payload without crashing — every leg is independently guarded so the no-PSI
-    container / no-powercap / non-NVMe host (all ``None``/``[]``) renders cleanly
-    and never shows a misleading ``0`` row.
-    """
-
-    # Block-device cap so a many-drive host cannot make the panel unbounded.
-    _MAX_DEVICE_ROWS = 6
-
-    def render_data(
-        self,
-        contention: dict | None = None,
-        psi_io_full_warn_pct: float = 5.0,
-        psi_io_full_crit_pct: float = 25.0,
-    ) -> Table:
-        table = Table(title="Contention", expand=True, show_header=True)
-        table.add_column("Signal", style="cyan")
-        table.add_column("Value", justify="right")
-        table.add_column("St", width=3)
-
-        if not contention:
-            table.add_row("[dim]no data[/]", "", "")
-            return table
-
-        has_any = False
-
-        # ── PSI (some/full avg10) — io is the most load-bearing leg ──────
-        def _psi_row(label: str, value: float | None, warn: float, crit: float) -> None:
-            nonlocal has_any
-            if value is None:
-                return
-            has_any = True
-            if value >= crit:
-                style, st = "red bold", "!"
-            elif value >= warn:
-                style, st = "yellow", "?"
-            else:
-                style, st = "green", "ok"
-            table.add_row(label, f"[{style}]{value:.1f}[/]", f"[{style}]{st}[/]")
-
-        _psi_row(
-            "PSI io some",
-            contention.get("psi_io_some_avg10"),
-            psi_io_full_warn_pct,
-            psi_io_full_crit_pct,
-        )
-        _psi_row(
-            "PSI io full",
-            contention.get("psi_io_full_avg10"),
-            psi_io_full_warn_pct,
-            psi_io_full_crit_pct,
-        )
-        _psi_row("PSI cpu some", contention.get("psi_cpu_some_avg10"), 20.0, 60.0)
-        _psi_row("PSI mem some", contention.get("psi_mem_some_avg10"), 20.0, 60.0)
-
-        # ── Swap in/out rate (MB/s): yellow > 0.1, red > 5 ───────────────
-        def _swap_row(label: str, value: float | None) -> None:
-            nonlocal has_any
-            if value is None:
-                return
-            has_any = True
-            if value > 5.0:
-                style, st = "red bold", "!"
-            elif value > 0.1:
-                style, st = "yellow", "?"
-            else:
-                style, st = "green", "ok"
-            table.add_row(label, f"[{style}]{value:.1f} MB/s[/]", f"[{style}]{st}[/]")
-
-        _swap_row("Swap in", contention.get("swap_in_rate_mb_s"))
-        _swap_row("Swap out", contention.get("swap_out_rate_mb_s"))
-
-        # ── Block-device util% + await (red > 80, yellow > 50) ───────────
-        devices = contention.get("block_devices") or []
-        for dev in devices[: self._MAX_DEVICE_ROWS]:
-            has_any = True
-            util = dev.get("util_pct", 0.0) or 0.0
-            if util > 80.0:
-                style, st = "red bold", "!"
-            elif util > 50.0:
-                style, st = "yellow", "?"
-            else:
-                style, st = "green", "ok"
-            write_await = dev.get("write_await_ms")
-            await_txt = f" w{write_await:.0f}ms" if write_await is not None else ""
-            name = dev.get("device", "?")
-            table.add_row(
-                name, f"[{style}]{util:.0f}%[/]{await_txt}", f"[{style}]{st}[/]"
-            )
-        if len(devices) > self._MAX_DEVICE_ROWS:
-            extra = len(devices) - self._MAX_DEVICE_ROWS
-            table.add_row(f"[dim]... {extra} more[/]", "", "")
-
-        # ── CPU package power (host RAPL, Intel or AMD) ──────────────────
-        cpu_w = contention.get("cpu_package_watts")
-        if cpu_w is not None:
-            has_any = True
-            table.add_row("CPU pkg", f"{cpu_w:.1f} W", "")
-
-        # ── OOM kills: red row when the rate is positive ─────────────────
-        oom_rate = contention.get("oom_kill_rate")
-        oom_total = contention.get("oom_kill_total")
-        if oom_rate is not None and oom_rate > 0:
-            has_any = True
-            table.add_row(
-                "OOM kills", f"[red bold]{oom_total}[/]", "[red bold]![/]"
-            )
-        elif oom_total is not None:
-            has_any = True
-            table.add_row("OOM kills", f"[green]{oom_total}[/]", "[green]ok[/]")
-
-        if not has_any:
-            table.add_row("[dim](no pressure data)[/]", "", "")
 
         return table

@@ -185,6 +185,7 @@ class _MockStreamResponse:
 
     def __init__(self, aiter_fn: Callable) -> None:
         self.status_code = 200
+        self.headers: dict[str, str] = {}
         self._aiter_fn = aiter_fn
 
     def aiter_bytes(self) -> AsyncGenerator[bytes, None]:
@@ -208,7 +209,8 @@ class _MockFastAPIRequest:
     ) -> None:
         self.url = type("URL", (), {"path": path})()
         self._body = body_bytes
-        self.headers = headers or {}
+        self.headers = {**(headers or {}), "content-length": str(len(body_bytes))}
+        self.scope: dict = {}
         self.method = method
 
     async def body(self) -> bytes:

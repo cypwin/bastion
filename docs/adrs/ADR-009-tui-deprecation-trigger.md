@@ -1,26 +1,31 @@
 # ADR-009: TUI deprecation trigger — session-count-driven, threshold-gated, multi-signal confirmation
 
-**Status:** Accepted (long-horizon; v0.5+ instrumentation, deprecation no earlier than v0.7)
+**Status:** Never built. Accepted on 2026-05-19 (long-horizon; v0.5+ instrumentation, deprecation no earlier than v0.7)
 **Date:** 2026-05-19
 **Deciders:** BASTION maintainer
 **Related:** ADR-005 (BastionPanel contract — TUI lock-in for v0.4), ADR-007 (MCP adapter — first non-TUI surface)
 
+> **Status on 24 December 2026: the terminal dashboard stays, and nothing here was built.**
+> BASTION does not count how often the dashboard is started: there is no `tui_session_start`
+> event, no `bastion audit` command and no survey. So the condition below can't be met, and
+> 0.7 drops nothing. The MCP adapter it compares with was never built either. Of the open
+> work it sorts, the confirmation window and the help window exist today. The theme for
+> colour-blind users doesn't.
+>
+> For a new reader: "TUI" is the dashboard in the terminal. This record asked what evidence
+> would justify dropping it one day. The [index](README.md#words-in-the-older-records)
+> explains "Vision C" and "Vision D".
+
 ## Context
 
-The Textual TUI dashboard is the only operator surface today. The design direction layers Vision D (MCP adapter) on top of Vision C (Grafana) and identifies that TUI deprecation, if it happens, comes through *usage erosion* not *strategic deprecation*. One design concern (2026-05-19) was:
+The Textual TUI dashboard is the only operator surface today. The design direction layers Vision D (MCP adapter) on top of Vision C (Grafana) and identifies that TUI deprecation, if it happens, comes through *usage erosion* not *strategic deprecation*. Two points came up in the design review (2026-05-19). None of the arguments rested on evidence: no user research, no issue tracker, no logs. And someone who has to deal with a stalled machine at night wants figures on a screen, not a chat.
 
-> *"None of these arguments produces evidence from user research, issue trackers, or operator logs proving which pain is sharpest."*
+Together they mean: the TUI has a durable niche (incident response, SSH-only contexts) that MCP adapter (Vision D) and Grafana (Vision C) do NOT replace. TUI deprecation is therefore a **future-state-conditional** decision, not a planned milestone.
 
-From an operational view:
+The design review also sorted the open work on the dashboard by whether it would outlast the TUI:
 
-> *"At 3am with a stalled embedding pipeline and a GPU thrashing into swap, I do not want a chat widget."*
-
-Combined message: the TUI has a durable niche (incident response, SSH-only contexts) that MCP adapter (Vision D) and Grafana (Vision C) do NOT replace. TUI deprecation is therefore a **future-state-conditional** decision, not a planned milestone.
-
-The design review also triaged Phase C-D polish backlog items against TUI deprecation risk:
-
-- **Ship anyway:** env-var layer (C-D-04), deuteranopia theme (C-D-05) — these survive deprecation.
-- **Defer:** ConfirmActionModal (C-D-01), HelpModal glossary (C-D-02), --bell (C-D-06) — these sink with TUI deprecation.
+- **Ship anyway:** settings through environment variables, a theme for colour-blind users — these survive deprecation.
+- **Defer:** ConfirmActionModal, HelpModal glossary, a `--bell` option — these sink with TUI deprecation.
 
 This triage assumes there IS a deprecation trigger. This ADR specifies it.
 
@@ -61,8 +66,8 @@ Specifically:
 
 **Accepted:**
 
-- C-D-04 (env-var layer) and C-D-05 (deuteranopia theme) ship in v0.5 alongside MCP adapter — they survive deprecation, so the work is durable.
-- C-D-01 (ConfirmActionModal), C-D-02 (HelpModal glossary), C-D-06 (--bell) are deferred to "open-issue-but-low-priority" status — they're not removed from the backlog, just unprioritized until the trigger conditions are clearly NOT met.
+- The environment variables and the colour-blind theme ship in v0.5 alongside MCP adapter — they survive deprecation, so the work is durable.
+- ConfirmActionModal, the HelpModal glossary and `--bell` are deferred to "open-issue-but-low-priority" status — they're not removed from the backlog, just unprioritized until the trigger conditions are clearly NOT met.
 - Instrumentation overhead is small: one audit_event per TUI launch. Privacy-preserving (no command captures, just session-start).
 - The trigger is hard to game. All three signals come from different populations (telemetry / maintainer effort / operator opinion). A single bad-faith signal cannot tip the decision.
 
@@ -80,7 +85,7 @@ This ADR is reopened when any of:
 
 ## Alternatives Considered
 
-**No deprecation trigger — TUI is permanent (rejected — open-ended maintenance commitment).** Locks BASTION into supporting three surfaces forever. The design review noted "None of these arguments produces evidence" — but the response is NOT "lock in everything"; it is "instrument and let evidence drive."
+**No deprecation trigger — TUI is permanent (rejected — open-ended maintenance commitment).** Locks BASTION into supporting three surfaces forever. The design review found no evidence behind the arguments. The answer to that is to collect some, not to keep everything.
 
 **Telemetry-only trigger (rejected — single-signal fragility).** TUI sessions could drop because of a transient outage in the AI-client landscape, or because the operator population shifts to a different workflow temporarily. Pairing telemetry with maintenance-debt OR operator-survey signal confirms the trend isn't an artifact.
 
@@ -106,7 +111,7 @@ Privacy: `tui_session_start` events stay local in BASTION's audit log. No teleme
 
 ## References
 
-- Phase C-D triage rationale — which polish items survive vs. sink with TUI deprecation (see Context).
+- Which open work on the dashboard would outlast the TUI, and which would not (see Context).
 - The durable-TUI-niche argument (incident response, SSH-only contexts) — see Context.
 - The evidence-based decision pattern — instrument signals and let evidence drive deprecation.
 - ADR-005 (BastionPanel direct-accessor contract) — locks panel data shape during the TUI lifetime; ADR-005 gating event #1 ("third operational surface") aligns with this ADR's revisit trigger #3.
@@ -116,7 +121,7 @@ Privacy: `tui_session_start` events stay local in BASTION's audit log. No teleme
 
 ## Addendum — 2026-06-19: observability expansion as the TUI-instrumentation baseline reference
 
-The 2026-06-19 **inference-correlated observatory** expansion (the observability-expansion design spec, rev. 3; Phases 1–4) lands a large block of new TUI surface — three new panels (`ContentionPanel`, `ProcessAttributionPanel`, `CorrelationPanel`) plus extended rows on existing panels (GPU clocks/throttle/PCIe/mem-junction, RiskIndex bar, thermal-coupling, stall-reason enrichment). For the purposes of this ADR, that expansion is the **TUI-instrumentation baseline reference**: the population of TUI panels against which future `tui_session_start` telemetry (this ADR's signal *a*) is interpreted.
+The 2026-06-19 **inference-correlated observatory** expansion (the observability-expansion design spec, rev. 3; Phases 1–4) lands a large block of new TUI surface — two new panels (`ProcessAttributionPanel`, `CorrelationPanel`; a third, `ContentionPanel`, never reached the screen and was removed in December 2026) plus extended rows on existing panels (GPU clocks/throttle/PCIe/mem-junction, RiskIndex bar, thermal-coupling, stall-reason enrichment). For the purposes of this ADR, that expansion is the **TUI-instrumentation baseline reference**: the population of TUI panels against which future `tui_session_start` telemetry (this ADR's signal *a*) is interpreted.
 
 Three points are fixed here so the deprecation-trigger evidence stays well-defined as the TUI grows:
 

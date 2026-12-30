@@ -1,8 +1,8 @@
 """Admin-app (two-port mode) copies of /broker/latency, /broker/catalog,
 and /broker/version.
 
-create_admin_app() registers its own copies of these handlers; until S130
-only the create_app() copies were tested, so a drift or breakage in the
+create_admin_app() registers its own copies of these handlers. With
+only the create_app() copies tested, a drift or breakage in the
 admin-port duplicates would not fail the suite. These tests exercise the
 duplicated handler bodies over HTTP.
 """

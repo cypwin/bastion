@@ -21,12 +21,13 @@ Metrics exposed:
   - bastion_a2a_task_queue_wait_seconds: A2A queue wait time
   - bastion_llm_time_to_first_token_seconds: Streaming quality (TTFT)
   - bastion_a2a_tasks_active: Current active A2A task count by state
-  - bastion_a2a_queue_depth: A2A queue depth per skill/model
 
 Label cardinality management:
   Tier 1 (always safe): skill (5-20), model (5-50), state (bounded enum),
                          error_code (bounded set), method (bounded set)
   Never use: task_id, request_id, context_id (unbounded cardinality)
+  A value a client can make up never becomes a label: a model has to be declared
+  or installed (know_models), or it is counted as "other".
 
 Usage:
     from bastion.metrics import (
@@ -52,7 +53,10 @@ Usage:
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Mapping
 from typing import Any
+
+from bastion.modelname import canonical_model_name, model_key
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +75,7 @@ except ImportError:
     PROMETHEUS_AVAILABLE = False
     logger.warning(
         "prometheus-client not installed — metrics will be no-ops. "
-        "Install with: pip install bastion-broker[metrics]"
+        'Install with: pip install "bastion-broker[metrics]"'
     )
 
     # No-op stubs that match the prometheus_client API
@@ -112,6 +116,45 @@ except ImportError:
         return b""
 
     CONTENT_TYPE_LATEST = "text/plain; version=0.0.4; charset=utf-8"
+
+
+# ---------------------------------------------------------------------------
+# Label values
+# ---------------------------------------------------------------------------
+
+# What every value outside the known ones is counted under. Clients choose model
+# names, paths and agent ids, and each new label value is a series that stays in
+# memory, and in every scrape, until the broker restarts.
+OTHER = "other"
+_NO_MODEL = frozenset({"none", "_none"})
+_model_labels: dict[str, str] = {}
+
+# Agent ids are nobody's list but the clients' own, so the first ones get a name.
+_MAX_AGENT_LABELS = 50
+_agent_labels: set[str] = set()
+
+# The models whose queue has been reported, so that an empty one can be set to 0.
+_queued_labels: set[str] = set()
+
+
+def know_models(names: Iterable[str]) -> None:
+    """Let these models have a label of their own: the declared and the installed ones."""
+    for name in names:
+        _model_labels.setdefault(model_key(name), canonical_model_name(name))
+
+
+def _model_label(name: object) -> str:
+    """The model's name when the broker knows it, else ``other``."""
+    if not isinstance(name, str):
+        return OTHER
+    return name if name in _NO_MODEL else _model_labels.get(model_key(name), OTHER)
+
+
+def _agent_label(agent_id: str) -> str:
+    """The agent's id for the first ones seen, else ``other``."""
+    if len(_agent_labels) < _MAX_AGENT_LABELS:
+        _agent_labels.add(agent_id)
+    return agent_id if agent_id in _agent_labels else OTHER
 
 
 # ---------------------------------------------------------------------------
@@ -259,8 +302,8 @@ VRAM_LEDGER_DRIFT_MB = Gauge(
 # Composite forward-looking RiskIndex (spec 6.4). Pure gauge, NO labels.
 RISK_INDEX = Gauge(
     "bastion_risk_index",
-    "Composite forward-looking risk score in [0, 1] (higher = closer to a "
-    "VRAM/thermal/swap/thrashing crash)",
+    "Composite forward-looking risk score in [0, 1] (higher = closer to "
+    "the memory, heat, swap and thrashing limits)",
 )
 
 # Rising-edge counter for the dominant RiskIndex factor each tick. The single
@@ -312,6 +355,12 @@ SWAP_BRAKE_STATE = Gauge(
     "Current swap-brake state, severity-ascending (0=closed 1=throttled 2=half_open 3=open)",
 )
 
+# Current strain-governor rung (ADR-012), severity-ascending. Pure gauge.
+STRAIN_GOVERNOR_STATE = Gauge(
+    "bastion_strain_governor_state",
+    "Current GPU strain-governor rung (0=normal 1=pace 2=cooldown)",
+)
+
 # Rising-edge counter: incremented each time the brake transitions into the
 # engaged (blocking) state. Label-less by design.
 SWAP_BRAKE_ENGAGED_TOTAL = Counter(
@@ -341,12 +390,13 @@ PINNED_VRAM_GB = Gauge(
     labelnames=["gpu_index"],
 )
 
-# Rising-edge counter: incremented when the hardware safety gate cannot read
-# GPU telemetry (StubBackend / non-NVIDIA / nvidia-smi failure) and is therefore
-# "blind". Label-less by design.
+# Counts how often BASTION gave up the check of the card's free memory and went on
+# without it: once per outage, not once per load. A load that is refused because the
+# card can't be read does not count. Label-less by design.
 HARDWARE_GATE_BLIND_TOTAL = Counter(
     "bastion_hardware_gate_blind_total",
-    "Cumulative count of hardware-gate evaluations made while blind to GPU telemetry",
+    "How often BASTION went on loading models without a reading of the card's free memory, "
+    "once per outage",
 )
 
 # Instantaneous GPU power draw in watts. Pure gauge.
@@ -412,13 +462,6 @@ A2A_TASKS_ACTIVE = Gauge(
     labelnames=["state"],
 )
 
-# A2A queue depth per skill/model
-A2A_QUEUE_DEPTH = Gauge(
-    "bastion_a2a_queue_depth",
-    "A2A task queue depth per skill and model",
-    labelnames=["skill", "model"],
-)
-
 
 # ---------------------------------------------------------------------------
 # Helper functions
@@ -455,7 +498,7 @@ def record_request(
     if model:
         REQUEST_DURATION.labels(
             endpoint=endpoint,
-            model=model,
+            model=_model_label(model),
             tier=tier,
         ).observe(duration)
 
@@ -476,7 +519,9 @@ def record_queue_wait(model: str, priority: str, wait_seconds: float) -> None:
     wait_seconds : float
         Time from enqueue to dispatch.
     """
-    REQUEST_QUEUE_WAIT.labels(priority=priority, model=model).observe(wait_seconds)
+    REQUEST_QUEUE_WAIT.labels(
+        priority=priority, model=_model_label(model),
+    ).observe(wait_seconds)
 
 
 def update_queue_depth(model: str, depth: int) -> None:
@@ -489,7 +534,22 @@ def update_queue_depth(model: str, depth: int) -> None:
     depth : int
         Number of requests waiting for this model.
     """
-    QUEUE_DEPTH.labels(model=model).set(depth)
+    QUEUE_DEPTH.labels(model=_model_label(model)).set(depth)
+
+
+def update_queue_depths(by_model: Mapping[str, int]) -> None:
+    """Set the queue depth of every model that has requests waiting.
+
+    A model that is no longer in *by_model* goes back to 0. Left out, it would show
+    its last queue for as long as the broker runs.
+    """
+    depths = dict.fromkeys(_queued_labels, 0)
+    for model, depth in by_model.items():
+        label = _model_label(model)
+        depths[label] = depths.get(label, 0) + depth
+    _queued_labels.update(depths)
+    for label, depth in depths.items():
+        update_queue_depth(label, depth)
 
 
 def record_model_swap(
@@ -512,8 +572,8 @@ def record_model_swap(
         Why the swap happened. Bounded enum to cap cardinality.
     """
     MODEL_SWAP_TOTAL.labels(
-        from_model=from_model or "_none",
-        to_model=to_model,
+        from_model=_model_label(from_model or "_none"),
+        to_model=_model_label(to_model),
         reason=reason,
     ).inc()
 
@@ -555,11 +615,10 @@ def record_thrashing_verdict(agent_id: str, verdict: str) -> None:
     """Record a thrashing detector verdict for an agent.
 
     Vision C schema-frozen metric. The ``verdict`` enum is one of ``WARNED``,
-    ``HALTED``. The ``agent_id`` MUST be a registered agent name OR a source
-    IP truncated to /24 prefix — NEVER a task UUID. See Risk R3 in the
-    Vision C plan: task-UUID values would unbound the label cardinality and
-    OOM Prometheus. Enforcement is the caller's responsibility; this helper
-    accepts whatever string it is given.
+    ``HALTED``. The ``agent_id`` should be an agent's lasting name, never a
+    task's id: it comes from a client's header, so only the first
+    ``_MAX_AGENT_LABELS`` get a series of their own and the rest are counted
+    as ``other``.
 
     Parameters
     ----------
@@ -569,7 +628,7 @@ def record_thrashing_verdict(agent_id: str, verdict: str) -> None:
         Detector verdict ("WARNED" or "HALTED").
     """
     THRASHING_DETECTOR_HALT_TOTAL.labels(
-        agent_id=agent_id,
+        agent_id=_agent_label(agent_id),
         verdict=verdict,
     ).inc()
 
@@ -608,7 +667,7 @@ def record_model_swap_duration(model: str, duration: float) -> None:
     duration : float
         Swap duration in seconds.
     """
-    MODEL_SWAP_DURATION.labels(model=model).observe(duration)
+    MODEL_SWAP_DURATION.labels(model=_model_label(model)).observe(duration)
 
 
 # ---------------------------------------------------------------------------
@@ -626,6 +685,18 @@ def update_swap_brake_state(state: float) -> None:
         itself stays on the JSON / TUI surfaces only.
     """
     SWAP_BRAKE_STATE.set(state)
+
+
+def update_strain_governor_state(level: float) -> None:
+    """Update the strain-governor rung gauge (ADR-012).
+
+    Parameters
+    ----------
+    level : float
+        Numeric rung (0=normal, 1=pace, 2=cooldown). The human-readable name
+        stays on the JSON / TUI surfaces only.
+    """
+    STRAIN_GOVERNOR_STATE.set(level)
 
 
 def record_swap_brake_engaged() -> None:
@@ -672,10 +743,9 @@ def update_pinned_vram_gb(gpu_index: str, gb: float) -> None:
 
 
 def record_hardware_gate_blind() -> None:
-    """Record a hardware-gate evaluation made while blind to GPU telemetry.
+    """Record that loads go on without the check of the card's free memory.
 
-    Incremented when the hardware safety gate cannot read GPU telemetry
-    (StubBackend / non-NVIDIA / nvidia-smi failure). Label-less by design.
+    Called once per outage, when BASTION stops refusing loads for want of a reading.
     """
     HARDWARE_GATE_BLIND_TOTAL.inc()
 
@@ -854,7 +924,9 @@ def observe_a2a_task_duration(
     duration : float
         Total task duration in seconds (updated_at - created_at).
     """
-    A2A_TASK_DURATION.labels(skill=skill, model=model, state=state).observe(duration)
+    A2A_TASK_DURATION.labels(
+        skill=skill, model=_model_label(model), state=state,
+    ).observe(duration)
 
 
 def observe_a2a_queue_wait(skill: str, model: str, wait_seconds: float) -> None:
@@ -869,7 +941,9 @@ def observe_a2a_queue_wait(skill: str, model: str, wait_seconds: float) -> None:
     wait_seconds : float
         Time from task creation to working state.
     """
-    A2A_TASK_QUEUE_WAIT.labels(skill=skill, model=model).observe(wait_seconds)
+    A2A_TASK_QUEUE_WAIT.labels(
+        skill=skill, model=_model_label(model),
+    ).observe(wait_seconds)
 
 
 def observe_llm_ttft(model: str, ttft_seconds: float) -> None:
@@ -882,7 +956,7 @@ def observe_llm_ttft(model: str, ttft_seconds: float) -> None:
     ttft_seconds : float
         Time from request dispatch to first token received.
     """
-    LLM_TIME_TO_FIRST_TOKEN.labels(model=model).observe(ttft_seconds)
+    LLM_TIME_TO_FIRST_TOKEN.labels(model=_model_label(model)).observe(ttft_seconds)
 
 
 def update_a2a_tasks_active(state: str, count: int) -> None:
@@ -896,21 +970,6 @@ def update_a2a_tasks_active(state: str, count: int) -> None:
         Current number of tasks in this state.
     """
     A2A_TASKS_ACTIVE.labels(state=state).set(count)
-
-
-def update_a2a_queue_depth(skill: str, model: str, depth: int) -> None:
-    """Set the A2A queue depth for a skill/model combination.
-
-    Parameters
-    ----------
-    skill : str
-        Skill identifier.
-    model : str
-        Model name.
-    depth : int
-        Number of tasks waiting.
-    """
-    A2A_QUEUE_DEPTH.labels(skill=skill, model=model).set(depth)
 
 
 def get_metrics_text() -> bytes:
@@ -961,11 +1020,11 @@ __all__ = [
     "A2A_TASK_QUEUE_WAIT",
     "LLM_TIME_TO_FIRST_TOKEN",
     "A2A_TASKS_ACTIVE",
-    "A2A_QUEUE_DEPTH",
     # Existing helpers
     "record_request",
     "record_queue_wait",
     "update_queue_depth",
+    "update_queue_depths",
     "record_model_swap",
     "record_model_swap_duration",
     "record_cooldown_wait",
@@ -1001,6 +1060,5 @@ __all__ = [
     "observe_a2a_queue_wait",
     "observe_llm_ttft",
     "update_a2a_tasks_active",
-    "update_a2a_queue_depth",
     "get_metrics_text",
 ]

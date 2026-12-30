@@ -2,8 +2,46 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import os
+import sys
+from pathlib import Path
 
 import httpx
+
+API_KEY_VARIABLE = "BASTION_API_KEY"
+
+
+def add_key_options(parser: argparse.ArgumentParser) -> None:
+    """The ways to name the broker's key, the same for the dashboard and ``diagnose``."""
+    parser.add_argument(
+        "--api-key-file",
+        type=Path,
+        metavar="FILE",
+        help="Read the broker's key from this file, such as ~/.config/bastion/token",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="The key itself. Every user of this machine can read it in the process list, "
+        f"so prefer --api-key-file or the variable {API_KEY_VARIABLE}",
+    )
+
+
+def chosen_key(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str | None:
+    """The key from the command line, else from the environment, else ``None``."""
+    if args.api_key:
+        return str(args.api_key)
+    if args.api_key_file is None:
+        return os.environ.get(API_KEY_VARIABLE, "").strip() or None
+    try:
+        key = args.api_key_file.expanduser().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = getattr(exc, "strerror", None) or "it is not a text file"
+        parser.error(f"can't read the key from {args.api_key_file}: {reason}")
+    if not key:
+        parser.error(f"there is no key in {args.api_key_file}")
+    return key
 
 
 def _detect_admin_url(base_url: str) -> str:
@@ -23,7 +61,7 @@ def _detect_admin_url(base_url: str) -> str:
 
     for url in candidates:
         try:
-            resp = httpx.get(f"{url.rstrip('/')}/broker/health", timeout=3.0)
+            resp = httpx.get(f"{url.rstrip('/')}/broker/health", timeout=3.0, trust_env=False)
             if resp.status_code < 500:
                 return url
         except Exception:
@@ -54,11 +92,7 @@ def main(argv: list[str] | None = None) -> None:
         default=2.0,
         help="Refresh interval in seconds (default: 2.0)",
     )
-    parser.add_argument(
-        "--api-key",
-        default=None,
-        help="API key for authenticated endpoints",
-    )
+    add_key_options(parser)
     parser.add_argument(
         "--layout",
         choices=["compact", "standard", "full"],
@@ -82,12 +116,16 @@ def main(argv: list[str] | None = None) -> None:
         dest="auto_fan",
         action="store_false",
         help="Start with the CPU-triggered GPU fan curve disabled. It is on by "
-        "default, and is a no-op unless fan control is actually available "
-        "(source install + nvidia-settings + X11 + sudo NOPASSWD or Coolbits). "
+        "default, but does nothing unless you set up fan control: with the fan "
+        "helper, or with BASTION_FAN_CONTROL=direct on older drivers. "
         "Toggle it any time with [f].",
     )
 
     args = parser.parse_args(argv)
+    if importlib.util.find_spec("textual") is None:
+        parser.exit(1, "The dashboard needs one more package. Install it with: "
+                    'pip install "bastion-broker[dashboard]"\n')
+    api_key = chosen_key(parser, args)
 
     # Apply sparkline/history overrides before importing app
     if args.sparkline_width is not None:
@@ -105,11 +143,18 @@ def main(argv: list[str] | None = None) -> None:
     app = BastionDashboard(
         url=url,
         interval=args.interval,
-        api_key=args.api_key,
+        api_key=api_key,
         layout_mode=args.layout,
         auto_fan=args.auto_fan,
+        proxy_url=args.url,
     )
-    app.run()
+    try:
+        app.run()
+    finally:
+        # Normally done on quit already; this also covers a crash of the app.
+        unreleased = app.release_fan()
+        if unreleased:
+            print(unreleased, file=sys.stderr)
 
 
 if __name__ == "__main__":

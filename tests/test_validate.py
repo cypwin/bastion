@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from bastion.models import GPUConfig, GPUReading, GPUStatus
 from bastion.validate import (
     CheckResult,
     CheckStatus,
@@ -14,6 +16,8 @@ from bastion.validate import (
     check_ollama,
     check_port,
     check_python_version,
+    compute_exit_code,
+    format_results,
     run_all_checks,
 )
 
@@ -116,6 +120,91 @@ class TestCheckConfig:
         assert "init-config" in result.message
 
 
+    def test_the_file_given_with_config_is_the_one_checked(self, tmp_path: Path) -> None:
+        good, bad = tmp_path / "good.yaml", tmp_path / "bad.yaml"
+        good.write_text("server:\n  port: 11434\n")
+        bad.write_text("server: [unclosed\n")
+        with patch("bastion.validate._find_config_path", return_value=good):
+            broken = check_config(bad)
+            assert broken.status == CheckStatus.FAIL
+            assert str(bad) in broken.message
+            assert check_config(good).status == CheckStatus.PASS
+            assert check_config().status == CheckStatus.PASS
+
+    @pytest.mark.parametrize(
+        "text", ["gpu:\n  total_vram_gb: lots\n", "just a sentence\n", "- a\n- list\n"],
+    )
+    def test_a_config_the_broker_cannot_use_fails(self, tmp_path: Path, text: str) -> None:
+        path = tmp_path / "broker.yaml"
+        path.write_text(text)
+        assert check_config(path).status == CheckStatus.FAIL
+
+    def test_a_config_file_that_is_not_there_fails(self, tmp_path: Path) -> None:
+        result = check_config(tmp_path / "missing.yaml")
+        assert result.status == CheckStatus.FAIL
+        assert "missing.yaml" in result.message
+
+    @pytest.mark.asyncio
+    async def test_validate_exits_nonzero_on_a_broken_config(self, tmp_path: Path) -> None:
+        """The whole run, not just the one check: it used to end in a WARN."""
+        bad = tmp_path / "broker.yaml"
+        bad.write_text("server: [unclosed\n")
+        ok = CheckResult("x", CheckStatus.PASS, "ok")
+        with (
+            patch("bastion.validate.check_gpu", AsyncMock(return_value=ok)),
+            patch("bastion.validate.check_ollama", AsyncMock(return_value=ok)),
+            patch("bastion.validate.check_models", AsyncMock(return_value=ok)),
+            patch("bastion.validate.check_model_registry", AsyncMock(return_value=[])),
+            patch("bastion.validate.check_port", AsyncMock(return_value=ok)),
+            patch("bastion.validate.check_python_version", return_value=ok),
+        ):
+            results = await run_all_checks(config_path=bad)
+        assert compute_exit_code(results) == 1
+        text = format_results(results)
+        assert "broker.yaml" in text
+        assert "defaults" in text, "the other checks ran on defaults, and must say so"
+
+
+class TestCheckGpuHonesty:
+    """A card that answers with nothing must not pass (F6)."""
+
+    async def _check(self, status: GPUStatus, name: str | None = "RTX 5090") -> CheckResult:
+        with (
+            patch("bastion.validate.query_gpu_status", AsyncMock(return_value=status)),
+            patch("bastion.validate._query_gpu_name", return_value=name),
+            patch("bastion.validate._query_driver_version", return_value="580.1"),
+        ):
+            return await check_gpu()
+
+    @pytest.mark.asyncio
+    async def test_a_card_that_cannot_be_read_fails_with_the_cause(self) -> None:
+        lost = GPUStatus(reading=GPUReading.UNKNOWN, reading_error="Unknown Error")
+        for name in ("RTX 5090", None):
+            result = await self._check(lost, name)
+            assert result.status == CheckStatus.FAIL
+            assert "Unknown Error" in result.message
+            assert "install NVIDIA drivers" not in result.message
+
+    @pytest.mark.asyncio
+    async def test_a_card_that_reports_nothing_warns(self) -> None:
+        result = await self._check(GPUStatus())
+        assert result.status == CheckStatus.WARN
+        assert "no temperature" in result.message
+
+    @pytest.mark.asyncio
+    async def test_a_card_without_a_memory_figure_warns(self) -> None:
+        result = await self._check(GPUStatus(reading=GPUReading.OK, temperature_c=50))
+        assert result.status == CheckStatus.WARN
+        assert "total_vram_gb" in result.message
+
+    @pytest.mark.asyncio
+    async def test_control_a_full_reading_passes(self) -> None:
+        full = GPUStatus(reading=GPUReading.OK, temperature_c=50, vram_total_mb=32768)
+        result = await self._check(full)
+        assert result.status == CheckStatus.PASS
+        assert "32768 MB" in result.message
+
+
 class TestRunAllChecks:
     """Test the full check runner."""
 
@@ -177,3 +266,40 @@ class TestCheckOllamaProxyFallback:
                 port=11435, host="127.0.0.1", proxy_port=11434
             )
         assert result.status == CheckStatus.FAIL
+
+
+class TestCheckGpuAsTheBrokerWould:
+    """--validate reads the card with the limits the broker itself would use."""
+
+    LOST = GPUStatus(reading=GPUReading.UNKNOWN, reading_error="nvidia-smi hung")
+
+    async def _run(self, gpu: GPUConfig) -> tuple[CheckResult, AsyncMock, MagicMock]:
+        query = AsyncMock(return_value=self.LOST)
+        name = MagicMock(return_value="RTX 5090")
+        with (
+            patch("bastion.validate.query_gpu_status", query),
+            patch("bastion.validate._query_gpu_name", name),
+        ):
+            return await check_gpu(gpu), query, name
+
+    @pytest.mark.asyncio
+    async def test_the_configured_time_limit_is_used(self) -> None:
+        _result, query, name = await self._run(GPUConfig(nvidia_smi_timeout_seconds=10))
+        query.assert_awaited_once_with(10)
+        name.assert_called_once_with(10)
+
+    @pytest.mark.asyncio
+    async def test_open_mode_is_a_warning_because_work_would_run(self) -> None:
+        result, _query, _name = await self._run(GPUConfig(hardware_gate_fail_mode="open"))
+        assert result.status == CheckStatus.WARN
+        assert "without readings" in result.message
+        assert "hold back" not in result.message
+
+    @pytest.mark.asyncio
+    async def test_the_whole_run_hands_the_config_over(self, tmp_path: Path) -> None:
+        path = tmp_path / "broker.yaml"
+        path.write_text("gpu:\n  nvidia_smi_timeout_seconds: 12\n")
+        seen = AsyncMock(return_value=CheckResult("NVIDIA GPU", CheckStatus.PASS, "ok"))
+        with patch("bastion.validate.check_gpu", seen):
+            await run_all_checks(config_path=path)
+        assert seen.await_args.args[0].nvidia_smi_timeout_seconds == 12

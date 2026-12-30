@@ -30,6 +30,17 @@ from bastion.models import (
     ProcessSnapshot,
 )
 
+
+@pytest.fixture(autouse=True)
+def _fakes_have_no_proc_entry():
+    """A fake's PID may belong to a real process here, and this host may run Ollama."""
+    with (
+        patch("bastion.hostproc.kernel_name", return_value=None),
+        patch("bastion.hostproc.listeners", return_value={}),
+    ):
+        yield
+
+
 # ---------------------------------------------------------------------------
 # Fake psutil process objects
 # ---------------------------------------------------------------------------
@@ -106,29 +117,30 @@ def _config_with(watchlist: list[str] | None = None, churn_threshold: int = 5):
 async def test_snapshot_shape_and_own_pid_tagging() -> None:
     """Own-PID registry tags this process 'bastion' and an ollama match 'ollama'."""
     me = os.getpid()
+    ollama, bash = me + 1, me + 2  # a fixed id can be this run's own, as in a container
     procs = [
         _FakeProc(me, "python", cpu=10.0, rss_mb=500.0, io=_FakeIO(0, 0)),
-        _FakeProc(4242, "ollama", cpu=30.0, rss_mb=4096.0, io=_FakeIO(0, 0)),
-        _FakeProc(99, "bash", cpu=1.0, rss_mb=10.0, io=_FakeIO(0, 0)),
+        _FakeProc(ollama, "ollama", cpu=30.0, rss_mb=4096.0, io=_FakeIO(0, 0)),
+        _FakeProc(bash, "bash", cpu=1.0, rss_mb=10.0, io=_FakeIO(0, 0)),
     ]
     collector = SystemDataCollector()
     with patch(
         "bastion.dashboard.collectors.psutil.process_iter", return_value=procs
     ), patch(
         "bastion.dashboard.collectors.psutil.pids",
-        return_value=[me, 4242, 99],
+        return_value=[me, ollama, bash],
     ):
         snap = await collector.collect_process_snapshot(_config_with())
 
     assert isinstance(snap, ProcessSnapshot)
     # own_pids maps pid -> role; this process is 'bastion', ollama is 'ollama'.
     assert snap.own_pids.get(me) == "bastion"
-    assert snap.own_pids.get(4242) == "ollama"
+    assert snap.own_pids.get(ollama) == "ollama"
     # The corresponding rows carry is_inference_owned + role.
     by_pid = {r.pid: r for r in snap.top_processes}
     assert by_pid[me].is_inference_owned and by_pid[me].role == "bastion"
-    assert by_pid[4242].is_inference_owned and by_pid[4242].role == "ollama"
-    assert not by_pid[99].is_inference_owned
+    assert by_pid[ollama].is_inference_owned and by_pid[ollama].role == "ollama"
+    assert not by_pid[bash].is_inference_owned
 
 
 @pytest.mark.asyncio

@@ -17,9 +17,16 @@ Design notes
 """
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import shutil
+import signal
+import socket
 import subprocess
+import sys
+import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -148,6 +155,186 @@ def test_selftest_exits_before_starting_services(tmp_path: Path) -> None:
     # None of the service-startup banners should appear.
     for banner in ("Ollama", "BASTION broker", "nvidia-modprobe"):
         assert banner not in combined
+
+
+# ---------------------------------------------------------------------------
+# launch_dashboard.sh — the whole run: Ollama, the broker, the dashboard, the end
+# ---------------------------------------------------------------------------
+
+# As the real sg: it refuses an unknown group, else it waits in front of the program.
+# A signal ends only sg, and the program behind it goes on.
+_SG = f"""#!{sys.executable}
+import os, subprocess, sys
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write(f"sg {{sys.argv[1]}}\\n")
+if os.environ["GROUP_EXISTS"] != "yes":
+    sys.exit(f"sg: group '{{sys.argv[1]}}' does not exist")
+sys.exit(subprocess.Popen(["/bin/sh", "-c", sys.argv[3]]).wait())
+"""
+
+# Ollama is up when the test says so. The broker is asked for real, but on the port
+# the test gave it: the launcher's own port may be in use on this machine.
+_CURL = """#!/bin/bash
+case "$*" in
+    *:11435/*) [ "$OLLAMA_UP" = yes ] ;;
+    *:11434/*) args=("$@"); exec "$REAL_CURL" --noproxy '*' "${args[@]/:11434/:$TEST_PORT}" ;;
+    *) exit 7 ;;
+esac
+"""
+
+_PYTHON = """#!/bin/bash
+case "$1 $2" in
+    "-m bastion.dashboard") exit 0 ;;
+    "-m pip") echo "$*" >> "$CALLS"; exit 0 ;;
+    -c*) exit "${DEPS_MISSING:-0}" ;;
+    *) BASTION_PORT="$TEST_PORT" exec "$REAL_PYTHON" "$@" ;;
+esac
+"""
+
+_ID = '#!/bin/bash\n[ "$1" = -un ] && echo me || echo "$GROUPS_OF_ME"\n'
+_ONLY_LOGGED = '#!/bin/bash\necho "$(basename "$0") $*" >> "$CALLS"\n'
+_NO_SERVICE = "#!/bin/bash\nexit 1\n"
+_OLLAMA = '#!/bin/bash\nenv | grep ^OLLAMA_ | grep -v ^OLLAMA_UP= >> "$CALLS"\n'
+
+
+class _Desk:
+    """A desk with a checkout, an Ollama that answers or not, and a real broker."""
+
+    def __init__(self, root: Path) -> None:
+        self.home = root / "home"
+        self.calls = root / "calls"
+        self.checkout = root / "checkout"
+        self.stubs = root / "stubs"
+        self.broker_was_left = False
+        env_bin = self.home / "miniforge3" / "envs" / "myenv" / "bin"
+        for folder in (self.checkout / "scripts", self.stubs, env_bin, root / "run"):
+            folder.mkdir(parents=True)
+        shutil.copy(LAUNCH_SH, self.checkout / "scripts")
+        (self.checkout / "src").symlink_to(REPO_ROOT / "src")
+        self.calls.touch()
+        for path, text in (
+            (self.stubs / "sg", _SG),
+            (self.stubs / "curl", _CURL),
+            (self.stubs / "id", _ID),
+            (self.stubs / "nvidia-smi", "#!/bin/bash\n"),
+            (self.stubs / "systemctl", _ONLY_LOGGED),
+            (self.stubs / "sudo", _ONLY_LOGGED),
+            (env_bin / "python", _PYTHON),
+        ):
+            path.write_text(text)
+            path.chmod(0o755)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = int(sock.getsockname()[1])
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": f"{self.stubs}:/usr/bin:/bin",
+            "XDG_RUNTIME_DIR": str(root / "run"),
+            "CALLS": str(self.calls),
+            "REAL_CURL": shutil.which("curl") or "",
+            "REAL_PYTHON": sys.executable,
+            "TEST_PORT": str(self.port),
+            "BASTION_OLLAMA_PORT": "9",
+            "OLLAMA_UP": "yes",
+            "GROUP_EXISTS": "no",
+            "GROUPS_OF_ME": "me adm",
+        }
+
+    def launch(self, **env: str) -> str:
+        """Run the launcher to its end, and return what it said."""
+        said = self.checkout / "said"
+        with said.open("wb") as out:
+            launcher = subprocess.Popen(
+                ["bash", str(self.checkout / "scripts" / "launch_dashboard.sh")],
+                env={**self.env, **env}, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                start_new_session=True,
+            )
+            try:
+                launcher.wait(timeout=90)
+                self.broker_was_left = self.listening()
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(launcher.pid, signal.SIGKILL)
+                launcher.wait()
+        return said.read_text()
+
+    def listening(self) -> bool:
+        with socket.socket() as sock:
+            return sock.connect_ex(("127.0.0.1", self.port)) == 0
+
+
+@pytest.fixture
+def desk(tmp_path: Path) -> _Desk:
+    if shutil.which("curl") is None or shutil.which("pgrep") is None:
+        pytest.skip("the launcher needs curl and pgrep")
+    return _Desk(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("group_exists", "groups", "calls"),
+    [
+        pytest.param("no", "me adm", [], id="no such group"),
+        # sg would ask for a group password. And bastion-dev is some other group.
+        pytest.param("yes", "me bastion-dev", [], id="not a member"),
+        # With the firewall rule in place, only that group reaches Ollama.
+        pytest.param("yes", "me bastion adm", ["sg bastion"], id="a member"),
+    ],
+)
+def test_the_launcher_starts_the_broker_and_stops_it_at_the_end(
+    desk: _Desk, group_exists: str, groups: str, calls: list[str],
+) -> None:
+    """The group is only for the optional firewall rule, and most machines have none."""
+    said = desk.launch(GROUP_EXISTS=group_exists, GROUPS_OF_ME=groups)
+    assert "[ok] Ollama already running" in said
+    assert "[ok] BASTION started" in said, said
+    assert sorted(set(desk.calls.read_text().splitlines())) == calls, "sudo has no business here"
+    assert "Stopping BASTION" in said
+    assert not desk.broker_was_left
+
+
+def test_an_ollama_started_by_hand_gets_only_the_port(desk: _Desk) -> None:
+    """The user's own settings hold, and nothing else about his models changes."""
+    for name, text in (("systemctl", _NO_SERVICE), ("ollama", _OLLAMA)):
+        (desk.stubs / name).write_text(text)
+        (desk.stubs / name).chmod(0o755)
+    said = desk.launch(OLLAMA_UP="no", OLLAMA_NUM_PARALLEL="3")
+    assert "no systemd service found" in said
+    assert sorted(desk.calls.read_text().splitlines()) == [
+        "OLLAMA_HOST=127.0.0.1:11435", "OLLAMA_NUM_PARALLEL=3",
+    ]
+
+
+def test_a_broker_that_was_there_before_is_left_running(desk: _Desk) -> None:
+    broker = subprocess.Popen(
+        [sys.executable, "-m", "bastion"], cwd=desk.checkout,
+        env={**desk.env, "BASTION_PORT": str(desk.port), "PYTHONPATH": "src"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not desk.listening() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        said = desk.launch()
+        assert "[ok] BASTION already running" in said, said
+        assert "Stopping BASTION" not in said
+        assert desk.broker_was_left
+    finally:
+        broker.kill()
+        broker.wait()
+
+
+def test_the_launcher_installs_only_versions_the_project_supports(desk: _Desk) -> None:
+    profile = desk.home / "miniforge3" / "etc" / "profile.d"
+    profile.mkdir(parents=True)
+    (profile / "conda.sh").write_text(
+        'conda() { [ "$1" = activate ] && PATH="$HOME/miniforge3/envs/$2/bin:$PATH"; }\n'
+    )
+    desk.launch(BASTION_CONDA_ENV="myenv", DEPS_MISSING="1")
+    asked = set(re.findall(r"[a-z]+[<>=]\S+", desk.calls.read_text()))
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]
+    allowed = {*project["dependencies"], *project["optional-dependencies"]["dashboard"]}
+    assert {re.split("[<>=]", r)[0] for r in asked} == {"textual", "httpx", "psutil"}
+    assert asked <= allowed
 
 
 def test_launcher_syntax_is_valid() -> None:

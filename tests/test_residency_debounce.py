@@ -1,4 +1,4 @@
-"""ResidencyCache flicker-hold debounce (S130).
+"""ResidencyCache flicker-hold debounce.
 
 Ollama's /api/ps returns partial views under concurrent inference: a busy,
 resident model can be missing from 1-2 consecutive polls while serving warm

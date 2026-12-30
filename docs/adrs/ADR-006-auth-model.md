@@ -1,13 +1,30 @@
 # ADR-006: Auth model — token-based with loopback exemption, mTLS deferred
 
-**Status:** Accepted (v0.5 milestone gate)
+**Status:** Accepted (v0.5 milestone gate); built, and part of 0.6.0
 **Date:** 2026-05-19
 **Deciders:** BASTION maintainer
 **Related:** `docs/security.md`; planned `bastion/mcp_adapter.py` (ADR-007)
 
+> **Status on 24 December 2026: in use, and different in some details.** Built as decided:
+> `bastion init`, the token file, no key for programs on the same machine, the refusal to
+> start on a network address without a login, the lockout, and a restart without `sudo`.
+> What came out differently:
+>
+> | The record says | What there is |
+> |---|---|
+> | `bastion serve --bind 0.0.0.0` | `bastion --host 0.0.0.0`, or `server.host` in the config |
+> | `--require-auth-loopback` | `auth.require_auth_loopback: true` in the config; there is no such option on the command line |
+> | A setting `auth.token_path` | None. `BASTION_CONFIG_DIR` moves the whole config folder |
+> | The broker checks the token file's mode and owner | It does not. `bastion init` creates the file with mode 0600 |
+> | The token also as a query parameter or cookie | Only in the `Authorization` header |
+> | One token for every route | The agent routes (`/a2a`) have tokens of their own, `a2a.tokens`. Set one when you turn those routes on. The [security guide](../security.md#3-add-tls-via-reverse-proxy) says who gets in while the list is empty |
+> | An MCP adapter that uses the token | Never built ([ADR-007](ADR-007-mcp-tool-versioning.md)) |
+>
+> The [security guide](../security.md) describes the login as it works today.
+
 ## Context
 
-The design review (2026-05-19) concluded that auth-on-by-default is a **v0.5 milestone gate** blocking ALL subsequent networked-surface work. A security review noted: *"Before any network-exposed control surface ships, [the sudo] path must be replaced with a systemd unit — no shell, no sudo, no ambient capability."* From an operational view, per-surface auth is a "ship-trap under single-dev velocity."
+The design review (2026-05-19) concluded that auth-on-by-default is a **v0.5 milestone gate** blocking ALL subsequent networked-surface work. The review also asked that the `sudo` path below be replaced before any control surface is reachable over the network. Deciding about login one surface at a time was seen as a trap: with a single developer, the rest does not get done.
 
 BASTION today:
 
@@ -75,7 +92,7 @@ This ADR is reopened — and mTLS or OIDC re-evaluated — when any of:
 
 **No-auth + firewall (rejected — defense-in-depth violation).** "Just rely on the firewall and bind to 127.0.0.1" is the status quo and is exactly what the design review rejected. Single-bind-flag-flip from secure to insecure is too fragile a control.
 
-**Per-endpoint auth selection (rejected — ship-trap).** "Auth on /control/* only" splits the auth model into a per-surface decision. From an operational view: *"Per-surface auth is a trap: single-dev velocity under deadline pressure produces 'I'll add auth next release' and it doesn't ship."*
+**Per-endpoint auth selection (rejected — ship-trap).** "Auth on /control/* only" splits the auth model into a per-surface decision. With a single developer, a promise to add the login in the next release tends not to be kept.
 
 **OAuth/OIDC delegation now (rejected — corporate-fabric dependency).** Adds a dependency on an external IdP that ~zero workstation users want. Deferred to ADR-006-B alongside mTLS.
 
@@ -104,6 +121,12 @@ command line (`python -m bastion …`). This works identically under systemd
 launcher — no privileged helper of any kind. A user-mode unit
 (`systemd/bastion-user.service.example`) replaces the retired sudoers
 template for service management.
+
+Implementation decision (2026-12-24): a browser connects from loopback on behalf
+of any page, so loopback alone does not show a local program. On a non-loopback
+bind, a request is exempt only when its `Host` is an address or one of the
+machine's names; a page can't choose that header. The A2A routes follow the same
+rule and take the same token while `a2a.tokens` is empty.
 
 Storage: file mode 0600 enforced on read (if other modes, refuse to start with a clear error). Owner check (if file owner != `os.geteuid()`, refuse). Never read from environment variables or command-line args — file-only.
 

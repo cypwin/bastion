@@ -16,7 +16,7 @@ class GPUBackend(Protocol):
     and :class:`StubBackend` (no-op for systems without a supported GPU).
     """
 
-    async def query_status(self, timeout_seconds: int = 5) -> GPUStatus:
+    async def query_status(self, timeout_seconds: float = 5) -> GPUStatus:
         """Query the GPU fast-path status record.
 
         Returns a :class:`GPUStatus` with whatever fields are available.
@@ -115,9 +115,10 @@ class GPUBackend(Protocol):
         ``timestamp``, ``xid_code`` and ``raw_message``.  ``xid_code`` is a
         *generic device error-code* int (NVIDIA Xid today; a future
         ``AMDBackend`` can map amdgpu reset events onto the same shape).
-        ``dmesg_restrict=1`` (``PermissionError``) and ``rc=1`` with empty
-        stdout both degrade to ``[]`` (the most likely paths), as does a
-        timeout or missing binary.  :class:`StubBackend` returns ``[]`` — Xid is
+        A log that can't be read (``dmesg_restrict=1``, a timeout, a missing
+        binary) gives ``[]`` as well, and the backend's ``xid_scan_error`` then
+        holds the cause, so "could not look" is not taken for "no errors".
+        :class:`StubBackend` returns ``[]`` — Xid is
         an NVIDIA kernel-module concept, so the empty list is the correct and
         complete value on non-NVIDIA hardware.  The ``NVRM: Xid`` literal lives
         only inside :class:`NvidiaBackend` (Constraint #7c).

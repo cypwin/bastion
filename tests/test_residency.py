@@ -404,9 +404,15 @@ class TestUnloadInvalidatesCache:
             resident = await tracker.residency_cache.get_resident_models()
             assert "qwen3:14b" in resident
 
-        # Now unload the model
-        with patch.object(tracker._http, "post", new_callable=AsyncMock, return_value=mock_resp):
-            await tracker.unload_model("qwen3:14b")
+        # Now unload the model. Ollama then lists nothing, which ends the wait for it.
+        empty_resp = httpx.Response(
+            200, json={"models": []}, request=httpx.Request("GET", "http://mock"),
+        )
+        with (
+            patch.object(tracker._http, "post", new_callable=AsyncMock, return_value=mock_resp),
+            patch.object(tracker._http, "get", new_callable=AsyncMock, return_value=empty_resp),
+        ):
+            assert await tracker.unload_model("qwen3:14b") is True
 
         # Cache timestamp should be zeroed (invalidated)
         assert tracker.residency_cache._cache_timestamp == 0.0

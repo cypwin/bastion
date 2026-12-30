@@ -6,8 +6,7 @@ rules, and Alertmanager expressions that ship with the docker-compose stack.
 
 If you need to rename one of these metrics, the contract change requires:
   1. A major-version bump (v1.x -> v2.x), AND
-  2. A migration note in CHANGELOG.md, AND
-  3. Updates to docs/design/specs/2026-05-14-dashboard-v0.4-vision-c.md.
+  2. A migration note in CHANGELOG.md.
 
 Otherwise: do not rename. Add a parallel metric with the new name and deprecate
 the old one over at least one minor-version cycle.
@@ -75,8 +74,8 @@ def test_five_public_metric_names_present() -> None:
     for name in SCHEMA_FROZEN_METRIC_NAMES:
         assert name in text, (
             f"Schema-frozen metric {name!r} missing from exposition. "
-            "If this fails after a refactor: revert the rename. See "
-            "docs/design/specs/2026-05-14-dashboard-v0.4-vision-c.md."
+            "If this fails after a refactor: revert the rename. "
+            "The docstring of this file says what a rename takes."
         )
 
 

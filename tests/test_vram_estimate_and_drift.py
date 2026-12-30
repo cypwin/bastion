@@ -14,6 +14,7 @@ what the ledger booked so a wrong or missing registry entry surfaces.
 from __future__ import annotations
 
 import logging
+import time
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -118,7 +119,60 @@ async def test_declared_models_still_win_over_disk_size() -> None:
     ):
         await tracker.refresh_disk_sizes()
 
-    assert tracker._estimate_vram("declared:8b") == pytest.approx(4.5)
+    assert tracker.estimate_vram_gb("declared:8b") == pytest.approx(4.5)
+
+
+def _sibling_config() -> BrokerConfig:
+    return BrokerConfig(
+        gpu=GPUConfig(total_vram_gb=32.0, headroom_gb=6.0),
+        models={"qwen3:14b": ModelInfo(vram_gb=9.3)},
+    )
+
+
+@pytest.mark.asyncio
+async def test_disk_size_beats_a_name_match_against_a_smaller_sibling() -> None:
+    """A q8 variant (or a -128k tag) must not borrow its base model's size by name.
+
+    The name match books the smaller sibling, which is the dangerous direction:
+    the ledger admits a load that cannot fit.
+    """
+    tracker = VRAMTracker(_sibling_config())
+    with patch.object(
+        tracker._http, "get", new_callable=AsyncMock,
+        return_value=_tags_response(**{"qwen3__14b-q8_0": 15.7}),
+    ):
+        await tracker.refresh_disk_sizes()
+
+    assert tracker.estimate_vram_gb("qwen3:14b-q8_0") == pytest.approx(15.7 * 1.25)
+
+
+def test_a_name_match_still_applies_without_disk_data() -> None:
+    tracker = VRAMTracker(_sibling_config())
+
+    assert tracker.estimate_vram_gb("qwen3:14b-q8_0") == pytest.approx(9.3)
+
+
+@pytest.mark.asyncio
+async def test_fresh_estimate_fetches_disk_sizes_for_an_undeclared_model() -> None:
+    tracker = VRAMTracker(_config())
+    with patch.object(
+        tracker._http, "get", new_callable=AsyncMock,
+        return_value=_tags_response(**{"big__30b": 17.3}),
+    ) as get:
+        estimate = await tracker.fresh_estimate_vram_gb("big:30b")
+
+    assert estimate == pytest.approx(17.3 * 1.25)
+    get.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fresh_estimate_skips_the_fetch_for_a_declared_model() -> None:
+    tracker = VRAMTracker(_config())
+    with patch.object(tracker._http, "get", new_callable=AsyncMock) as get:
+        estimate = await tracker.fresh_estimate_vram_gb("declared:8b")
+
+    assert estimate == pytest.approx(4.5)
+    get.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -195,3 +249,44 @@ def test_undeclared_model_drift_suggests_declaring_it(
 
     assert "undeclared" in caplog.text
     assert "vram_gb: 18.0" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fresh_estimate_refetches_for_a_model_pulled_after_the_last_fetch() -> None:
+    """A cache under the 300 s TTL must not hide a model pulled since."""
+    tracker = VRAMTracker(_config())
+    tracker._disk_size_gb = {"old:7b": 4.0}
+    tracker._disk_sizes_fetched_at = time.monotonic() - 60.0
+    with patch.object(
+        tracker._http, "get", new_callable=AsyncMock,
+        return_value=_tags_response(**{"old__7b": 4.0, "new__30b": 17.3}),
+    ) as get:
+        estimate = await tracker.fresh_estimate_vram_gb("new:30b")
+
+    assert estimate == pytest.approx(17.3 * 1.25)
+    get.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_fetch_is_not_retried_on_every_call() -> None:
+    """Each attempt can take the full API timeout; a down Ollama must not be hammered."""
+    tracker = VRAMTracker(_config())
+    with patch.object(
+        tracker._http, "get", new_callable=AsyncMock,
+        side_effect=httpx.ConnectError("down"),
+    ) as get:
+        await tracker.fresh_estimate_vram_gb("new:30b")
+        await tracker.fresh_estimate_vram_gb("new:30b")
+
+    assert get.await_count == 1
+
+
+def test_an_estimate_warns_once_per_model(caplog: pytest.LogCaptureFixture) -> None:
+    """The scheduler re-sizes pinned models every tick; the warning must not repeat."""
+    tracker = VRAMTracker(_config(default_vram_estimate_gb=10.0))
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(5):
+            tracker.estimate_vram_gb("unknown:7b")
+
+    assert len([r for r in caplog.records if "unknown:7b" in r.getMessage()]) == 1

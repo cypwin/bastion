@@ -6,31 +6,43 @@
 # restarts are `systemctl --user restart bastion` — no privileges needed.
 #
 # SETUP:
-#   1. Copy this file to ~/.config/systemd/user/bastion.service
-#   2. Substitute the placeholders:
+#   1. Move Ollama to port 11435. The commands are in ollama-port-override.conf.example.
+#      BASTION takes its old port, and can't start while Ollama still has it.
+#   2. Copy this file to ~/.config/systemd/user/bastion.service
+#   3. Substitute the placeholders:
 #        <BASTION_DIR>  — absolute path to the BASTION project directory
 #        <PYTHON_PATH>  — absolute path to the python binary with bastion installed
-#   3. Ensure your user is a member of the `bastion` group:
-#      `sudo usermod -aG bastion $USER` (then re-login)
-#      (the nftables GID lockdown on port 11435 depends on this)
-#   4. `systemctl --user daemon-reload && systemctl --user enable --now bastion`
-#   5. To keep the broker running when you are not logged in:
+#   4. Write a config: `bastion --init-config`. It goes to
+#      ~/.config/bastion/broker.yaml, and the service finds it there. A
+#      config/broker.yaml in <BASTION_DIR> or an /etc/bastion/broker.yaml comes first.
+#   5. `systemctl --user daemon-reload && systemctl --user enable --now bastion`
+#   6. To keep the broker running when you are not logged in:
 #      `loginctl enable-linger $USER`
 #
 # NOTE: user units cannot declare dependencies on system units, so there is
 # no After=/Requires=ollama.service here. Ensure the system ollama.service is
 # enabled; BASTION's watchdog tolerates Ollama restarts and outages.
+#
+# NOTE: do not combine this unit with the firewall rule on port 11435 from
+# docs/security.md. The rule lets in only programs that run under the group
+# `bastion`, and a user unit runs under your login group, also when you are a
+# member of `bastion`. With that rule, use bastion.service.example.
 
 [Unit]
 Description=BASTION GPU/LLM Broker (user service, Ollama proxy on :11434)
 Documentation=https://github.com/cypwin/bastion
+# After 20 failed starts within 5 minutes, stop trying. If every start fails at once, that
+# is a little over a minute. A user unit can't wait for the network, so after a boot the
+# address BASTION is to listen on may not be there yet.
+StartLimitBurst=20
+StartLimitIntervalSec=300
 
 [Service]
 Type=notify
 NotifyAccess=main
 WatchdogSec=30
 WorkingDirectory=<BASTION_DIR>
-ExecStart=<PYTHON_PATH> -m bastion --config config/broker.yaml
+ExecStart=<PYTHON_PATH> -m bastion
 Restart=always
 RestartSec=3
 

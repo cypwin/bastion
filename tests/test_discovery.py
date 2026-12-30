@@ -4,7 +4,8 @@ These tests pin down the behavior of the model discovery helper that powers
 the ``bastion --detect-models`` CLI flag. The module probes Ollama's HTTP
 ``/api/tags`` endpoint first, then falls back to the ``ollama list`` CLI,
 and finally prints a YAML ``models:`` config section the user can paste into
-``broker.yaml``.
+``broker.yaml``. The command itself, on real sockets, is in
+``test_detect_models_command.py``.
 
 Mocks (no real network, no real subprocess):
   * ``httpx.get`` — patched to simulate Ollama HTTP responses
@@ -27,50 +28,51 @@ from bastion.discovery import (
     detect_models,
 )
 
+
+@pytest.fixture(autouse=True)
+def _ollama_does_not_describe_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing answers ``/api/show`` here, so the name decides what a model is."""
+    monkeypatch.setattr(httpx, "post", MagicMock(side_effect=httpx.ConnectError("refused")))
+
+
 # ---------------------------------------------------------------------------
 # _is_likely_embedding — heuristic classification
 # ---------------------------------------------------------------------------
 
 
-def test_embedding_detected_by_small_size() -> None:
-    """Models under 1.0 GB are classified as embeddings regardless of name."""
-    assert _is_likely_embedding("some-random-model", 0.4) is True
+@pytest.mark.parametrize("name", ["qwen3:0.6b", "gemma3:270m", "smollm2:135m", "tinyllama"])
+def test_a_small_chat_model_is_no_embedding_model(name: str) -> None:
+    assert _is_likely_embedding(name) is False
+
+
+@pytest.mark.parametrize("name", ["all-minilm:latest", "paraphrase-multilingual"])
+def test_embedding_models_without_embed_in_their_name(name: str) -> None:
+    assert _is_likely_embedding(name) is True
 
 
 def test_embedding_detected_by_name_hint_embed() -> None:
-    """Name fragment 'embed' marks a model as an embedding even if large."""
-    assert _is_likely_embedding("nomic-embed-text", 5.0) is True
+    """Name fragment 'embed' marks a model as an embedding."""
+    assert _is_likely_embedding("nomic-embed-text") is True
 
 
 def test_embedding_detected_by_name_hint_bge() -> None:
     """Name fragment 'bge' marks a model as an embedding."""
-    assert _is_likely_embedding("bge-large", 2.0) is True
+    assert _is_likely_embedding("bge-large") is True
 
 
 def test_embedding_detected_by_name_hint_nomic() -> None:
     """Name fragment 'nomic' marks a model as an embedding."""
-    assert _is_likely_embedding("nomic-text", 3.0) is True
+    assert _is_likely_embedding("nomic-text") is True
 
 
-def test_non_embedding_when_large_and_unknown_name() -> None:
-    """Large generic model names are NOT classified as embeddings."""
-    assert _is_likely_embedding("llama3.1:8b", 4.5) is False
-
-
-def test_embedding_threshold_boundary_below() -> None:
-    """A model exactly below the 1.0 GB threshold is classified embedding."""
-    assert _is_likely_embedding("foo", 0.9) is True
-
-
-def test_embedding_threshold_boundary_at_one_gb() -> None:
-    """A model exactly at the 1.0 GB threshold is NOT below; needs name hint."""
-    # 1.0 is not < 1.0, and 'foo' has no embedding hint
-    assert _is_likely_embedding("foo", 1.0) is False
+def test_non_embedding_when_unknown_name() -> None:
+    """Generic model names are NOT classified as embeddings."""
+    assert _is_likely_embedding("llama3.1:8b") is False
 
 
 def test_embedding_name_match_case_insensitive() -> None:
     """Embedding name hints match case-insensitively."""
-    assert _is_likely_embedding("NOMIC-EMBED-TEXT", 5.0) is True
+    assert _is_likely_embedding("NOMIC-EMBED-TEXT") is True
 
 
 # ---------------------------------------------------------------------------
@@ -79,22 +81,22 @@ def test_embedding_name_match_case_insensitive() -> None:
 
 
 def test_parse_size_gb_token() -> None:
-    """Extracts the float preceding a 'GB' token."""
-    parts = ["llama3.1:8b", "abc123", "4.7", "GB", "2", "weeks", "ago"]
-    assert _parse_size_from_ollama_list(parts) == 4.7
+    """The command counts 1000 to the kilo, and the broker 1024."""
+    parts = ["llama3.1:8b", "abc123", "4.9", "GB", "2", "weeks", "ago"]
+    assert _parse_size_from_ollama_list(parts) == pytest.approx(4_900_000_000 / 1024**3)
 
 
 def test_parse_size_mb_token_converted_to_gb() -> None:
-    """MB sizes are converted to GB."""
-    parts = ["nomic-embed-text", "id456", "274", "MB", "1", "day", "ago"]
-    # 274 / 1024 ≈ 0.267 → rounded to 0.3
-    assert _parse_size_from_ollama_list(parts) == 0.3
+    """MB sizes are converted to GB, and a small one does not vanish."""
+    for size in (274, 45):
+        parts = ["nomic-embed-text", "id456", str(size), "MB", "1", "day", "ago"]
+        assert _parse_size_from_ollama_list(parts) == pytest.approx(size * 1000**2 / 1024**3)
 
 
 def test_parse_size_handles_lowercase_units() -> None:
     """Unit suffix matching is case-insensitive via .upper()."""
     parts = ["foo", "id", "1.5", "gb"]
-    assert _parse_size_from_ollama_list(parts) == 1.5
+    assert _parse_size_from_ollama_list(parts) == pytest.approx(1.5 * 1000**3 / 1024**3)
 
 
 def test_parse_size_returns_zero_when_no_unit() -> None:
@@ -237,9 +239,9 @@ def test_query_ollama_cli_happy_path() -> None:
 
     assert len(out) == 2
     assert out[0]["name"] == "llama3.1:8b"
-    assert out[0]["size_gb"] == 4.5
+    assert out[0]["size_gb"] == pytest.approx(4.5e9 / 1024**3)
     assert out[1]["name"] == "qwen3:14b"
-    assert out[1]["size_gb"] == 9.3
+    assert out[1]["size_gb"] == pytest.approx(9.3e9 / 1024**3)
 
 
 def test_query_ollama_cli_skips_blank_lines() -> None:
@@ -296,16 +298,26 @@ def test_query_ollama_cli_only_header_returns_empty() -> None:
 
 
 def test_detect_models_prints_help_when_no_models(capsys: pytest.CaptureFixture[str]) -> None:
-    """No models anywhere → prints onboarding hints and `ollama pull` suggestions."""
-    with patch("bastion.discovery._query_ollama_models", return_value=None), \
-         patch("bastion.discovery._query_ollama_cli", return_value=[]):
-        detect_models()
+    """An Ollama without models → prints onboarding hints and `ollama pull` suggestions."""
+    with patch("bastion.discovery._query_ollama_models", return_value=[]):
+        assert detect_models() is True
 
     out = capsys.readouterr().out
     assert "No Ollama models found" in out
     assert "ollama.com/library" in out
     assert "ollama pull llama3.1:8b" in out
     assert "After pulling" in out
+
+
+def test_detect_models_without_an_answer_does_not_say_there_are_no_models(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with patch("bastion.discovery._query_ollama_models", return_value=None), \
+         patch("bastion.discovery._query_ollama_cli", return_value=[]):
+        assert detect_models() is False
+    told = capsys.readouterr()
+    assert "does not answer at 127.0.0.1:11435" in told.err
+    assert "ollama pull" not in told.out + told.err
 
 
 def test_detect_models_falls_back_to_cli_when_api_unreachable(
@@ -350,7 +362,7 @@ def test_detect_models_emits_yaml_skeleton_for_general_model(
     assert "Found 1 model(s)" in out
     assert "models:" in out
     assert '"llama3.1:8b":' in out
-    assert "vram_gb: 4.5" in out
+    assert "vram_gb: 5.7" in out  # the file size times 1.25, rounded up
     assert "default_num_ctx: 4096" in out
     assert '"general"' in out
     # Embedding-only flags must NOT appear
@@ -358,25 +370,25 @@ def test_detect_models_emits_yaml_skeleton_for_general_model(
     assert '"embedding"' not in out
 
 
-def test_detect_models_marks_embedding_with_always_allowed(
+def test_detect_models_marks_embedding_with_its_tag(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Embedding models get default_num_ctx=512, always_allowed, embedding tag."""
+    """An embedding model gets no context limit, and nothing that keeps it loaded for ever."""
     models = [{"name": "nomic-embed-text", "size_gb": 0.3}]
     with patch("bastion.discovery._query_ollama_models", return_value=models):
         detect_models()
 
     out = capsys.readouterr().out
     assert '"nomic-embed-text":' in out
-    assert "default_num_ctx: 512" in out
-    assert "always_allowed: true" in out
+    assert "default_num_ctx" not in out
+    assert "    always_allowed" not in out
     assert '"embedding"' in out
 
 
 def test_detect_models_total_vram_excludes_embeddings(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Footer 'Total VRAM (non-embedding)' sums only non-embedding model sizes."""
+    """Footer 'Total VRAM (non-embedding)' sums the printed figures of the others."""
     models = [
         {"name": "llama3.1:8b", "size_gb": 4.5},
         {"name": "qwen3:14b", "size_gb": 9.3},
@@ -386,8 +398,8 @@ def test_detect_models_total_vram_excludes_embeddings(
         detect_models()
 
     out = capsys.readouterr().out
-    # 4.5 + 9.3 = 13.8 (embedding excluded)
-    assert "Total VRAM (non-embedding): 13.8 GB" in out
+    # 5.7 + 11.7 = 17.4 (embedding excluded)
+    assert "Total VRAM (non-embedding): 17.4 GB" in out
     assert "Total models: 3" in out
 
 

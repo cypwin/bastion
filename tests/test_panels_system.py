@@ -27,6 +27,7 @@ from bastion.dashboard.panels_system import (
     TemperaturePanel,
 )
 from bastion.dashboard.widgets import BastionPanel
+from bastion.programs import Program
 
 # ---------------------------------------------------------------------------
 # Harness
@@ -160,7 +161,7 @@ async def test_memory_panel_low_pressure() -> None:
             "used_gb": 3.2,
             "total_gb": 32.0,
             "available_gb": 28.8,
-            "swap_gb": 0.0,
+            "swap_used_gb": 0.0,
             "swap_total_gb": 8.0,
         })
         # RAM + Available rows only
@@ -178,7 +179,7 @@ async def test_memory_panel_high_pressure_with_swap() -> None:
             "used_gb": 28.8,
             "total_gb": 32.0,
             "available_gb": 3.2,
-            "swap_gb": 2.5,
+            "swap_used_gb": 2.5,
             "swap_total_gb": 8.0,
         })
         # RAM + Available + Swap
@@ -199,7 +200,7 @@ async def test_memory_panel_zero_total_safe() -> None:
             "used_gb": 0.0,
             "total_gb": 0.0,
             "available_gb": 0.0,
-            "swap_gb": 0.0,
+            "swap_used_gb": 0.0,
         })
         assert tbl.row_count == 2
 
@@ -215,7 +216,7 @@ async def test_memory_panel_swap_zero_total() -> None:
             "used_gb": 16.0,
             "total_gb": 32.0,
             "available_gb": 16.0,
-            "swap_gb": 1.0,
+            "swap_used_gb": 1.0,
             "swap_total_gb": 0.0,
         })
         assert tbl.row_count == 3
@@ -276,8 +277,8 @@ async def test_cpu_panel_eight_cores_with_history() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cpu_panel_thirty_two_cores_with_processes() -> None:
-    """32-core box with top-process list."""
+async def test_cpu_panel_thirty_two_cores_with_programs() -> None:
+    """32-core box with the top programs."""
     panel = CPUPanel()
     app = _Harness(panel)
     async with app.run_test() as pilot:
@@ -290,32 +291,13 @@ async def test_cpu_panel_thirty_two_cores_with_processes() -> None:
                 "freq_mhz": 5000.0,
             },
             cpu_history=[80.0, 85.0, 90.0, 92.0],
-            processes=[
-                {"name": "ollama", "cpu_pct": 88.5, "mem_mb": 12000.0},
-                {"name": "python", "cpu_pct": 12.0, "mem_mb": 800.0},
+            programs=[
+                Program(key="a", name="qwen3.8:27b", kind="model", cores=28.5, ram=2**34),
+                Program(key="b", name="python", kind="app", cores=0.4, ram=2**30),
             ],
         )
-        # CPU + Load + Freq + Cores + spacer + 2 procs = 7
-        assert tbl.row_count == 7
-
-
-@pytest.mark.asyncio
-async def test_cpu_panel_truncates_processes_to_six() -> None:
-    """``processes`` list is truncated to the first six."""
-    panel = CPUPanel()
-    app = _Harness(panel)
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        procs = [
-            {"name": f"p{i}", "cpu_pct": 1.0 * i, "mem_mb": 100.0 * i}
-            for i in range(10)
-        ]
-        tbl = app.panel.render_data(
-            {"overall_pct": 1.0},
-            processes=procs,
-        )
-        # CPU + spacer + 6 procs = 8
-        assert tbl.row_count == 8
+        # CPU + Load + Freq + Cores + 2 programs = 6
+        assert tbl.row_count == 6
 
 
 # ---------------------------------------------------------------------------

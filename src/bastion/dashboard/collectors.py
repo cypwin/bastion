@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import os
 import re
 import threading
@@ -11,7 +12,16 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from bastion.dashboard.helpers import core_char
+from bastion.hostproc import (
+    KERNEL_NAME_BYTES,
+    Seen,
+    clean_name,
+    kernel_name,
+    machine_fingerprint,
+    ollama_roles,
+    process_name,
+    start_ticks,
+)
 
 try:
     import psutil
@@ -54,8 +64,6 @@ class SystemDataCollector:
         # Rate tracking state
         self._last_net_io: Any | None = None
         self._last_net_time: float | None = None
-        self._last_disk_io: Any | None = None
-        self._last_disk_time: float | None = None
 
         # vmstat-derived rate state (swap pages, oom kills) — spec 5.2.
         # First read primes these; subsequent reads compute deltas.
@@ -89,10 +97,9 @@ class SystemDataCollector:
         # baseline (no event); thereafter a set-diff above churn_threshold emits.
         self._last_pid_set: set[int] | None = None
         self._churn_events: deque[Any] = deque(maxlen=10)
-        # Own-PID registry cache (spec 5.3, ~30s refresh): pid -> role. Refreshed
-        # only on the slowest tick; reused on intervening ticks so the fast path
-        # never re-scans /proc/net for the Ollama port.
-        self._own_pids: dict[int, str] = {}
+        # Goes out with every snapshot, so a dashboard can tell whether the PIDs in it
+        # are PIDs of its own machine.
+        self._machine = machine_fingerprint()
         # Most-recent slow-tick GPU sub-data (compute-apps VRAM + pmon util),
         # keyed by pid. Reattached on fast ticks so the 2s path never blocks on a
         # 10s subprocess. None until the first slow tick runs.
@@ -132,18 +139,6 @@ class SystemDataCollector:
             "freq_mhz": freq_mhz,
             "core_count": psutil.cpu_count(logical=True) or 0,
         }
-
-    def cpu_per_core_text(self) -> str:
-        """Return Rich markup string with one char per core."""
-        if not _HAS_PSUTIL:
-            return ""
-
-        per_core = psutil.cpu_percent(percpu=True)
-        parts: list[str] = []
-        for pct in per_core:
-            char, style = core_char(pct)
-            parts.append(f"[{style}]{char}[/]")
-        return "".join(parts)
 
     # ------------------------------------------------------------------
     # Network
@@ -203,64 +198,8 @@ class SystemDataCollector:
             "available_gb": vm.available / (1024**3),
             "percent": vm.percent,
             "swap_used_gb": swap.used / (1024**3),
+            "swap_total_gb": swap.total / (1024**3),
             "swap_percent": swap.percent,
-        }
-
-    # ------------------------------------------------------------------
-    # Disk
-    # ------------------------------------------------------------------
-
-    def get_disk_data(self) -> dict[str, Any]:
-        """Return disk usage per mount and I/O rates."""
-        if not _HAS_PSUTIL:
-            return {"mounts": [], "read_rate": 0.0, "write_rate": 0.0}
-
-        mount_labels: dict[str, str] = {
-            "/": "System",
-            "/mnt/nvme_data": "Data",
-        }
-
-        mounts: list[dict[str, Any]] = []
-        for mount, label in mount_labels.items():
-            try:
-                usage = psutil.disk_usage(mount)
-                mounts.append({
-                    "mount": label,
-                    "used_tb": usage.used / (1024**4),
-                    "free_tb": usage.free / (1024**4),
-                    "percent": usage.percent,
-                })
-            except OSError:
-                pass
-
-        # Disk I/O rates
-        read_rate = 0.0
-        write_rate = 0.0
-        try:
-            disk_io = psutil.disk_io_counters()
-            now = time.monotonic()
-            if (
-                disk_io is not None
-                and self._last_disk_io is not None
-                and self._last_disk_time is not None
-            ):
-                dt = now - self._last_disk_time
-                if dt > 0:
-                    read_rate = (
-                        disk_io.read_bytes - self._last_disk_io.read_bytes
-                    ) / dt
-                    write_rate = (
-                        disk_io.write_bytes - self._last_disk_io.write_bytes
-                    ) / dt
-            self._last_disk_io = disk_io
-            self._last_disk_time = now
-        except Exception:
-            pass
-
-        return {
-            "mounts": mounts,
-            "read_rate": read_rate,
-            "write_rate": write_rate,
         }
 
     # ------------------------------------------------------------------
@@ -765,42 +704,8 @@ class SystemDataCollector:
         return result
 
     # ------------------------------------------------------------------
-    # Top processes
-    # ------------------------------------------------------------------
-
-    def get_top_processes(self, n: int = 8) -> list[dict[str, Any]]:
-        """Return top n CPU-consuming processes."""
-        if not _HAS_PSUTIL:
-            return []
-
-        procs: list[dict[str, Any]] = []
-        proc_attrs = ["pid", "name", "cpu_percent", "memory_percent", "memory_info"]
-        for proc in psutil.process_iter(proc_attrs):
-            try:
-                info = proc.info
-                mem_info = info.get("memory_info")
-                mem_mb = mem_info.rss / (1024 * 1024) if mem_info else 0.0
-                procs.append({
-                    "pid": info["pid"],
-                    "name": info["name"] or "",
-                    "cpu_percent": info.get("cpu_percent") or 0.0,
-                    "mem_percent": info.get("memory_percent") or 0.0,
-                    "mem_mb": mem_mb,
-                })
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                continue
-
-        procs.sort(key=lambda p: p["cpu_percent"], reverse=True)
-        return procs[:n]
-
-    # ------------------------------------------------------------------
     # Process attribution (spec 5.3 / 4.5 — TUI + JSON only, never a label)
     # ------------------------------------------------------------------
-
-    # Ollama process-name match for the own-PID registry. A list so a future
-    # rename / wrapper does not require a code edit; matched case-insensitively
-    # against the leaf process name.
-    _OLLAMA_PROC_NAMES = ("ollama",)
 
     # Per-section row caps (spec 5.3): 6 GPU / 8 CPU / 5 watchlist / 3 churn,
     # matching the LeasePanel/A2ATaskPanel cap pattern. Applied at render in the
@@ -812,6 +717,7 @@ class SystemDataCollector:
         config: Any | None = None,
         *,
         slow_tick: bool = False,
+        ollama_answers: bool = True,
     ) -> Any:
         """Assemble a ``ProcessSnapshot`` (spec 5.3 / 4.5).
 
@@ -824,8 +730,9 @@ class SystemDataCollector:
         or ``pid:NNN``).  Slow path (``slow_tick=True``, ~10s): the process-churn
         set-diff (bounded ``deque(maxlen=10)``) and the GPU sub-data join
         (compute-apps VRAM + pmon SM%/mem%/enc%/dec% through the ``GPUBackend``
-        seam — empty on ``StubBackend`` / no-GPU, no error).  The own-PID
-        registry is refreshed on the slow tick and cached for the fast ticks.
+        seam — empty on ``StubBackend`` / no-GPU, no error).  Whose a process is
+        gets worked out on every tick: runners come and go with the models, and the
+        slow tick is skipped while the card can't be read.
 
         Graceful degradation (Constraint #4): a wholesale failure yields a valid
         (empty) ``ProcessSnapshot``, never an exception, never a misleading 0.
@@ -838,7 +745,7 @@ class SystemDataCollector:
 
         collected_at = time.time()
         if not _HAS_PSUTIL:
-            return ProcessSnapshot(collected_at=collected_at)
+            return ProcessSnapshot(collected_at=collected_at, machine=self._machine)
 
         watchlist_names, watchlist_pids = self._parse_watchlist(config)
         churn_threshold = 5
@@ -848,31 +755,21 @@ class SystemDataCollector:
             except Exception:
                 churn_threshold = 5
 
-        # Refresh the own-PID registry on the slow tick; reuse the cache otherwise.
-        if slow_tick or not self._own_pids:
-            with contextlib.suppress(Exception):
-                # Keep the prior cache rather than dropping all role tags.
-                self._own_pids = self._build_own_pid_registry(config)
-        own_pids = dict(self._own_pids)
-
         # ── Scan processes once: cpu/mem/io into one row per pid ────────────
         rows: list[ProcessRow] = []
         now_mono = time.monotonic()
-        seen_pids: set[int] = set()
+        scanned: list[tuple[Any, Seen]] = []
         try:
-            proc_attrs = ["pid", "name", "cpu_percent", "memory_info"]
-            for proc in psutil.process_iter(proc_attrs):
-                try:
-                    info = proc.info
-                    pid = int(info["pid"])
-                except (psutil.NoSuchProcess, psutil.ZombieProcess, KeyError, TypeError):
-                    continue
-                except psutil.AccessDenied:
-                    continue
-                seen_pids.add(pid)
-                name = info.get("name") or ""
-                cpu = info.get("cpu_percent")
-                mem_info = info.get("memory_info")
+            for proc in psutil.process_iter(["pid", "ppid", "cpu_percent", "memory_info"]):
+                with contextlib.suppress(psutil.Error, KeyError, TypeError):
+                    scanned.append((proc, self._look_at(proc)))
+            own_pids = self._build_own_pid_registry(
+                config, [seen for _, seen in scanned], ollama_answers,
+            )
+            for proc, seen in scanned:
+                pid = seen.pid
+                cpu = proc.info.get("cpu_percent")
+                mem_info = proc.info.get("memory_info")
                 rss_mb = (mem_info.rss / (1024 * 1024)) if mem_info else None
 
                 io_read_s, io_write_s = self._proc_io_rate(proc, pid, now_mono)
@@ -881,7 +778,7 @@ class SystemDataCollector:
                 rows.append(
                     ProcessRow(
                         pid=pid,
-                        name=name,
+                        name=seen.name,
                         cpu_pct=float(cpu) if cpu is not None else None,
                         rss_mb=rss_mb,
                         io_read_bytes_s=io_read_s,
@@ -889,15 +786,21 @@ class SystemDataCollector:
                         is_inference_owned=role is not None,
                         role=role,
                         watchlisted=(
-                            name.lower() in watchlist_names or pid in watchlist_pids
+                            seen.name.lower() in watchlist_names or pid in watchlist_pids
                         ),
                     )
                 )
         except Exception:
-            # process_iter itself blew up — return a valid empty snapshot.
+            # The scan itself blew up: no rows of its own, but what the card and the
+            # churn check said earlier still stands, and gpu_collected_at dates it.
             return ProcessSnapshot(
-                own_pids=own_pids, collected_at=collected_at
+                gpu_processes=list(self._gpu_rows_cache),
+                recent_churn_events=list(self._churn_events),
+                collected_at=collected_at,
+                gpu_collected_at=self._gpu_collected_at,
+                machine=self._machine,
             )
+        seen_pids = {seen.pid for _, seen in scanned}
 
         # Reap stale per-process IO state so the dict cannot grow unbounded.
         if seen_pids:
@@ -928,7 +831,15 @@ class SystemDataCollector:
                 # Keep the prior cache; a failed GPU join must not drop the snap.
                 pass
 
-        gpu_processes = list(self._gpu_rows_cache)
+        # The cached rows are half a minute old, or older while the card can't be read;
+        # whose they are is of this scan.
+        gpu_processes = [
+            row.model_copy(update={
+                "role": own_pids.get(row.pid),
+                "is_inference_owned": row.pid in own_pids,
+            })
+            for row in self._gpu_rows_cache
+        ]
         # Annotate top rows that hold a GPU row (best-effort join by pid).
         if gpu_processes:
             gpu_by_pid: dict[int, ProcessGPURow] = {g.pid: g for g in gpu_processes}
@@ -944,14 +855,28 @@ class SystemDataCollector:
             recent_churn_events=list(self._churn_events),
             collected_at=collected_at,
             gpu_collected_at=self._gpu_collected_at,
+            machine=self._machine,
         )
+
+    @staticmethod
+    def _look_at(proc: Any) -> Seen:
+        """The facts about a scanned process that decide whose it is."""
+        name = process_name(proc)
+        uid = None
+        if name == "ollama":  # the only name whose owner matters, and asking costs a read
+            uids = proc.info.get("uids")
+            with contextlib.suppress(psutil.Error, AttributeError):
+                uids = uids or proc.uids()
+            uid = uids.real if uids else None
+        return Seen(pid=int(proc.info["pid"]), name=name, ppid=proc.info.get("ppid"), uid=uid)
 
     @staticmethod
     def _parse_watchlist(config: Any | None) -> tuple[set[str], set[int]]:
         """Split ``observability.process_watchlist`` into name + pid sets.
 
-        Entries are process names (matched case-insensitively against the leaf
-        name) or ``pid:NNN``.  An empty/absent watchlist returns two empty sets
+        Entries are process names (matched case-insensitively, and only as far as the
+        kernel keeps a name: 15 letters) or ``pid:NNN``.  An empty/absent watchlist
+        returns two empty sets
         (the common case — a single ``len()``-free early exit in the caller).
         """
         names: set[str] = set()
@@ -972,57 +897,42 @@ class SystemDataCollector:
                 except (ValueError, IndexError):
                     continue
             else:
-                names.add(text.lower())
+                names.add(clean_name(text.encode()[:KERNEL_NAME_BYTES]).lower())
         return names, pids
 
-    def _build_own_pid_registry(self, config: Any | None) -> dict[int, str]:
-        """Build the own-PID role registry (spec 5.3, ~30s refresh).
+    def _build_own_pid_registry(
+        self,
+        config: Any | None,
+        seen: list[Seen] | None = None,
+        ollama_answers: bool = True,
+    ) -> dict[int, str]:
+        """Map PIDs to roles: ``bastion``, and ``ollama`` with its ``runner`` s.
 
-        ``os.getpid()`` is this BASTION process -> ``'bastion'``.  The Ollama
-        process is matched by leaf name (``ollama``) and, when discoverable,
-        confirmed by its listening port read from ``BrokerConfig.upstream.port``
-        (never hard-coded).  ``net_connections()`` may raise ``AccessDenied`` on
-        locked-down hosts / non-Linux — that degrades to name-only matching, not
-        a crash.
+        *seen* is this tick's scan; without one it scans for itself. Whose a process
+        is gets decided in :func:`bastion.hostproc.ollama_roles` and nowhere else.
         """
-        registry: dict[int, str] = {os.getpid(): "bastion"}
-        if not _HAS_PSUTIL:
-            return registry
-
-        ollama_port = self._ollama_port(config)
-        # Port -> pid map (best-effort; AccessDenied => name-only fallback).
-        port_pid: dict[int, int] = {}
-        if ollama_port is not None:
-            try:
-                for conn in psutil.net_connections(kind="inet"):
-                    if (
-                        conn.status == psutil.CONN_LISTEN
-                        and conn.laddr
-                        and conn.laddr.port == ollama_port
-                        and conn.pid is not None
-                    ):
-                        port_pid[ollama_port] = conn.pid
-            except (psutil.AccessDenied, PermissionError, OSError):
-                port_pid = {}  # name-only fallback
-
-        port_matched_pid = port_pid.get(ollama_port) if ollama_port else None
-        try:
-            for proc in psutil.process_iter(["pid", "name"]):
-                try:
-                    pid = int(proc.info["pid"])
-                    name = (proc.info.get("name") or "").lower()
-                except (psutil.NoSuchProcess, psutil.AccessDenied, KeyError, TypeError):
-                    continue
-                if pid in registry:
-                    continue
-                is_ollama = any(n in name for n in self._OLLAMA_PROC_NAMES)
-                # Prefer a port-confirmed pid; otherwise fall back to name match.
-                if (port_matched_pid is not None and pid == port_matched_pid
-                        or port_matched_pid is None and is_ollama):
-                    registry[pid] = "ollama"
-        except Exception:
-            return registry
+        registry: dict[int, str] = {}
+        if _HAS_PSUTIL and self._ollama_is_here(config):
+            if seen is None:
+                seen = []
+                for proc in psutil.process_iter(["pid", "ppid"]):
+                    with contextlib.suppress(psutil.Error, KeyError, TypeError):
+                        seen.append(self._look_at(proc))
+            registry = ollama_roles(seen, self._ollama_port(config), ollama_answers)
+        registry[os.getpid()] = "bastion"
         return registry
+
+    @staticmethod
+    def _ollama_is_here(config: Any | None) -> bool:
+        """False when the config puts Ollama on another computer."""
+        host = getattr(getattr(config, "ollama", None), "host", None) or "localhost"
+        if host == "localhost":
+            return True
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return address.is_loopback or address.is_unspecified
 
     @staticmethod
     def _ollama_port(config: Any | None) -> int | None:
@@ -1108,11 +1018,8 @@ class SystemDataCollector:
         if len(new_pids) > threshold:
             new_names: list[str] = []
             for pid in list(new_pids)[:16]:
-                try:
-                    new_names.append(psutil.Process(pid).name())
-                except (psutil.NoSuchProcess, psutil.AccessDenied,
-                        psutil.ZombieProcess, OSError):
-                    continue
+                with contextlib.suppress(psutil.Error, OSError):
+                    new_names.append(process_name(psutil.Process(pid)))
             self._churn_events.append(
                 ProcessChurnEvent(
                     timestamp=time.time(),
@@ -1131,6 +1038,10 @@ class SystemDataCollector:
         (the correct complete value — the panel shows ``(no GPU)``, no error).
         Each PID seen in either source becomes one row; the own-PID registry
         tags inference-owned rows so the TUI can colour competitors distinctly.
+
+        nvidia-smi names a program by its path or its whole command line, so its name
+        is not used. The row takes the kernel's name for the PID, or none when the
+        process can't be seen from here.
         """
         from bastion.gpu import get_backend
         from bastion.models import ProcessGPURow
@@ -1147,13 +1058,11 @@ class SystemDataCollector:
 
         # vram by pid (compute-apps dicts carry string pid/vram_mb).
         vram_by_pid: dict[int, int | None] = {}
-        name_by_pid: dict[int, str] = {}
         for entry in compute_apps:
             try:
                 pid = int(entry.get("pid"))
             except (TypeError, ValueError):
                 continue
-            name_by_pid[pid] = entry.get("name") or ""
             raw_vram = entry.get("vram_mb")
             try:
                 vram_by_pid[pid] = int(raw_vram) if raw_vram not in (None, "") else None
@@ -1167,8 +1076,6 @@ class SystemDataCollector:
             except (TypeError, ValueError):
                 continue
             util_by_pid[pid] = entry
-            if pid not in name_by_pid and entry.get("name"):
-                name_by_pid[pid] = entry.get("name") or ""
 
         rows: list[ProcessGPURow] = []
         for pid in sorted(set(vram_by_pid) | set(util_by_pid)):
@@ -1177,7 +1084,8 @@ class SystemDataCollector:
             rows.append(
                 ProcessGPURow(
                     pid=pid,
-                    name=name_by_pid.get(pid, ""),
+                    name=kernel_name(pid) or "",
+                    start_ticks=start_ticks(pid),
                     vram_mb=vram_by_pid.get(pid),
                     sm_pct=util.get("sm_pct"),
                     mem_pct=util.get("mem_pct"),

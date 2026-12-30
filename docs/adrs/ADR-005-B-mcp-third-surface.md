@@ -5,6 +5,16 @@
 **Deciders:** Observability-expansion implementer with reference to the 2026-06-19 observatory spec (rev. 3) and the ADR-005 gating clause
 **Related:** ADR-005 (BastionPanel direct-accessor contract — the gating clause this ADR answers), ADR-007 (MCP tool schema versioning — the `_v<N>` convention `broker_snapshot_v1` follows), ADR-009 (TUI deprecation trigger — revisit trigger #3 aligns with ADR-005 gating event #1), the observability-expansion design spec §5.6 + §9
 
+> **Status on 24 December 2026: the decision stands, the tool was never built.** There is no
+> `mcp_adapter` package and no `broker_snapshot_v1`, so the event described here has not
+> happened. The route it would have used exists: `GET /broker/snapshot`. Its stream,
+> `/broker/snapshot/stream`, is on by default. It answers 501 only when
+> `observability.snapshot_stream_enabled` is `false`.
+>
+> For a new reader: MCP is a common way for AI programs to call tools. This record says that
+> one such tool would be no reason to rebuild how the dashboard gets its data. The "spec" is
+> a working paper that is not published.
+
 ## Context
 
 ADR-005 ("BastionPanel data contract — subscriber vs. direct accessor", 2026-05-14) ratified the **direct-accessor** pattern for TUI panels and deferred the in-process **subscriber/pub-sub** pattern (option *b*). It named three gating events that, if any occurred, would reopen the ADR and require drafting **ADR-005-B**. The first of those is verbatim:
@@ -19,14 +29,14 @@ Two facts shape the decision and keep it from being a literal mandate to build t
 
 2. **The tool is blocked and not built here.** `broker_snapshot_v1` depends on the **`mcp_adapter` package (v0.5, ADR-007)**, which does not yet exist in this tree. The observability expansion ships **only the HTTP endpoint the adapter will wrap**; it ships **no** `mcp_adapter/tools/broker_snapshot_v1.py`, **no** `schemas/broker_snapshot_v1.json`, and **no** stub of either. The gating event therefore has not *actually* fired yet — the spec is explicit that "the trigger is the adapter shipping (Phase 4), not this spec." This ADR is written ahead of that ship so the trigger is governed, not discovered after the fact.
 
-The companion external-surface item, SSE `/broker/snapshot/stream` (also Phase 4, also shipped 501-disabled in this branch), is a FastAPI `StreamingResponse` — an **external** push surface, **not** an in-process pub/sub. Per spec §9 it is distinct from ADR-005's option *b* and **does not** trip this gating event. It is mentioned here only to record that it was considered and excluded from the trigger.
+The companion external-surface item, SSE `/broker/snapshot/stream` (also Phase 4, on by default), is a FastAPI `StreamingResponse` — an **external** push surface, **not** an in-process pub/sub. Per spec §9 it is distinct from ADR-005's option *b* and **does not** trip this gating event. It is mentioned here only to record that it was considered and excluded from the trigger.
 
 ## Decision
 
 **Record that MCP `broker_snapshot_v1` is ADR-005 gating event #1, and keep deferring the subscriber/pub-sub bus. The direct-accessor contract (ADR-005 option *a*) stands.** Concretely:
 
 1. **The trigger is acknowledged, not yet fired.** `broker_snapshot_v1` *would be* the third operational surface. Because the tool is blocked on `mcp_adapter` v0.5 and is not built in the observability expansion, the trigger is **pending**, and this ADR is the pre-positioned record that fires with it.
-2. **The subscriber/pub-sub bus remains deferred.** No in-process observer/`asyncio.Queue` bus is introduced. Panels keep `render_data(data: dict)`. The new observatory panels (`ContentionPanel`, `ProcessAttributionPanel`, `CorrelationPanel`) are `BastionPanel` subclasses that accept the snapshot dict, consistent with ADR-005.
+2. **The subscriber/pub-sub bus remains deferred.** No in-process observer/`asyncio.Queue` bus is introduced. Panels keep `render_data(data: dict)`. The new observatory panels (`ProcessAttributionPanel`, `CorrelationPanel`) are `BastionPanel` subclasses that accept the snapshot dict, consistent with ADR-005.
 3. **MCP is blocked on `mcp_adapter` v0.5 (ADR-007).** The endpoint ships first; the tool wraps it later under the `_v<N>` suffix + committed JSON Schema + adapter-side validation convention ADR-007 mandates.
 
 ### Why the bus stays deferred even though the surface count reaches three

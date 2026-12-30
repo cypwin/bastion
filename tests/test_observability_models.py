@@ -1,6 +1,6 @@
 """Tests for the unified MachineSnapshot observability data model (T1-models).
 
-Covers spec ``docs/design/specs/2026-06-19-observability-expansion.md`` Section 4
+Covers the observability design, section 4
 (4.1-4.8): the unified ``MachineSnapshot`` container plus sub-models, the eleven
 new fast-path ``GPUStatus`` fields, the computed ``pcie_downgraded`` field, and
 the ``ObservabilityConfig``/``CorrelationConfig`` config models with their
@@ -367,5 +367,5 @@ class TestThrashingDocstringPortability:
         flat = " ".join(doc.split())
         # Old wording removed; new portability-aware wording present.
         assert "Thresholds derived from RTX 5090 crash data." not in flat
-        assert "consumer-GPU crash forensics" in flat
+        assert "a cautious guess for one consumer card" in flat
         assert "halt_swap_ratio" in flat

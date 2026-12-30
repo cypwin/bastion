@@ -27,6 +27,7 @@ from pathlib import Path
 import bastion.server as server_mod
 from bastion.models import BrokerConfig, MachineSnapshot
 from bastion.server import create_admin_app, create_app
+from tests.routes import routes_of
 
 
 class _FakeRequest:
@@ -64,7 +65,7 @@ async def _drain_first_frame(resp) -> str:
 
 
 def _route_paths(app) -> set[str]:
-    return {getattr(r, "path", None) for r in app.routes}
+    return set(routes_of(app))
 
 
 class TestStreamRoutePresentInBothFactories:

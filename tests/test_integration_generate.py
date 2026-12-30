@@ -89,6 +89,7 @@ class _FakeNonStreamResponse:
         ct = "application/json"
         self.headers = httpx.Headers({"content-type": ct})
         self.text = json.dumps(json_data)
+        self.content = self.text.encode()
 
     def json(self) -> dict[str, Any]:
         return self._json
@@ -564,7 +565,7 @@ class TestUpstreamErrorPropagation:
 
 
 class TestUpstream500Survival:
-    """S131 regression: an upstream Ollama 500 mid-batch must be forwarded
+    """An upstream Ollama 500 mid-batch must be forwarded
     to the client and the broker must stay up and serve subsequent requests.
 
     Observed 2026-06-11: under concurrent-session VRAM contention Ollama
