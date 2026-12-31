@@ -1529,7 +1529,8 @@ proxy sends, and asks Ollama to keep it loaded for `timeout_seconds` (default
 that is not a positive number, or is above `a2a.reservation_max_timeout_seconds`,
 fails the task, and so does a model that is neither in the config nor installed.
 
-`batch_infer` keeps its place on the card from the first prompt to the last. Between
+`batch_infer` keeps its place on the card from the first prompt to the last. When its first
+prompt had to load the model, all other requests wait until the batch is over. Between
 two prompts it takes the rests a single request would have to wait for: the strain
 governor's, `scheduler.min_inference_gap_seconds`, and a card over its limits. If it
 has to rest longer than `proxy.queue_timeout_seconds`, the prompts that are left fail

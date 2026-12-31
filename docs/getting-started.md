@@ -218,8 +218,8 @@ file can hold only one such section. If yours has the line `models: {}`, delete 
 
 The sizes are estimates: the size of the model file times 1.25. BASTION books the
 same figure for a model that is not listed, so this step is optional. It pays off
-when you replace an estimate with a measured value, which `ollama ps` shows while the
-model is loaded.
+when you replace an estimate with a measured value. Go by what `nvidia-smi` shows for the
+model while it is loaded; the figure in `ollama ps` can be far too low.
 
 ### Set the context size
 

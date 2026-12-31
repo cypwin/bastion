@@ -1041,6 +1041,9 @@ async def test_the_whole_way_from_the_kernel_to_the_screen(broker) -> None:
         patch.object(gpu, "_backend", Card((proc.pid, "/opt/me/bin/x"))),
         patch.object(server, "_collect_correlation_state", correlation),
         patch.object(collectors.psutil, "swap_memory", return_value=FULL_SWAP),
+        # The panel lists the five busiest. A sleeping program is not among them on a machine
+        # with many services, so this one has none.
+        patch.object(programs, "_units", side_effect=lambda: iter(())),
     ):
         only = psutil.Process(proc.pid)
         broker(proc.pid)

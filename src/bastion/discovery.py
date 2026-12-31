@@ -128,7 +128,8 @@ def detect_models(
         print()
 
     print(f"# Each vram_gb is an estimate: the size of the model file times {factor:g}.")
-    print("# For a measured value, run the model and look at `ollama ps`.")
+    print("# For a measured value, run the model and look at nvidia-smi.")
+    print("# The figure in `ollama ps` can be far too low.")
     if embedding:
         print("# An embedding model is unloaded like any other when room is needed. To keep it")
         print("# loaded, add `always_allowed: true`. Every other model then has less room.")
